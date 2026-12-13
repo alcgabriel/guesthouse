@@ -783,7 +783,11 @@ impl WaylandScreen {
         // Pull newest GPU / forwarded / QEMU frame, unless the last one isn't on screen yet.
         let t0 = Instant::now();
         let paced = self.holding_for_frame_callback(t0);
-        let slot = if paced { None } else { self.session.newest_own_slot() };
+        let slot = if paced {
+            None
+        } else {
+            self.session.newest_own_slot().or_else(|| self.session.newest_qemu_slot())
+        };
 
         if let Some(slot) = slot {
             let d = slot.descriptor;
@@ -870,6 +874,16 @@ impl WaylandScreen {
             self.session.last_cpu_frame = Some(cpu);
             self.session.frames_shown += 1;
             self.session.bench.record_recv_to_commit(t0.elapsed());
+        } else if !self.use_vulkan
+            && let (Some(own), Some(comp)) = (&mut self.own_surface, &self.compositor)
+            && own.place(self.placement, comp, &self.qh)
+        {
+            own.surface.commit();
+            if own.take_parent_commit()
+                && let Some(surf) = &self.surface
+            {
+                surf.commit();
+            }
         }
 
         self.sync_captured_cursor();

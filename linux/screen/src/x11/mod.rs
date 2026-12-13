@@ -815,7 +815,7 @@ impl X11Screen {
         }
 
         let t0 = Instant::now();
-        if let Some(slot) = self.session.newest_own_slot() {
+        if let Some(slot) = self.session.newest_own_slot().or_else(|| self.session.newest_qemu_slot()) {
             let d = slot.descriptor;
             let fsize = (d.width as i32, d.height as i32);
             if self.session.frame_size != Some(fsize) {

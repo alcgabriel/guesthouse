@@ -54,6 +54,14 @@ impl ScreenSession {
         Some(slot)
     }
 
+    /// QEMU's newest dmabuf scanout, if its picture is the one to show and it changed.
+    pub fn newest_qemu_slot(&mut self) -> Option<SlotFrame> {
+        if !self.shows_qemu() {
+            return None;
+        }
+        self.qemu_display.as_mut().and_then(FrameSource::newest_slot)
+    }
+
     /// QEMU's newest frame, if its picture is the one to show and it changed.
     pub fn newest_qemu_frame(&mut self) -> Option<CpuFrame> {
         if !self.shows_qemu() {

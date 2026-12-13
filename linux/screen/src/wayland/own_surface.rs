@@ -277,14 +277,16 @@ impl OwnSurface {
         self.sync_timelines = Some((fds.generation, acq, rel));
     }
 
+    /// Updates subsurface position and viewport destination, returning `true` if a live surface changed.
     pub fn place(
         &mut self,
         p: Placement,
         compositor: &WlCompositor,
         qh: &QueueHandle<impl Dispatch<wayland_client::protocol::wl_region::WlRegion, ()> + 'static>,
-    ) {
+    ) -> bool {
+        let had = self.last_placement.is_some();
         if self.last_placement == Some(p) {
-            return;
+            return false;
         }
         self.last_placement = Some(p);
         let pos = (p.x.round() as i32, p.y.round() as i32);
@@ -300,6 +302,7 @@ impl OwnSurface {
         opaque.add(0, 0, p.width.max(1), p.height.max(1));
         self.surface.set_opaque_region(Some(&opaque));
         opaque.destroy();
+        had
     }
 
     /// Returns `true` once after `subsurface.set_position` changed so the caller commits parent.
@@ -378,22 +381,22 @@ impl OwnSurface {
         let wl_buf = if let Some(buf) = self.cached_buffers.get(&key) {
             buf.clone()
         } else if is_dma {
-            if !self.pending_buffers.contains(&key) {
-                let dm = dmabuf.ok_or("no zwp_linux_dmabuf_v1")?;
-                request_dmabuf_buffer(
-                    dm,
-                    &slot.file,
-                    d,
-                    cut_rect,
-                    BufferParamTag { owner: self.owner, key },
-                    qh,
-                )?;
-                self.pending_buffers.insert(key);
+            let dm = dmabuf.ok_or("no zwp_linux_dmabuf_v1")?;
+            let tag = BufferParamTag { owner: self.owner, key };
+            if dm.version() < 2 && self.pending_buffers.contains(&key) {
+                self.pending_slot = Some(PendingSlot { key, slot, crop, cut_rect, sdr_nits: guest_sdr_nits });
+                return Ok(false);
             }
-            // Hold the newest pending slot so it commits immediately on `Event::Created` even on
-            // an idle static desktop where no second frame arrives.
-            self.pending_slot = Some(PendingSlot { key, slot, crop, cut_rect, sdr_nits: guest_sdr_nits });
-            return Ok(false);
+            if let Some(buf) = create_dmabuf_buffer(dm, &slot.file, d, cut_rect, tag, qh)? {
+                self.cached_buffers.insert(key, buf.clone());
+                buf
+            } else {
+                self.pending_buffers.insert(key);
+                // Hold the newest pending slot so it commits immediately on `Event::Created` even on
+                // an idle static desktop where no second frame arrives.
+                self.pending_slot = Some(PendingSlot { key, slot, crop, cut_rect, sdr_nits: guest_sdr_nits });
+                return Ok(false);
+            }
         } else {
             let shm = shm.ok_or("no wl_shm")?;
             let buf = create_shm_slot_buffer(shm, &slot.file, d, cut_rect, qh)?;
@@ -811,16 +814,16 @@ impl Drop for OwnSurface {
     }
 }
 
-fn request_dmabuf_buffer<D>(
+fn create_dmabuf_buffer<D>(
     dmabuf: &ZwpLinuxDmabufV1,
     file: &std::os::fd::OwnedFd,
     d: Descriptor,
     crop: Option<Crop>,
     tag: BufferParamTag,
     qh: &QueueHandle<D>,
-) -> Result<(), &'static str>
+) -> Result<Option<WlBuffer>, &'static str>
 where
-    D: Dispatch<ZwpLinuxBufferParamsV1, BufferParamTag> + 'static,
+    D: Dispatch<ZwpLinuxBufferParamsV1, BufferParamTag> + Dispatch<WlBuffer, PictureTag> + 'static,
 {
     let params = dmabuf.create_params(qh, tag);
     let (offset, width, height) = if let Some(c) = crop
@@ -838,9 +841,17 @@ where
     let mod_hi = (d.format.modifier >> 32) as u32;
     let mod_lo = d.format.modifier as u32;
     params.add(file.as_fd(), 0, offset, d.stride, mod_hi, mod_lo);
-    // Async non-fatal `create` so compositor refusal emits `Event::Failed` instead of protocol error 7.
-    params.create(width, height, opaque_twin(d.format.fourcc), zwp_linux_buffer_params_v1::Flags::empty());
-    Ok(())
+    let format = opaque_twin(d.format.fourcc);
+    let flags = zwp_linux_buffer_params_v1::Flags::empty();
+    if dmabuf.version() >= 2 {
+        let buf = params.create_immed(width, height, format, flags, qh, PictureTag);
+        params.destroy();
+        Ok(Some(buf))
+    } else {
+        // Async non-fatal `create` so compositor refusal emits `Event::Failed` instead of protocol error 7.
+        params.create(width, height, format, flags);
+        Ok(None)
+    }
 }
 
 fn create_shm_slot_buffer<D>(
