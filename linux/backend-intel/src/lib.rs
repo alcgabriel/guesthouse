@@ -696,11 +696,6 @@ impl Backend for IntelBackend {
         self.work.is_some()
     }
 
-    /// Once work runs on the card, what it can spare beside the host's own desktop.
-    fn video_memory_cap(&self) -> Option<u64> {
-        self.work.as_ref().map(CardWork::cap)
-    }
-
     fn create_address_space(&mut self, ranges: &[GpuRange]) -> Result<SpaceId, BackendError> {
         match &mut self.work {
             Some(work) => work.create_space(ranges),

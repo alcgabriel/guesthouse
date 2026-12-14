@@ -119,14 +119,24 @@ fn clients(context: &Context, pids: &[u32], card: &OnCard) -> Vec<Client> {
     pids.iter().flat_map(|pid| clients_of(&context.processes, *pid)).filter(on_card).collect()
 }
 
-fn whole(context: &Context, card: &OnCard, machine: &Machine) -> WholeCard {
+fn whole(
+    context: &Context,
+    card: &OnCard,
+    machine: &Machine,
+    before_idle_ms: Option<u64>,
+    now_idle_ms: Option<u64>,
+    elapsed_ms: Option<u64>,
+) -> WholeCard {
     match (card.maker, &card.pci) {
         (GpuMaker::Amd, Some(pci)) => whole_card::amd(&context.pci_devices.join(pci)),
+        (GpuMaker::Intel, Some(pci)) => {
+            let node = render_card(context, GpuMaker::Intel, pci).map(|found| found.render_node);
+            whole_card::intel(node.as_deref(), before_idle_ms, now_idle_ms, elapsed_ms)
+        }
         (GpuMaker::Nvidia, _) => {
             let snapshot = SharedSnapshot::open_to_read(&sensors_file(context, machine)).ok();
             whole_card::nvidia(snapshot.and_then(|snapshot| snapshot.latest()).as_ref())
         }
-        // xe has no busy figure for the whole card in sysfs, and its memory query isn't read here yet.
         _ => WholeCard::default(),
     }
 }
@@ -140,6 +150,11 @@ fn card_name(context: &Context, card: &OnCard) -> String {
 /// forward, and `before` the looks the last call gave back.
 pub fn look(context: &Context, running: &[Running], before: &Looks, at: Duration) -> (Vec<CardShare>, Looks) {
     look_with(context, running, before, at, |card| read_table(card.pci.as_deref()))
+}
+
+fn client_vram_bytes(clients: &[Client]) -> Option<u64> {
+    let unique: BTreeMap<_, _> = clients.iter().map(|client| (client.key(), client.vram_bytes)).collect();
+    unique.into_values().flatten().reduce(u64::saturating_add)
 }
 
 /// [`look`], with `table` giving the per-process table of a card whose driver counts per process.
@@ -158,8 +173,16 @@ fn look_with(
         let Some(card) = card_of(context, &one.machine) else { continue };
         let video = guest_use(context, one.slot);
         let pids: Vec<u32> = video.map(|used| used.daemon).into_iter().chain(one.qemu).collect();
-        let now = Look { at, clients: clients(context, &pids, &card) };
-        let engines = before.get(&one.machine.id).and_then(|earlier| shares(earlier, &now));
+        let card_idle_ms = match (card.maker, &card.pci) {
+            (GpuMaker::Intel, Some(pci)) => whole_card::intel_idle_ms(&context.pci_devices.join(pci)),
+            _ => None,
+        };
+        let now = Look { at, clients: clients(context, &pids, &card), card_idle_ms };
+        let earlier = before.get(&one.machine.id);
+        let engines = earlier.and_then(|earlier| shares(earlier, &now));
+        let before_idle_ms = earlier.and_then(|earlier| earlier.card_idle_ms);
+        let elapsed_ms = earlier.and_then(|earlier| at.checked_sub(earlier.at)).map(|d| d.as_millis() as u64);
+        let fdinfo_vram = client_vram_bytes(&now.clients);
         looks.insert(one.machine.id.clone(), now);
         let per_process = if card.maker == GpuMaker::Nvidia {
             if !tables.iter().any(|(found, _)| *found == card) {
@@ -171,14 +194,14 @@ fn look_with(
         };
         let (time, card_bytes) = match per_process {
             Some(table) => machine_part(table, &pids),
-            None => (engines.map_or(GpuTime::NotRead, GpuTime::Engines), None),
+            None => (engines.map_or(GpuTime::NotRead, GpuTime::Engines), fdinfo_vram),
         };
         let share = MachineShare { name: one.machine.name.clone(), time, video, card_bytes };
         match cards.iter_mut().find(|found| found.card == card) {
             Some(found) => found.machines.push(share),
             None => cards.push(CardShare {
                 name: card_name(context, &card),
-                whole: whole(context, &card, &one.machine),
+                whole: whole(context, &card, &one.machine, before_idle_ms, card_idle_ms, elapsed_ms),
                 per_process: per_process.flatten().is_some_and(|table| table.samples_read),
                 card,
                 machines: vec![share],
@@ -250,7 +273,7 @@ mod tests {
         let (second, _) = look(&context, &running(amd_machine()), &looks, at + Duration::from_secs(1));
         let GpuTime::Engines(engines) = &second[0].machines[0].time else { panic!("no engines") };
         assert_eq!((engines["gfx"], engines["dma"]), (50, 0));
-        assert!(!second[0].per_process && second[0].machines[0].card_bytes.is_none());
+        assert!(!second[0].per_process && second[0].machines[0].card_bytes == Some(110_504 << 10));
     }
 
     #[test]
@@ -369,5 +392,43 @@ mod tests {
         assert!(!cards[0].per_process, "the card's note doesn't claim a sample");
         assert_eq!(cards[0].machines[0].time, GpuTime::NotRead);
         assert_eq!(cards[0].machines[0].card_bytes, Some(1848 << 20));
+    }
+
+    #[test]
+    fn an_intel_linux_guest_reads_gt_load_and_fdinfo_vram() {
+        use super::super::fdinfo::tests::XE;
+        use crate::linux::amd::stand_in::fake_render_node;
+        use crate::linux::xe::stand_in::fake_driver;
+        let scratch = Scratch::new();
+        let mut context = scratch_context(&scratch);
+        context.drm_class = scratch.path("drm");
+        let pci = "0000:03:00.0";
+        fake_render_node(&scratch, 128, pci, "0x8086", 0xe20b);
+        fake_driver(&scratch, pci, "xe");
+        scratch.write(&format!("pci/{pci}/tile0/gt0/gtidle/idle_residency_ms"), "1000\n");
+
+        let mut machine = Machine::new("u", "Ubuntu", "/d", "/v");
+        machine.kind = Kind::Linux;
+        machine.amd_gpu = pci.to_owned();
+
+        let descriptors = context.processes.join(QEMU.to_string()).join("fdinfo");
+        fs::create_dir_all(&descriptors).unwrap();
+        fs::write(descriptors.join("12"), XE).unwrap();
+
+        let at = Duration::from_secs(10);
+        let run = vec![Running { machine: machine.clone(), slot: 0, qemu: Some(QEMU) }];
+        let (first, looks) = look(&context, &run, &Looks::new(), at);
+        assert_eq!(first[0].whole.load_percent, None, "first look has no idle delta yet");
+        assert_eq!(first[0].machines[0].card_bytes, Some(40_960 << 10));
+
+        // 200 ms idle in 1000 ms elapsed => 80% busy; rcs cycles grew by 250M / 1000M = 25%.
+        scratch.write(&format!("pci/{pci}/tile0/gt0/gtidle/idle_residency_ms"), "1200\n");
+        let busier = XE.replace("28257900", "278257900").replace("7655183225", "8655183225");
+        fs::write(descriptors.join("12"), busier).unwrap();
+        let (second, _) = look(&context, &run, &looks, at + Duration::from_secs(1));
+        assert_eq!(second[0].whole.load_percent, Some(80));
+        let GpuTime::Engines(engines) = &second[0].machines[0].time else { panic!("no engines") };
+        assert_eq!(engines["rcs"], 25);
+        assert_eq!(second[0].machines[0].card_bytes, Some(40_960 << 10));
     }
 }

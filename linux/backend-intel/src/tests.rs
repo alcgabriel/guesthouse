@@ -417,11 +417,10 @@ fn past_listening_the_trait_makes_real_things_and_runs_a_batch() {
 }
 
 #[test]
-fn past_listening_the_card_sets_the_cap_and_slots_may_be_guest_pages() {
+fn past_listening_the_card_allows_guest_pages_and_leaves_cap_to_memory_limits() {
     let xe = xe::fake::FakeXe::default();
     let (backend, _) = started((Stage::Everything, None), &xe);
-    // The test card: 12216 MiB, of which a quarter is kept for the host's desktop.
-    assert_eq!(backend.video_memory_cap(), Some((12216 - 3054) << 20));
+    assert_eq!(backend.video_memory_cap(), None);
     assert!(backend.slots_may_be_guest_pages());
     let (listening, _) = started((Stage::Listen, None), &xe);
     assert_eq!(listening.video_memory_cap(), None);

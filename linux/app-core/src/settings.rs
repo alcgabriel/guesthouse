@@ -116,6 +116,12 @@ pub fn max_vram_gib_for(context: &Context, machine: &Machine) -> u32 {
         (Some(GpuMaker::Amd), Some(pci)) => {
             video_budget_gib(amd_video_memory(&context.pci_devices.join(pci))) as u32
         }
+        (Some(GpuMaker::Intel), Some(pci)) => {
+            let total = crate::render_cards::render_card(context, GpuMaker::Intel, pci)
+                .and_then(|card| crate::card_share::whole_card::intel_vram(&card.render_node))
+                .map_or(0, |(_, total)| total);
+            video_budget_gib(total) as u32
+        }
         _ => max_vram_gib(context),
     }
 }
@@ -228,5 +234,16 @@ mod tests {
         assert_eq!(video_budget_gib(GIB), 1);
         let budgets: Vec<u64> = (0..=64).map(|gib| video_budget_gib(gib * GIB)).collect();
         assert!(budgets.windows(2).all(|pair| pair[0] <= pair[1]), "{budgets:?}");
+    }
+
+    #[test]
+    fn an_intel_card_does_not_fall_back_to_setups_nvidia_memory() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        write_setup(&context, fields(json!({CARD_MEMORY_FIELD: 16_384}))).unwrap();
+        let mut on_intel = Machine::new("i", "Intel", "/d", "/v");
+        on_intel.kind = crate::machine::Kind::Windows;
+        on_intel.use_windows_card(GpuMaker::Intel, "0000:03:00.0");
+        assert_eq!(max_vram_gib_for(&context, &on_intel), 0);
     }
 }
