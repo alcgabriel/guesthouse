@@ -43,7 +43,9 @@ struct Shared {
     dirty: bool,
     dmabuf: Option<DmabufScanout>,
     dmabuf_dirty: bool,
-    dmabuf_unsupported: bool,
+    dmabuf_unsupported: Option<(u32, u32, String)>,
+    dmabuf_retry: bool,
+    fallback_size: Option<(u32, u32)>,
     cursor: Option<CursorPicture>,
     cursor_on: Option<bool>,
     cursor_changed: bool,
@@ -81,6 +83,9 @@ impl Listener {
         if let Ok(mut shared) = self.shared.lock() {
             shared.dmabuf = None;
             shared.dmabuf_dirty = false;
+            if shared.fallback_size.is_some_and(|s| s != (width, height)) {
+                shared.dmabuf_retry = true;
+            }
             shared.surface = Surface::new(width, height, stride, pixman_format, data.to_vec());
             shared.dirty = true;
         }
@@ -165,6 +170,9 @@ impl MapListener {
         if let Ok(mut shared) = self.shared.lock() {
             shared.dmabuf = None;
             shared.dmabuf_dirty = false;
+            if shared.fallback_size.is_some_and(|s| s != (width, height)) {
+                shared.dmabuf_retry = true;
+            }
             shared.surface = Surface::shared(width, height, stride, pixman_format, file, offset.into());
             shared.dirty = true;
         }
@@ -227,10 +235,13 @@ impl Dmabuf2Listener {
         }
         if num_planes != 1 || y0_top || x != 0 || y != 0 || backing_width != width || backing_height != height
         {
+            let reason = format!(
+                "num_planes={num_planes} y0_top={y0_top} rect=({x},{y},{width},{height}) backing=({backing_width},{backing_height})"
+            );
             if let Ok(mut shared) = self.shared.lock() {
                 shared.dmabuf = None;
                 shared.dmabuf_dirty = false;
-                shared.dmabuf_unsupported = true;
+                shared.dmabuf_unsupported = Some((width, height, reason));
             }
             if let Some(ping) = &self.wake {
                 ping.ping();
@@ -360,8 +371,13 @@ pub struct DbusFrames {
 }
 
 impl DbusFrames {
-    pub fn connect(monitor: PathBuf, wake: Option<calloop::ping::Ping>, allow_dmabuf: bool) -> Self {
-        let shared = Arc::new(Mutex::new(Shared::default()));
+    pub fn connect(
+        monitor: PathBuf,
+        wake: Option<calloop::ping::Ping>,
+        allow_dmabuf: bool,
+        fallback_size: Option<(u32, u32)>,
+    ) -> Self {
+        let shared = Arc::new(Mutex::new(Shared { fallback_size, ..Shared::default() }));
         let alive = Arc::new(AtomicBool::new(true));
         let (s, a) = (shared.clone(), alive.clone());
         thread::spawn(move || {
@@ -375,8 +391,12 @@ impl DbusFrames {
         self.allow_dmabuf
     }
 
-    pub fn dmabuf_unsupported(&self) -> bool {
-        self.shared.lock().is_ok_and(|s| s.dmabuf_unsupported)
+    pub fn dmabuf_unsupported(&self) -> Option<(u32, u32, String)> {
+        self.shared.lock().ok().and_then(|s| s.dmabuf_unsupported.clone())
+    }
+
+    pub fn dmabuf_retry(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| s.dmabuf_retry)
     }
 }
 
@@ -564,7 +584,7 @@ mod tests {
             true,
         );
         qemu.call_method(None::<&str>, LISTENER_PATH, DMABUF2, "ScanoutDMABUF2", &scanout).unwrap();
-        assert!(frames.dmabuf_unsupported());
+        assert!(frames.dmabuf_unsupported().is_some());
 
         let (_shared2, _ours2, qemu2) = listener_and_qemu(false);
         let reply = qemu2

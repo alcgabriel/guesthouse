@@ -907,7 +907,6 @@ impl X11Screen {
                     self.session.disable_qemu_dmabuf(
                         "x11 vulkan: QEMU dmabuf import refused; falling back to CPU readback",
                     );
-                    self.ensure_sources();
                 } else {
                     if self.wants_tiles {
                         self.session
@@ -922,8 +921,8 @@ impl X11Screen {
                         self.loop_handle.remove(tok);
                     }
                     self.session.gpu_socket = None;
-                    self.ensure_sources();
                 }
+                self.ensure_sources();
             }
             Err(PresentError::Failed) => {}
         }
