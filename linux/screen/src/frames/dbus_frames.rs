@@ -29,7 +29,13 @@ const LISTENER_PATH: &str = "/org/qemu/Display1/Listener";
 const LISTENER_MAP: &str = "org.qemu.Display1.Listener.Unix.Map";
 const LISTENER_DMABUF2: &str = "org.qemu.Display1.Listener.Unix.ScanoutDMABUF2";
 const MOST_CURSOR_SIDE: i32 = 1024;
-static NEXT_DMABUF_GENERATION: AtomicU32 = AtomicU32::new(1);
+// High bit keeps QEMU dmabuf generations disjoint from SocketFrames / ForwardedFrames (which start at 1).
+const DMABUF_GENERATION_BIT: u32 = 1 << 31;
+static NEXT_DMABUF_GENERATION: AtomicU32 = AtomicU32::new(0);
+
+fn next_dmabuf_generation() -> u32 {
+    DMABUF_GENERATION_BIT | (NEXT_DMABUF_GENERATION.fetch_add(1, Ordering::Relaxed) & !DMABUF_GENERATION_BIT)
+}
 
 struct DmabufScanout {
     file: Arc<OwnedFd>,
@@ -46,9 +52,26 @@ struct Shared {
     dmabuf_unsupported: Option<(u32, u32, String)>,
     dmabuf_retry: bool,
     fallback_size: Option<(u32, u32)>,
+    seen_fallback_size: bool,
     cursor: Option<CursorPicture>,
     cursor_on: Option<bool>,
     cursor_changed: bool,
+}
+
+impl Shared {
+    /// Arms a dmabuf retry once the display mode changes away from the failed scanout size.
+    /// Waits until `fallback_size` is seen first so QEMU's initial 2D console `ScanoutMap`
+    /// on listener registration (before GL readback starts) does not bounce back into dmabuf.
+    fn note_cpu_scanout(&mut self, width: u32, height: u32) {
+        let Some(fallback) = self.fallback_size else {
+            return;
+        };
+        if (width, height) == fallback {
+            self.seen_fallback_size = true;
+        } else if self.seen_fallback_size {
+            self.dmabuf_retry = true;
+        }
+    }
 }
 
 struct Listener {
@@ -83,9 +106,7 @@ impl Listener {
         if let Ok(mut shared) = self.shared.lock() {
             shared.dmabuf = None;
             shared.dmabuf_dirty = false;
-            if shared.fallback_size.is_some_and(|s| s != (width, height)) {
-                shared.dmabuf_retry = true;
-            }
+            shared.note_cpu_scanout(width, height);
             shared.surface = Surface::new(width, height, stride, pixman_format, data.to_vec());
             shared.dirty = true;
         }
@@ -170,9 +191,7 @@ impl MapListener {
         if let Ok(mut shared) = self.shared.lock() {
             shared.dmabuf = None;
             shared.dmabuf_dirty = false;
-            if shared.fallback_size.is_some_and(|s| s != (width, height)) {
-                shared.dmabuf_retry = true;
-            }
+            shared.note_cpu_scanout(width, height);
             shared.surface = Surface::shared(width, height, stride, pixman_format, file, offset.into());
             shared.dirty = true;
         }
@@ -257,7 +276,7 @@ impl Dmabuf2Listener {
             format: Format { fourcc, modifier },
             colour: Colour::SRGB,
         };
-        let generation = NEXT_DMABUF_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let generation = next_dmabuf_generation();
         if let Ok(mut shared) = self.shared.lock() {
             shared.dmabuf = Some(DmabufScanout { file, descriptor, generation });
             shared.dmabuf_dirty = true;
@@ -465,10 +484,12 @@ mod tests {
     /// QEMU's side of the listener's socket: a zbus peer that calls the listener's methods.
     fn listener_and_qemu(
         allow_dmabuf: bool,
+        fallback_size: Option<(u32, u32)>,
     ) -> (Arc<Mutex<Shared>>, zbus::blocking::Connection, zbus::blocking::Connection) {
         let (ours, qemu) = UnixStream::pair().unwrap();
-        let shared = Arc::new(Mutex::new(Shared::default()));
+        let shared = Arc::new(Mutex::new(Shared { fallback_size, ..Shared::default() }));
         let listener = Listener { shared: shared.clone(), wake: None, allow_dmabuf };
+        let map = MapListener { shared: shared.clone(), wake: None };
         let dmabuf2 = Dmabuf2Listener { shared: shared.clone(), wake: None };
         let guid = zbus::Guid::generate();
         let served = thread::spawn(move || {
@@ -477,6 +498,8 @@ mod tests {
                 .unwrap()
                 .p2p()
                 .serve_at(LISTENER_PATH, listener)
+                .unwrap()
+                .serve_at(LISTENER_PATH, map)
                 .unwrap();
             if allow_dmabuf {
                 builder = builder.serve_at(LISTENER_PATH, dmabuf2).unwrap();
@@ -488,11 +511,12 @@ mod tests {
     }
 
     const LISTENER: Option<&str> = Some("org.qemu.Display1.Listener");
+    const MAP: Option<&str> = Some("org.qemu.Display1.Listener.Unix.Map");
     const DMABUF2: Option<&str> = Some("org.qemu.Display1.Listener.Unix.ScanoutDMABUF2");
 
     #[test]
     fn a_dmabuf_scanout_then_disable_and_update_keep_the_slot() {
-        let (shared, _ours, qemu) = listener_and_qemu(true);
+        let (shared, _ours, qemu) = listener_and_qemu(true, None);
         let fd = rustix::fs::memfd_create("dmabuf-test", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
         let zfd = ZbusFd::from(fd);
         let scanout = (
@@ -514,6 +538,7 @@ mod tests {
 
         let mut frames = DbusFrames { shared, alive: Arc::new(AtomicBool::new(true)), allow_dmabuf: true };
         let slot = frames.newest_slot().expect("initial dmabuf scanout should be dirty");
+        assert_ne!(slot.generation & DMABUF_GENERATION_BIT, 0);
         assert_eq!(slot.descriptor.width, 1920);
         assert_eq!(slot.descriptor.height, 1080);
         assert_eq!(slot.descriptor.stride, 7680);
@@ -548,7 +573,7 @@ mod tests {
 
     #[test]
     fn a_scanout_then_an_update_through_dbus_land_in_the_picture() {
-        let (shared, _ours, qemu) = listener_and_qemu(true);
+        let (shared, _ours, qemu) = listener_and_qemu(true, None);
         let picture: Vec<u8> = (0..32).collect();
         let scanout = (4u32, 2u32, 16u32, PIXMAN_X8R8G8B8, picture.clone());
         qemu.call_method(None::<&str>, LISTENER_PATH, LISTENER, "Scanout", &scanout).unwrap();
@@ -565,7 +590,7 @@ mod tests {
 
     #[test]
     fn unsupported_dmabuf_geometry_and_cpu_only_interfaces() {
-        let (shared, _ours, qemu) = listener_and_qemu(true);
+        let (shared, _ours, qemu) = listener_and_qemu(true, None);
         let frames = DbusFrames { shared, alive: Arc::new(AtomicBool::new(true)), allow_dmabuf: true };
         let fd = rustix::fs::memfd_create("dmabuf-y0", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
         let scanout = (
@@ -586,7 +611,7 @@ mod tests {
         qemu.call_method(None::<&str>, LISTENER_PATH, DMABUF2, "ScanoutDMABUF2", &scanout).unwrap();
         assert!(frames.dmabuf_unsupported().is_some());
 
-        let (_shared2, _ours2, qemu2) = listener_and_qemu(false);
+        let (_shared2, _ours2, qemu2) = listener_and_qemu(false, None);
         let reply = qemu2
             .call_method(
                 None::<&str>,
@@ -599,5 +624,31 @@ mod tests {
         let ifaces: zbus::zvariant::OwnedValue = reply.body().deserialize().unwrap();
         let ifaces: Vec<String> = ifaces.try_into().unwrap();
         assert_eq!(ifaces, vec![LISTENER_MAP.to_owned()]);
+    }
+
+    #[test]
+    fn dmabuf_retry_waits_for_fallback_size_before_mode_change() {
+        let (shared, _ours, qemu) = listener_and_qemu(false, Some((1920, 1080)));
+        let frames = DbusFrames { shared, alive: Arc::new(AtomicBool::new(true)), allow_dmabuf: false };
+
+        let send_map = |width: u32, height: u32| {
+            let fd = rustix::fs::memfd_create("map-test", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+            let stride = width * 4;
+            let _ = rustix::fs::ftruncate(&fd, u64::from(stride) * u64::from(height));
+            let args = (ZbusFd::from(fd), 0u32, width, height, stride, PIXMAN_X8R8G8B8);
+            qemu.call_method(None::<&str>, LISTENER_PATH, MAP, "ScanoutMap", &args).unwrap();
+        };
+
+        // Initial 2D console surface on reconnect has a different size and must not bounce back.
+        send_map(640, 480);
+        assert!(!frames.dmabuf_retry());
+
+        // GL readback reaches the fallback mode: still no retry.
+        send_map(1920, 1080);
+        assert!(!frames.dmabuf_retry());
+
+        // Real mode change away from the fallback size arms the retry.
+        send_map(2560, 1440);
+        assert!(frames.dmabuf_retry());
     }
 }

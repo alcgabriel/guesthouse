@@ -128,11 +128,18 @@ impl WaylandScreen {
         // Pull newest GPU / forwarded / QEMU frame, unless the last one isn't on screen yet.
         let t0 = Instant::now();
         let paced = self.holding_for_frame_callback(t0);
+        let was_qemu = self.session.shows_qemu();
         let slot = if paced {
             None
         } else {
             self.session.newest_own_slot().or_else(|| self.session.newest_qemu_slot())
         };
+        if was_qemu
+            && !self.session.shows_qemu()
+            && let Some(own) = &mut self.own_surface
+        {
+            own.release_all();
+        }
 
         if let Some(slot) = slot {
             let d = slot.descriptor;
@@ -292,6 +299,10 @@ impl WaylandScreen {
                         self.session.disable_qemu_dmabuf(
                             "vulkan: Wayland WSI present failed on QEMU dmabuf; falling back to CPU readback",
                         );
+                        if let Some(own) = &mut self.own_surface {
+                            own.dmabuf_failed = false;
+                            own.release_all();
+                        }
                         self.ensure_sources();
                     } else {
                         self.session.log("vulkan: Wayland WSI present failed; falling back to linear dmabuf");

@@ -71,12 +71,23 @@ pub struct SlotKey {
     pub crop_h: i32,
 }
 
+/// Accepted dmabuf buffer layout used to gate `create_immed` after an async `create` succeeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DmabufLayout {
+    pub fourcc: u32,
+    pub modifier: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub offset: u64,
+}
+
 /// User data on `zwp_linux_buffer_params_v1` for non-fatal async `create` replies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BufferParamTag {
     pub owner: u32,
     pub key: SlotKey,
-    pub layout: (u32, u64, u32, u32, u32),
+    pub layout: DmabufLayout,
 }
 
 /// Marker user data on picture `wl_buffer` objects (buffers are tracked by their `ObjectId`).
@@ -122,7 +133,7 @@ pub struct OwnSurface {
     pub feedback_logged: bool,
     cached_buffers: HashMap<SlotKey, WlBuffer>,
     pending_buffers: HashSet<SlotKey>,
-    accepted_dmabuf_layouts: HashSet<(u32, u64, u32, u32, u32)>,
+    accepted_dmabuf_layouts: HashSet<DmabufLayout>,
     pending_slot: Option<PendingSlot>,
     holds: BufferHolds<ObjectId, WlBuffer>,
     cpu_shm: ShmPool,
@@ -385,7 +396,14 @@ impl OwnSurface {
             buf.clone()
         } else if is_dma {
             let dm = dmabuf.ok_or("no zwp_linux_dmabuf_v1")?;
-            let layout = (d.format.fourcc, d.format.modifier, d.width, d.height, d.stride);
+            let layout = DmabufLayout {
+                fourcc: d.format.fourcc,
+                modifier: d.format.modifier,
+                width: d.width,
+                height: d.height,
+                stride: d.stride,
+                offset: d.offset,
+            };
             let use_immed = dm.version() >= 2 && self.accepted_dmabuf_layouts.contains(&layout);
             let tag = BufferParamTag { owner: self.owner, key, layout };
             if !use_immed && self.pending_buffers.contains(&key) {
@@ -777,6 +795,7 @@ impl OwnSurface {
     pub fn release_all(&mut self) {
         self.pending_buffers.clear();
         self.pending_slot = None;
+        self.accepted_dmabuf_layouts.clear();
         for (_, buf) in self.cached_buffers.drain() {
             buf.destroy();
         }
