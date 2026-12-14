@@ -69,18 +69,30 @@ impl WaylandScreen {
         if let Some(sock) = self.session.gpu_socket.as_mut() {
             sock.keep_up();
         }
+        if self.session.qemu_dmabuf_unsupported() {
+            self.ensure_sources();
+        }
         let unlisted = self.own_surface.as_mut().and_then(|own| own.settle_unlisted(Instant::now()));
         let rows_unlisted = unlisted.as_ref().is_some_and(|note| note.gave_up && note.rows);
         if let Some(note) = unlisted {
             self.session.log(&note.text);
         }
-        // Handle dmabuf import failure automatically: tiles -> linear -> memory frames.
+        // Handle dmabuf import failure automatically: tiles -> linear -> memory frames (or QEMU CPU readback).
         if self.own_surface.as_ref().is_some_and(|o| o.dmabuf_failed) {
             if !self.vulkan_tried && !self.session.memory_frames {
                 self.try_enable_vulkan_offload();
             }
             if !self.use_vulkan {
-                if self.wants_tiles && !rows_unlisted {
+                if self.session.qemu_uses_dmabuf() {
+                    self.session.disable_qemu_dmabuf(
+                        "frames: QEMU dmabuf refused by compositor; falling back to CPU readback",
+                    );
+                    if let Some(own) = &mut self.own_surface {
+                        own.dmabuf_failed = false;
+                        own.release_all();
+                    }
+                    self.ensure_sources();
+                } else if self.wants_tiles && !rows_unlisted {
                     self.session
                         .log("frames: tiled dmabuf refused by compositor; falling back to linear dmabuf");
                     self.wants_tiles = false;
@@ -208,6 +220,7 @@ impl WaylandScreen {
             self.session.frames_shown += 1;
             self.session.bench.record_recv_to_commit(t0.elapsed());
         } else if !self.use_vulkan
+            && self.session.bar.has_picture
             && let (Some(own), Some(comp)) = (&mut self.own_surface, &self.compositor)
             && own.place(self.placement, comp, &self.qh)
         {
@@ -272,12 +285,19 @@ impl WaylandScreen {
                     gpu_reset::start_over(&self.session.context, &note, None, &[]);
                 }
                 Err(PresentError::DmabufUnsupported | PresentError::Failed) => {
-                    self.session.log("vulkan: Wayland WSI present failed; falling back to linear dmabuf");
                     self.last_slot_present = None;
                     self.vulkan = None;
                     self.use_vulkan = false;
-                    self.wants_tiles = false;
-                    self.reconnect_frame_socket();
+                    if self.session.qemu_uses_dmabuf() {
+                        self.session.disable_qemu_dmabuf(
+                            "vulkan: Wayland WSI present failed on QEMU dmabuf; falling back to CPU readback",
+                        );
+                        self.ensure_sources();
+                    } else {
+                        self.session.log("vulkan: Wayland WSI present failed; falling back to linear dmabuf");
+                        self.wants_tiles = false;
+                        self.reconnect_frame_socket();
+                    }
                 }
             }
         }

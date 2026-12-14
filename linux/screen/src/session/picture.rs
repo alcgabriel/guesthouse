@@ -27,14 +27,43 @@ impl ScreenSession {
         if !self.shows_qemu() {
             return;
         }
-        if self.qemu_display.as_ref().is_some_and(|q| !q.alive()) {
+        let want_dmabuf = self.qemu_dmabuf_allowed && !self.memory_frames;
+        if let Some(q) = &self.qemu_display
+            && (!q.alive() || q.dmabuf_unsupported() || (q.allows_dmabuf() && !want_dmabuf))
+        {
+            if q.dmabuf_unsupported() {
+                self.qemu_dmabuf_allowed = false;
+                self.log("frames: QEMU dmabuf scanout unsupported; reconnecting with CPU readback");
+            }
             self.qemu_display = None;
         }
         if self.qemu_display.is_none() {
             let path = self.run_folder.join(DISPLAY_SOCKET);
             if path.exists() {
-                self.qemu_display = Some(DbusFrames::connect(path, wake));
+                self.qemu_display = Some(DbusFrames::connect(path, wake, want_dmabuf));
             }
+        }
+    }
+
+    /// Whether QEMU's active display listener is advertising `ScanoutDMABUF2`.
+    pub fn qemu_uses_dmabuf(&self) -> bool {
+        self.shows_qemu() && self.qemu_display.as_ref().is_some_and(DbusFrames::allows_dmabuf)
+    }
+
+    /// Whether QEMU's active display listener received an unsupported dmabuf layout.
+    pub fn qemu_dmabuf_unsupported(&self) -> bool {
+        self.qemu_display.as_ref().is_some_and(DbusFrames::dmabuf_unsupported)
+    }
+
+    /// Disables QEMU D-Bus dmabuf scanouts and drops the current listener so `follow_qemu`
+    /// reconnects without `ScanoutDMABUF2` (falling back to CPU readback).
+    pub fn disable_qemu_dmabuf(&mut self, reason: &str) {
+        if self.qemu_dmabuf_allowed {
+            self.qemu_dmabuf_allowed = false;
+            self.log(reason);
+        }
+        if self.qemu_display.as_ref().is_some_and(DbusFrames::allows_dmabuf) {
+            self.qemu_display = None;
         }
     }
 
@@ -59,7 +88,9 @@ impl ScreenSession {
         if !self.shows_qemu() {
             return None;
         }
-        self.qemu_display.as_mut().and_then(FrameSource::newest_slot)
+        let slot = self.qemu_display.as_mut().and_then(FrameSource::newest_slot)?;
+        self.last_cpu_frame = None;
+        Some(slot)
     }
 
     /// QEMU's newest frame, if its picture is the one to show and it changed.

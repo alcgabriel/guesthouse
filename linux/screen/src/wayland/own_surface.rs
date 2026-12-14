@@ -76,6 +76,7 @@ pub struct SlotKey {
 pub struct BufferParamTag {
     pub owner: u32,
     pub key: SlotKey,
+    pub layout: (u32, u64, u32, u32, u32),
 }
 
 /// Marker user data on picture `wl_buffer` objects (buffers are tracked by their `ObjectId`).
@@ -121,6 +122,7 @@ pub struct OwnSurface {
     pub feedback_logged: bool,
     cached_buffers: HashMap<SlotKey, WlBuffer>,
     pending_buffers: HashSet<SlotKey>,
+    accepted_dmabuf_layouts: HashSet<(u32, u64, u32, u32, u32)>,
     pending_slot: Option<PendingSlot>,
     holds: BufferHolds<ObjectId, WlBuffer>,
     cpu_shm: ShmPool,
@@ -219,6 +221,7 @@ impl OwnSurface {
             feedback_logged: false,
             cached_buffers: HashMap::new(),
             pending_buffers: HashSet::new(),
+            accepted_dmabuf_layouts: HashSet::new(),
             pending_slot: None,
             holds: BufferHolds::default(),
             cpu_shm: ShmPool::new(),
@@ -382,12 +385,14 @@ impl OwnSurface {
             buf.clone()
         } else if is_dma {
             let dm = dmabuf.ok_or("no zwp_linux_dmabuf_v1")?;
-            let tag = BufferParamTag { owner: self.owner, key };
-            if dm.version() < 2 && self.pending_buffers.contains(&key) {
+            let layout = (d.format.fourcc, d.format.modifier, d.width, d.height, d.stride);
+            let use_immed = dm.version() >= 2 && self.accepted_dmabuf_layouts.contains(&layout);
+            let tag = BufferParamTag { owner: self.owner, key, layout };
+            if !use_immed && self.pending_buffers.contains(&key) {
                 self.pending_slot = Some(PendingSlot { key, slot, crop, cut_rect, sdr_nits: guest_sdr_nits });
                 return Ok(false);
             }
-            if let Some(buf) = create_dmabuf_buffer(dm, &slot.file, d, cut_rect, tag, qh)? {
+            if let Some(buf) = create_dmabuf_buffer(dm, &slot.file, d, cut_rect, tag, use_immed, qh)? {
                 self.cached_buffers.insert(key, buf.clone());
                 buf
             } else {
@@ -654,6 +659,7 @@ impl OwnSurface {
         match event {
             zwp_linux_buffer_params_v1::Event::Created { buffer } => {
                 self.pending_buffers.remove(&tag.key);
+                self.accepted_dmabuf_layouts.insert(tag.layout);
                 if let Some(old) = self.cached_buffers.insert(tag.key, buffer) {
                     let id = old.id();
                     if let Some(dead) = self.holds.retire(id, old) {
@@ -820,6 +826,7 @@ fn create_dmabuf_buffer<D>(
     d: Descriptor,
     crop: Option<Crop>,
     tag: BufferParamTag,
+    use_immed: bool,
     qh: &QueueHandle<D>,
 ) -> Result<Option<WlBuffer>, &'static str>
 where
@@ -843,7 +850,7 @@ where
     params.add(file.as_fd(), 0, offset, d.stride, mod_hi, mod_lo);
     let format = opaque_twin(d.format.fourcc);
     let flags = zwp_linux_buffer_params_v1::Flags::empty();
-    if dmabuf.version() >= 2 {
+    if use_immed {
         let buf = params.create_immed(width, height, format, flags, qh, PictureTag);
         params.destroy();
         Ok(Some(buf))

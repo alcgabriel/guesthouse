@@ -15,7 +15,7 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -29,6 +29,7 @@ const LISTENER_PATH: &str = "/org/qemu/Display1/Listener";
 const LISTENER_MAP: &str = "org.qemu.Display1.Listener.Unix.Map";
 const LISTENER_DMABUF2: &str = "org.qemu.Display1.Listener.Unix.ScanoutDMABUF2";
 const MOST_CURSOR_SIDE: i32 = 1024;
+static NEXT_DMABUF_GENERATION: AtomicU32 = AtomicU32::new(1);
 
 struct DmabufScanout {
     file: Arc<OwnedFd>,
@@ -42,7 +43,7 @@ struct Shared {
     dirty: bool,
     dmabuf: Option<DmabufScanout>,
     dmabuf_dirty: bool,
-    dmabuf_generation: u32,
+    dmabuf_unsupported: bool,
     cursor: Option<CursorPicture>,
     cursor_on: Option<bool>,
     cursor_changed: bool,
@@ -51,6 +52,7 @@ struct Shared {
 struct Listener {
     shared: Arc<Mutex<Shared>>,
     wake: Option<calloop::ping::Ping>,
+    allow_dmabuf: bool,
 }
 
 impl Listener {
@@ -65,7 +67,11 @@ impl Listener {
 impl Listener {
     #[zbus(property)]
     fn interfaces(&self) -> Vec<String> {
-        vec![LISTENER_MAP.to_owned(), LISTENER_DMABUF2.to_owned()]
+        if self.allow_dmabuf {
+            vec![LISTENER_MAP.to_owned(), LISTENER_DMABUF2.to_owned()]
+        } else {
+            vec![LISTENER_MAP.to_owned()]
+        }
     }
 
     // The pictures are taken as `&[u8]`, straight from the message: zbus fills a `Vec<u8>` one byte at
@@ -94,12 +100,16 @@ impl Listener {
 
     #[zbus(name = "UpdateDMABUF")]
     fn update_dmabuf(&self, _x: i32, _y: i32, _width: i32, _height: i32) {
+        let mut wake = false;
         if let Ok(mut shared) = self.shared.lock()
             && shared.dmabuf.is_some()
         {
             shared.dmabuf_dirty = true;
+            wake = true;
         }
-        self.notify();
+        if wake {
+            self.notify();
+        }
     }
 
     fn disable(&self) {}
@@ -185,18 +195,18 @@ impl Dmabuf2Listener {
     fn scanout_dmabuf2(
         &self,
         fd: Vec<ZbusFd>,
-        _x: u32,
-        _y: u32,
+        x: u32,
+        y: u32,
         width: u32,
         height: u32,
         offset: Vec<u32>,
         stride: Vec<u32>,
         num_planes: u32,
         fourcc: u32,
-        _backing_width: u32,
-        _backing_height: u32,
+        backing_width: u32,
+        backing_height: u32,
         modifier: u64,
-        _y0_top: bool,
+        y0_top: bool,
     ) {
         let (Some(first_fd), Some(&off), Some(&strd)) =
             (fd.into_iter().next(), offset.first(), stride.first())
@@ -207,10 +217,23 @@ impl Dmabuf2Listener {
             }
             return;
         };
-        if num_planes != 1 {
+        let max_dim = i32::MAX as u32;
+        if width == 0 || height == 0 || strd == 0 || width > max_dim || height > max_dim || strd > max_dim {
             if let Ok(mut shared) = self.shared.lock() {
                 shared.dmabuf = None;
                 shared.dmabuf_dirty = false;
+            }
+            return;
+        }
+        if num_planes != 1 || y0_top || x != 0 || y != 0 || backing_width != width || backing_height != height
+        {
+            if let Ok(mut shared) = self.shared.lock() {
+                shared.dmabuf = None;
+                shared.dmabuf_dirty = false;
+                shared.dmabuf_unsupported = true;
+            }
+            if let Some(ping) = &self.wake {
+                ping.ping();
             }
             return;
         }
@@ -223,11 +246,11 @@ impl Dmabuf2Listener {
             format: Format { fourcc, modifier },
             colour: Colour::SRGB,
         };
+        let generation = NEXT_DMABUF_GENERATION.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut shared) = self.shared.lock() {
-            let generation = shared.dmabuf_generation.wrapping_add(1);
-            shared.dmabuf_generation = generation;
             shared.dmabuf = Some(DmabufScanout { file, descriptor, generation });
             shared.dmabuf_dirty = true;
+            shared.surface = None;
             shared.dirty = false;
         }
         if let Some(ping) = &self.wake {
@@ -278,6 +301,7 @@ fn attach_and_run(
     shared: Arc<Mutex<Shared>>,
     alive: Arc<AtomicBool>,
     wake: Option<calloop::ping::Ping>,
+    allow_dmabuf: bool,
 ) -> io::Result<()> {
     let stream = UnixStream::connect(monitor)?;
     stream.set_read_timeout(Some(ANSWER_TIME))?;
@@ -311,16 +335,17 @@ fn attach_and_run(
         .map_err(io::Error::other)?;
 
     let listener_stream = UnixStream::from(listener_ours);
-    let _listener_conn = zbus::blocking::connection::Builder::async_io_unix_stream(listener_stream)
+    let mut builder = zbus::blocking::connection::Builder::async_io_unix_stream(listener_stream)
         .p2p()
-        .serve_at(LISTENER_PATH, Listener { shared: shared.clone(), wake: wake.clone() })
+        .serve_at(LISTENER_PATH, Listener { shared: shared.clone(), wake: wake.clone(), allow_dmabuf })
         .map_err(io::Error::other)?
         .serve_at(LISTENER_PATH, MapListener { shared: shared.clone(), wake: wake.clone() })
-        .map_err(io::Error::other)?
-        .serve_at(LISTENER_PATH, Dmabuf2Listener { shared, wake })
-        .map_err(io::Error::other)?
-        .build()
         .map_err(io::Error::other)?;
+    if allow_dmabuf {
+        builder =
+            builder.serve_at(LISTENER_PATH, Dmabuf2Listener { shared, wake }).map_err(io::Error::other)?;
+    }
+    let _listener_conn = builder.build().map_err(io::Error::other)?;
     drop(control);
     while alive.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(50));
@@ -331,18 +356,27 @@ fn attach_and_run(
 pub struct DbusFrames {
     shared: Arc<Mutex<Shared>>,
     alive: Arc<AtomicBool>,
+    allow_dmabuf: bool,
 }
 
 impl DbusFrames {
-    pub fn connect(monitor: PathBuf, wake: Option<calloop::ping::Ping>) -> Self {
+    pub fn connect(monitor: PathBuf, wake: Option<calloop::ping::Ping>, allow_dmabuf: bool) -> Self {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let alive = Arc::new(AtomicBool::new(true));
         let (s, a) = (shared.clone(), alive.clone());
         thread::spawn(move || {
-            let _ = attach_and_run(&monitor, s, a.clone(), wake);
+            let _ = attach_and_run(&monitor, s, a.clone(), wake, allow_dmabuf);
             a.store(false, Ordering::Relaxed);
         });
-        Self { shared, alive }
+        Self { shared, alive, allow_dmabuf }
+    }
+
+    pub fn allows_dmabuf(&self) -> bool {
+        self.allow_dmabuf
+    }
+
+    pub fn dmabuf_unsupported(&self) -> bool {
+        self.shared.lock().is_ok_and(|s| s.dmabuf_unsupported)
     }
 }
 
@@ -409,23 +443,25 @@ mod tests {
     use super::*;
 
     /// QEMU's side of the listener's socket: a zbus peer that calls the listener's methods.
-    fn listener_and_qemu() -> (Arc<Mutex<Shared>>, zbus::blocking::Connection, zbus::blocking::Connection) {
+    fn listener_and_qemu(
+        allow_dmabuf: bool,
+    ) -> (Arc<Mutex<Shared>>, zbus::blocking::Connection, zbus::blocking::Connection) {
         let (ours, qemu) = UnixStream::pair().unwrap();
         let shared = Arc::new(Mutex::new(Shared::default()));
-        let listener = Listener { shared: shared.clone(), wake: None };
+        let listener = Listener { shared: shared.clone(), wake: None, allow_dmabuf };
         let dmabuf2 = Dmabuf2Listener { shared: shared.clone(), wake: None };
         let guid = zbus::Guid::generate();
         let served = thread::spawn(move || {
-            zbus::blocking::connection::Builder::async_io_unix_stream(ours)
+            let mut builder = zbus::blocking::connection::Builder::async_io_unix_stream(ours)
                 .server(guid)
                 .unwrap()
                 .p2p()
                 .serve_at(LISTENER_PATH, listener)
-                .unwrap()
-                .serve_at(LISTENER_PATH, dmabuf2)
-                .unwrap()
-                .build()
-                .unwrap()
+                .unwrap();
+            if allow_dmabuf {
+                builder = builder.serve_at(LISTENER_PATH, dmabuf2).unwrap();
+            }
+            builder.build().unwrap()
         });
         let qemu = zbus::blocking::connection::Builder::async_io_unix_stream(qemu).p2p().build().unwrap();
         (shared, served.join().unwrap(), qemu)
@@ -436,7 +472,7 @@ mod tests {
 
     #[test]
     fn a_dmabuf_scanout_then_disable_and_update_keep_the_slot() {
-        let (shared, _ours, qemu) = listener_and_qemu();
+        let (shared, _ours, qemu) = listener_and_qemu(true);
         let fd = rustix::fs::memfd_create("dmabuf-test", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
         let zfd = ZbusFd::from(fd);
         let scanout = (
@@ -456,7 +492,7 @@ mod tests {
         );
         qemu.call_method(None::<&str>, LISTENER_PATH, DMABUF2, "ScanoutDMABUF2", &scanout).unwrap();
 
-        let mut frames = DbusFrames { shared, alive: Arc::new(AtomicBool::new(true)) };
+        let mut frames = DbusFrames { shared, alive: Arc::new(AtomicBool::new(true)), allow_dmabuf: true };
         let slot = frames.newest_slot().expect("initial dmabuf scanout should be dirty");
         assert_eq!(slot.descriptor.width, 1920);
         assert_eq!(slot.descriptor.height, 1080);
@@ -492,7 +528,7 @@ mod tests {
 
     #[test]
     fn a_scanout_then_an_update_through_dbus_land_in_the_picture() {
-        let (shared, _ours, qemu) = listener_and_qemu();
+        let (shared, _ours, qemu) = listener_and_qemu(true);
         let picture: Vec<u8> = (0..32).collect();
         let scanout = (4u32, 2u32, 16u32, PIXMAN_X8R8G8B8, picture.clone());
         qemu.call_method(None::<&str>, LISTENER_PATH, LISTENER, "Scanout", &scanout).unwrap();
@@ -505,5 +541,43 @@ mod tests {
         assert_eq!(surface.pixels[20..28], [9; 8]);
         assert_eq!(surface.pixels[28..], picture[28..]);
         assert!(shared.dirty);
+    }
+
+    #[test]
+    fn unsupported_dmabuf_geometry_and_cpu_only_interfaces() {
+        let (shared, _ours, qemu) = listener_and_qemu(true);
+        let frames = DbusFrames { shared, alive: Arc::new(AtomicBool::new(true)), allow_dmabuf: true };
+        let fd = rustix::fs::memfd_create("dmabuf-y0", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        let scanout = (
+            vec![ZbusFd::from(fd)],
+            0u32,
+            0u32,
+            1920u32,
+            1080u32,
+            vec![0u32],
+            vec![7680u32],
+            1u32,
+            0x34325258u32,
+            1920u32,
+            1080u32,
+            0u64,
+            true,
+        );
+        qemu.call_method(None::<&str>, LISTENER_PATH, DMABUF2, "ScanoutDMABUF2", &scanout).unwrap();
+        assert!(frames.dmabuf_unsupported());
+
+        let (_shared2, _ours2, qemu2) = listener_and_qemu(false);
+        let reply = qemu2
+            .call_method(
+                None::<&str>,
+                LISTENER_PATH,
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &("org.qemu.Display1.Listener", "Interfaces"),
+            )
+            .unwrap();
+        let ifaces: zbus::zvariant::OwnedValue = reply.body().deserialize().unwrap();
+        let ifaces: Vec<String> = ifaces.try_into().unwrap();
+        assert_eq!(ifaces, vec![LISTENER_MAP.to_owned()]);
     }
 }
