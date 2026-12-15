@@ -117,7 +117,7 @@ pub fn max_vram_gib_for(context: &Context, machine: &Machine) -> u32 {
             video_budget_gib(amd_video_memory(&context.pci_devices.join(pci))) as u32
         }
         (Some(GpuMaker::Intel), Some(pci)) => {
-            let total = crate::render_cards::render_card(context, GpuMaker::Intel, pci)
+            let total = crate::linux::xe::xe_card(context, pci)
                 .and_then(|card| crate::card_share::whole_card::intel_vram(&card.render_node))
                 .map_or(0, |(_, total)| total);
             video_budget_gib(total) as u32
@@ -245,5 +245,21 @@ mod tests {
         on_intel.kind = crate::machine::Kind::Windows;
         on_intel.use_windows_card(GpuMaker::Intel, "0000:03:00.0");
         assert_eq!(max_vram_gib_for(&context, &on_intel), 0);
+    }
+
+    #[test]
+    fn an_i915_intel_card_is_not_queried_as_xe() {
+        use crate::linux::amd::stand_in::fake_render_node;
+        use crate::linux::xe::stand_in::fake_driver;
+        let scratch = Scratch::new();
+        let mut context = scratch_context(&scratch);
+        context.drm_class = scratch.path("drm");
+        let pci = "0000:00:02.0";
+        fake_render_node(&scratch, 128, pci, "0x8086", 0x9a49);
+        fake_driver(&scratch, pci, "i915");
+        let mut on_i915 = Machine::new("i", "Intel", "/d", "/v");
+        on_i915.kind = crate::machine::Kind::Windows;
+        on_i915.use_windows_card(GpuMaker::Intel, pci);
+        assert_eq!(max_vram_gib_for(&context, &on_i915), 0);
     }
 }

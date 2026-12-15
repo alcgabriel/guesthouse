@@ -700,21 +700,6 @@ fn a_new_queues_data_goes_back_as_it_came_with_no_token_written() {
 }
 
 #[test]
-fn a_card_the_hosts_desktop_has_filled_leaves_the_guest_listening() {
-    let mut busy = card::tests::battlemage();
-    for region in busy.regions.iter_mut().filter(|region| region.class == xe_query::MemoryRegion::VRAM) {
-        region.used = region.total - (3200 << 20);
-    }
-    let mut backend = IntelBackend::from_card(busy).unwrap();
-    let xe = xe::fake::FakeXe::default();
-    let open = || Ok(Box::new(xe.clone()) as Box<dyn Xe + Send>);
-    backend.start_work_on_card(Stage::asked(None), open, None);
-    assert_eq!(backend.stage(), Stage::Listen, "146 MiB past the reserve is no room for a guest");
-    assert_eq!(backend.video_memory_cap(), None);
-    assert_eq!(xe.live(), 0);
-}
-
-#[test]
 fn discrete_xe2_binds_compressed_allocations_with_pat9_and_falls_back_when_selftest_fails() {
     let mut backend = IntelBackend::from_card(card::tests::battlemage()).unwrap();
     let xe = xe::fake::FakeXe::default();

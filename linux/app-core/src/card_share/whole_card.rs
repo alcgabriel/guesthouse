@@ -53,12 +53,12 @@ pub fn nvidia(snapshot: Option<&Snapshot>) -> WholeCard {
 }
 
 /// An Intel `xe` card's cumulative idle residency in milliseconds for its main GT.
-pub fn intel_idle_ms(device: &Path) -> Option<u64> {
+pub(crate) fn intel_idle_ms(device: &Path) -> Option<u64> {
     number(&device.join(XE_GT0_IDLE_MS))
 }
 
 /// Whole-card busy percentage from two `idle_residency_ms` readings `elapsed_ms` apart.
-pub fn intel_busy_percent(before_idle_ms: u64, now_idle_ms: u64, elapsed_ms: u64) -> Option<u32> {
+pub(crate) fn intel_busy_percent(before_idle_ms: u64, now_idle_ms: u64, elapsed_ms: u64) -> Option<u32> {
     if elapsed_ms == 0 {
         return None;
     }
@@ -68,14 +68,15 @@ pub fn intel_busy_percent(before_idle_ms: u64, now_idle_ms: u64, elapsed_ms: u64
 }
 
 /// Sums VRAM regions from an open Intel `xe` DRM device via `DRM_IOCTL_XE_DEVICE_QUERY`.
-pub fn intel_vram(render_node: &Path) -> Option<(u64, u64)> {
+/// Callers must verify the card is bound to `xe` first.
+pub(crate) fn intel_vram(render_node: &Path) -> Option<(u64, u64)> {
     let file = File::open(render_node).ok()?;
     let answer = xe_query::ask(&file, xe_query::kind::MEMORY_REGIONS).ok()?;
     intel_vram_from_regions(&MemoryRegion::parse_all(&answer))
 }
 
 /// Sums `(used, total)` across all `VRAM` memory regions.
-pub fn intel_vram_from_regions(regions: &[MemoryRegion]) -> Option<(u64, u64)> {
+pub(crate) fn intel_vram_from_regions(regions: &[MemoryRegion]) -> Option<(u64, u64)> {
     let mut used = 0u64;
     let mut total = 0u64;
     for region in regions {
@@ -88,7 +89,7 @@ pub fn intel_vram_from_regions(regions: &[MemoryRegion]) -> Option<(u64, u64)> {
 }
 
 /// An Intel `xe` card, from its idle residency delta and VRAM query.
-pub fn intel(
+pub(crate) fn intel(
     render_node: Option<&Path>,
     before_idle_ms: Option<u64>,
     now_idle_ms: Option<u64>,

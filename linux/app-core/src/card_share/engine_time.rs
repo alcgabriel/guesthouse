@@ -17,9 +17,6 @@ pub struct Look {
     /// When it was taken, on a clock that only goes forward.
     pub at: Duration,
     pub clients: Vec<Client>,
-    /// Whole-card idle residency (ms) at `at`, for drivers like `xe` that expose cumulative
-    /// idle residency rather than an instantaneous busy percentage.
-    pub card_idle_ms: Option<u64>,
 }
 
 #[derive(Default)]
@@ -84,7 +81,7 @@ mod tests {
     const SECOND: Duration = Duration::from_secs(1);
 
     fn look(at: Duration, clients: &[Client]) -> Look {
-        Look { at, clients: clients.to_vec(), card_idle_ms: None }
+        Look { at, clients: clients.to_vec() }
     }
 
     fn with(client: &Client, name: &str, busy: u64, clock: Option<u64>) -> Client {

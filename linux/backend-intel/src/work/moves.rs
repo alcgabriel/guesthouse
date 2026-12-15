@@ -344,7 +344,7 @@ mod tests {
         card.gts[0].ip.minor = minor;
         let xe = FakeXe::default();
         let work =
-            CardWork::new(Box::new(xe.clone()), &card, Stage::Everything, 1 << 40, Keying::BindingIndex);
+            CardWork::new(Box::new(xe.clone()), &card, Stage::Everything, Keying::BindingIndex);
         Rig::on(work.unwrap(), xe)
     }
 
