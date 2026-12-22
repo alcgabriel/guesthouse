@@ -80,6 +80,14 @@
 #define GH_STREAM_LEGACY_LNK_SHARE     L"\\DosDevices\\KosmShare"
 #define GH_STREAM_LEGACY_DEV_VDEC      L"\\Device\\KosmVdec"
 
+/*
+ * Who may open a channel that programs of whoever is signed in use: SYSTEM,
+ * administrators and people signed in at the screen or by Remote Desktop. It is
+ * what the Mac's agent gives those ports too (GrantSessionPorts). The others
+ * are SYSTEM's and administrators' alone.
+ */
+#define GH_STREAM_SDDL_SESSION     L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
+
 /* {4B4F534D-4255-5331-8000-000000000001} */
 DEFINE_GUID(GUID_GHBUS_INTERFACE_STANDARD,
 	    0x4B4F534Du, 0x4255u, 0x5331u,

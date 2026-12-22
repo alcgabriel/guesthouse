@@ -37,6 +37,7 @@ typedef struct _GH_STREAM_SPEC {
 	uint32_t MsixVec;
 	uint32_t TxDbQueue;
 	uint32_t RxDbQueue;
+	BOOLEAN  ForSessions; /* programs of whoever is signed in open it */
 } GH_STREAM_SPEC;
 
 static const GH_STREAM_SPEC GhStreamSpecs[GH_STREAM_CH_COUNT] = {
@@ -55,7 +56,8 @@ static const GH_STREAM_SPEC GhStreamSpecs[GH_STREAM_CH_COUNT] = {
 		GH_STREAM_AGENT_RX_DATA_SIZE,
 		GH_BUS_MSIX_STREAM_AGENT,
 		GH_STREAM_CH_AGENT * 2u,
-		GH_STREAM_CH_AGENT * 2u + 1u
+		GH_STREAM_CH_AGENT * 2u + 1u,
+		FALSE
 	},
 	[GH_STREAM_CH_CLIPBOARD] = {
 		"clipboard",
@@ -72,7 +74,8 @@ static const GH_STREAM_SPEC GhStreamSpecs[GH_STREAM_CH_COUNT] = {
 		GH_STREAM_CLIPBOARD_RX_DATA_SIZE,
 		GH_BUS_MSIX_STREAM_CLIPBOARD,
 		GH_STREAM_CH_CLIPBOARD * 2u,
-		GH_STREAM_CH_CLIPBOARD * 2u + 1u
+		GH_STREAM_CH_CLIPBOARD * 2u + 1u,
+		TRUE
 	},
 	[GH_STREAM_CH_DROP] = {
 		"drop",
@@ -89,7 +92,8 @@ static const GH_STREAM_SPEC GhStreamSpecs[GH_STREAM_CH_COUNT] = {
 		GH_STREAM_DROP_RX_DATA_SIZE,
 		GH_BUS_MSIX_STREAM_DROP,
 		GH_STREAM_CH_DROP * 2u,
-		GH_STREAM_CH_DROP * 2u + 1u
+		GH_STREAM_CH_DROP * 2u + 1u,
+		FALSE
 	},
 	[GH_STREAM_CH_VDEC] = {
 		"vdec",
@@ -106,7 +110,8 @@ static const GH_STREAM_SPEC GhStreamSpecs[GH_STREAM_CH_COUNT] = {
 		GH_STREAM_VDEC_RX_DATA_SIZE,
 		GH_BUS_MSIX_STREAM_VDEC,
 		GH_STREAM_CH_VDEC * 2u,
-		GH_STREAM_CH_VDEC * 2u + 1u
+		GH_STREAM_CH_VDEC * 2u + 1u,
+		TRUE
 	},
 	[GH_STREAM_CH_APPS] = {
 		"apps",
@@ -123,7 +128,8 @@ static const GH_STREAM_SPEC GhStreamSpecs[GH_STREAM_CH_COUNT] = {
 		GH_STREAM_APPS_RX_DATA_SIZE,
 		GH_BUS_MSIX_STREAM_APPS,
 		GH_STREAM_CH_APPS * 2u,
-		GH_STREAM_CH_APPS * 2u + 1u
+		GH_STREAM_CH_APPS * 2u + 1u,
+		TRUE
 	},
 	[GH_STREAM_CH_SHARE] = {
 		"share",
@@ -140,7 +146,8 @@ static const GH_STREAM_SPEC GhStreamSpecs[GH_STREAM_CH_COUNT] = {
 		GH_STREAM_SHARE_RX_DATA_SIZE,
 		GH_BUS_MSIX_STREAM_SHARE,
 		GH_STREAM_CH_SHARE * 2u,
-		GH_STREAM_CH_SHARE * 2u + 1u
+		GH_STREAM_CH_SHARE * 2u + 1u,
+		FALSE
 	},
 };
 
@@ -333,6 +340,7 @@ static NTSTATUS GhStreamCreateChannelDevice(PGH_STREAM_DEVICE_CONTEXT DevCtx,
 {
 	WDFDRIVER driver = WdfDeviceGetDriver(DevCtx->Device);
 	PWDFDEVICE_INIT devInit;
+	UNICODE_STRING sessionSddl;
 	UNICODE_STRING devName;
 	UNICODE_STRING symLink;
 	WDF_FILEOBJECT_CONFIG fileCfg;
@@ -341,8 +349,13 @@ static NTSTATUS GhStreamCreateChannelDevice(PGH_STREAM_DEVICE_CONTEXT DevCtx,
 	WDFDEVICE ctrlDev = NULL;
 	NTSTATUS status;
 
+	/*
+	 * The host's scripts and the machine's token travel on the agent's
+	 * channel, so whoever has it open can read them and answer in its place.
+	 */
+	RtlInitUnicodeString(&sessionSddl, GH_STREAM_SDDL_SESSION);
 	devInit = WdfControlDeviceInitAllocate(
-		driver, &SDDL_DEVOBJ_SYS_ALL_ADM_RWX_WORLD_RW_RES_R);
+		driver, Ch->Spec->ForSessions ? &sessionSddl : &SDDL_DEVOBJ_SYS_ALL_ADM_ALL);
 	if (!devInit)
 		return STATUS_INSUFFICIENT_RESOURCES;
 

@@ -34,6 +34,14 @@ CopyFiles = GhStream_CopyFiles
 [GhStream_CopyFiles]
 ghstream.sys
 
+; For the device itself, which no program opens. The channels' own devices get
+; theirs from the driver.
+[GhStream_Install.NT.HW]
+AddReg = GhStream_Security
+
+[GhStream_Security]
+HKR,, Security,, "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+
 [GhStream_Install.NT.Services]
 AddService = ghstream, 0x00000002, GhStream_Service
 
