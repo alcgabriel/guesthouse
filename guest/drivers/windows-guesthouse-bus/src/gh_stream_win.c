@@ -648,13 +648,6 @@ static NTSTATUS NTAPI GhStreamEvtDevicePrepareHardware(
 	if (!NT_SUCCESS(status))
 		return status;
 
-	status = devCtx->BusIf.RegisterEpochCallback(
-		devCtx->BusIf.InterfaceHeader.Context,
-		GH_BUS_SVC_STREAM, GhStreamOnEpoch, devCtx);
-	if (!NT_SUCCESS(status))
-		return status;
-	devCtx->EpochRegistered = TRUE;
-
 	for (i = 0; i < GH_STREAM_CH_COUNT; i++) {
 		PGH_STREAM_CHANNEL ch = &devCtx->Channels[i];
 		const GH_STREAM_SPEC *spec = &GhStreamSpecs[i];
@@ -713,16 +706,18 @@ static NTSTATUS NTAPI GhStreamEvtDevicePrepareHardware(
 			 (unsigned int)spec->RxDbQueue);
 	}
 
+	/* It goes through every channel's queues, so it waits until all are there. */
+	status = devCtx->BusIf.RegisterEpochCallback(
+		devCtx->BusIf.InterfaceHeader.Context,
+		GH_BUS_SVC_STREAM, GhStreamOnEpoch, devCtx);
+	if (!NT_SUCCESS(status))
+		goto err_teardown;
+	devCtx->EpochRegistered = TRUE;
+
 	return STATUS_SUCCESS;
 
 err_teardown:
 	GhStreamTeardownChannels(devCtx);
-	if (devCtx->EpochRegistered) {
-		devCtx->BusIf.UnregisterEpochCallback(
-			devCtx->BusIf.InterfaceHeader.Context,
-			GH_BUS_SVC_STREAM);
-		devCtx->EpochRegistered = FALSE;
-	}
 	return status;
 }
 
