@@ -544,22 +544,24 @@ static VOID GhStreamTeardownChannels(PGH_STREAM_DEVICE_CONTEXT DevCtx)
 
 	for (i = 0; i < GH_STREAM_CH_COUNT; i++) {
 		PGH_STREAM_CHANNEL ch = &DevCtx->Channels[i];
-		WDFQUEUE defQ = ch->DefaultQueue;
-		WDFQUEUE readQ = ch->PendingReadQueue;
-		WDFQUEUE writeQ = ch->PendingWriteQueue;
 		WDFDEVICE ctrlDev = ch->ControlDevice;
+
+		/*
+		 * A read or write that was past its look at Disconnected may still
+		 * park its request, so the queues it parks them in stay until the
+		 * default queue has none running.
+		 */
+		if (ch->DefaultQueue)
+			WdfIoQueuePurgeSynchronously(ch->DefaultQueue);
+		if (ch->PendingReadQueue)
+			WdfIoQueuePurgeSynchronously(ch->PendingReadQueue);
+		if (ch->PendingWriteQueue)
+			WdfIoQueuePurgeSynchronously(ch->PendingWriteQueue);
 
 		ch->DefaultQueue = NULL;
 		ch->PendingReadQueue = NULL;
 		ch->PendingWriteQueue = NULL;
 		ch->ControlDevice = NULL;
-
-		if (defQ)
-			WdfIoQueuePurgeSynchronously(defQ);
-		if (readQ)
-			WdfIoQueuePurgeSynchronously(readQ);
-		if (writeQ)
-			WdfIoQueuePurgeSynchronously(writeQ);
 
 		if (ch->LegacyDevSymLinkCreated && ch->Spec && ch->Spec->LegacyDevSymLinkName) {
 			UNICODE_STRING legacyDevLink;
