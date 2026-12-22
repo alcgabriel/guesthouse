@@ -180,8 +180,15 @@ typedef struct _GH_STREAM_CHANNEL {
 	volatile LONG Epoch;
 } GH_STREAM_CHANNEL, *PGH_STREAM_CHANNEL;
 
+/*
+ * A control device whose handle a program still has open outlives the STREAM
+ * device it was made for, whose context holds the channel. Teardown takes the
+ * channel away under Lock, and the file callbacks, which can come later still,
+ * hold Lock for as long as they use it.
+ */
 typedef struct _GH_STREAM_CTRL_CONTEXT {
-	PGH_STREAM_CHANNEL Channel;
+	KSPIN_LOCK           Lock;
+	PGH_STREAM_CHANNEL Channel; /* NULL once torn down */
 } GH_STREAM_CTRL_CONTEXT, *PGH_STREAM_CTRL_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(GH_STREAM_CTRL_CONTEXT, GhStreamGetCtrlContext)
@@ -361,6 +368,7 @@ static NTSTATUS GhStreamCreateChannelDevice(PGH_STREAM_DEVICE_CONTEXT DevCtx,
 	if (!NT_SUCCESS(status))
 		return status;
 
+	KeInitializeSpinLock(&GhStreamGetCtrlContext(ctrlDev)->Lock);
 	GhStreamGetCtrlContext(ctrlDev)->Channel = Ch;
 	Ch->ControlDevice = ctrlDev;
 
@@ -554,6 +562,16 @@ static VOID GhStreamTeardownChannels(PGH_STREAM_DEVICE_CONTEXT DevCtx)
 			RtlInitUnicodeString(&legacyLink, ch->Spec->LegacySymLinkName);
 			(void)IoDeleteSymbolicLink(&legacyLink);
 			ch->LegacySymLinkCreated = FALSE;
+		}
+
+		/* The queues' callbacks are done. A close may still come, or be running. */
+		if (ctrlDev) {
+			PGH_STREAM_CTRL_CONTEXT ctrl = GhStreamGetCtrlContext(ctrlDev);
+			KIRQL irql;
+
+			KeAcquireSpinLock(&ctrl->Lock, &irql);
+			ctrl->Channel = NULL;
+			KeReleaseSpinLock(&ctrl->Lock, irql);
 		}
 
 		if (ch->CompatSymLinkCreated && ch->Spec && ch->Spec->CompatSymLinkName) {

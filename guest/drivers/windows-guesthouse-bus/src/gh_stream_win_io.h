@@ -348,13 +348,17 @@ static VOID NTAPI GhStreamEvtFileCreate(
 	_In_ WDFFILEOBJECT FileObject)
 {
 	PGH_STREAM_CTRL_CONTEXT ctrlCtx = GhStreamGetCtrlContext(Device);
-	PGH_STREAM_CHANNEL ch = ctrlCtx->Channel;
+	PGH_STREAM_CHANNEL ch;
+	KIRQL irql;
 	NTSTATUS status;
 
 	UNREFERENCED_PARAMETER(FileObject);
 
-	if (InterlockedCompareExchange(&ch->Opened, 1, 0) != 0) {
-		WdfRequestComplete(Request, STATUS_DEVICE_BUSY);
+	KeAcquireSpinLock(&ctrlCtx->Lock, &irql);
+	ch = ctrlCtx->Channel;
+	if (!ch || InterlockedCompareExchange(&ch->Opened, 1, 0) != 0) {
+		KeReleaseSpinLock(&ctrlCtx->Lock, irql);
+		WdfRequestComplete(Request, ch ? STATUS_DEVICE_BUSY : STATUS_NO_SUCH_DEVICE);
 		return;
 	}
 
@@ -378,6 +382,7 @@ static VOID NTAPI GhStreamEvtFileCreate(
 
 	if (!NT_SUCCESS(status))
 		InterlockedExchange(&ch->Opened, 0);
+	KeReleaseSpinLock(&ctrlCtx->Lock, irql);
 
 	WdfRequestComplete(Request, status);
 }
@@ -386,7 +391,16 @@ static VOID NTAPI GhStreamEvtFileClose(_In_ WDFFILEOBJECT FileObject)
 {
 	WDFDEVICE device = WdfFileObjectGetDevice(FileObject);
 	PGH_STREAM_CTRL_CONTEXT ctrlCtx = GhStreamGetCtrlContext(device);
-	PGH_STREAM_CHANNEL ch = ctrlCtx->Channel;
+	PGH_STREAM_CHANNEL ch;
+	KIRQL irql;
+
+	KeAcquireSpinLock(&ctrlCtx->Lock, &irql);
+	ch = ctrlCtx->Channel;
+	if (!ch) {
+		/* The device went before the handle did, and took the rings with it. */
+		KeReleaseSpinLock(&ctrlCtx->Lock, irql);
+		return;
+	}
 
 	WdfSpinLockAcquire(ch->IoLock);
 	if (InterlockedCompareExchange(&ch->Disconnected, 0, 0) == 0 &&
@@ -400,6 +414,7 @@ static VOID NTAPI GhStreamEvtFileClose(_In_ WDFFILEOBJECT FileObject)
 	WdfSpinLockRelease(ch->IoLock);
 
 	InterlockedExchange(&ch->Opened, 0);
+	KeReleaseSpinLock(&ctrlCtx->Lock, irql);
 }
 
 static VOID NTAPI GhStreamEvtIoRead(
