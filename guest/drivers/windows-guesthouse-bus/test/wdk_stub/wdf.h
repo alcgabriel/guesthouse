@@ -496,6 +496,8 @@ extern NTSTATUS NTAPI WdfIoQueueRetrieveNextRequest(WDFQUEUE Queue,
 extern VOID NTAPI WdfIoQueuePurgeSynchronously(WDFQUEUE Queue);
 extern NTSTATUS NTAPI WdfRequestForwardToIoQueue(WDFREQUEST Request,
 						 WDFQUEUE DestinationQueue);
+extern WDFQUEUE NTAPI WdfRequestGetIoQueue(WDFREQUEST Request);
+extern NTSTATUS NTAPI WdfRequestRequeue(WDFREQUEST Request);
 extern VOID NTAPI WdfRequestComplete(WDFREQUEST Request, NTSTATUS Status);
 extern VOID NTAPI WdfRequestCompleteWithInformation(WDFREQUEST Request,
 						    NTSTATUS Status,

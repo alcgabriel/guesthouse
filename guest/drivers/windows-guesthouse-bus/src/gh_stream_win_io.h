@@ -12,6 +12,18 @@
  * Non-Blocking Ring Read / Write Execution & Pending Request Drainage
  * ------------------------------------------------------------------------ */
 
+/*
+ * Leaves a request waiting in Queue. One that a drain took out of there, and that
+ * another request beat to the bytes or the room, goes back to its head: the framework
+ * refuses to forward a request to the queue it came from.
+ */
+static NTSTATUS GhStreamParkRequest(WDFREQUEST Request, WDFQUEUE Queue)
+{
+	if (WdfRequestGetIoQueue(Request) == Queue)
+		return WdfRequestRequeue(Request);
+	return WdfRequestForwardToIoQueue(Request, Queue);
+}
+
 static BOOLEAN GhStreamProcessReadRequest(PGH_STREAM_CHANNEL Ch,
 					    WDFREQUEST Request,
 					    SIZE_T Length,
@@ -89,8 +101,8 @@ static BOOLEAN GhStreamProcessReadRequest(PGH_STREAM_CHANNEL Ch,
 			    !GhStreamHostConnected(Ch)) {
 				GhWriteOnce32(&rxHdr->cons_sleeping, 0u);
 			} else {
-				status = WdfRequestForwardToIoQueue(Request,
-								    Ch->PendingReadQueue);
+				status = GhStreamParkRequest(Request,
+							       Ch->PendingReadQueue);
 				if (NT_SUCCESS(status)) {
 					parkNow = TRUE;
 				} else {
@@ -198,7 +210,7 @@ static BOOLEAN GhStreamProcessWriteRequest(PGH_STREAM_CHANNEL Ch,
 					if (GhReadOnce32(&txHdr->cons_sleeping) != 0u)
 						GhStreamRingDoorbell(Ch, Ch->Spec->TxDbQueue);
 
-					status = WdfRequestForwardToIoQueue(
+					status = GhStreamParkRequest(
 						Request, Ch->PendingWriteQueue);
 					if (NT_SUCCESS(status)) {
 						parkNow = TRUE;

@@ -59,6 +59,9 @@ NTSTATUS NTAPI WdfRequestForwardToIoQueue(WDFREQUEST request, WDFQUEUE queue)
 	return STATUS_SUCCESS;
 }
 
+WDFQUEUE NTAPI WdfRequestGetIoQueue(WDFREQUEST request) { (void)request; return NULL; }
+NTSTATUS NTAPI WdfRequestRequeue(WDFREQUEST request) { (void)request; return STATUS_SUCCESS; }
+
 NTSTATUS NTAPI WdfIoQueueRetrieveNextRequest(WDFQUEUE queue, WDFREQUEST *out)
 {
 	int i = queue == ch.PendingWriteQueue;
