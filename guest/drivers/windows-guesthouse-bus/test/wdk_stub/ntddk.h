@@ -100,6 +100,7 @@ typedef intptr_t LONG_PTR, *PLONG_PTR;
 typedef int32_t NTSTATUS, *PNTSTATUS;
 typedef UCHAR KIRQL, *PKIRQL;
 typedef ULONG_PTR KSPIN_LOCK, *PKSPIN_LOCK;
+typedef ULONG_PTR EX_PUSH_LOCK, *PEX_PUSH_LOCK;
 typedef ULONG_PTR KAFFINITY;
 typedef ULONG ACCESS_MASK;
 typedef ULONG DEVICE_TYPE;
@@ -424,6 +425,7 @@ struct _DRIVER_OBJECT {
 	PDRIVER_DISPATCH MajorFunction[28];
 };
 
+#define IRP_MJ_CREATE               0x00
 #define IRP_MJ_PNP                  0x1B
 #define IRP_MN_QUERY_INTERFACE      0x08
 #define IO_NO_INCREMENT             0
@@ -531,6 +533,14 @@ extern BOOLEAN NTAPI KeSetTimerEx(PKTIMER Timer, LARGE_INTEGER DueTime,
 				  LONG Period, PKDPC Dpc);
 extern BOOLEAN NTAPI KeCancelTimer(PKTIMER Timer);
 extern VOID NTAPI KeFlushQueuedDpcs(VOID);
+extern VOID NTAPI IoCompleteRequest(PIRP Irp, SCHAR PriorityBoost);
+extern VOID NTAPI KeEnterCriticalRegion(VOID);
+extern VOID NTAPI KeLeaveCriticalRegion(VOID);
+extern VOID NTAPI ExInitializePushLock(PEX_PUSH_LOCK PushLock);
+extern VOID NTAPI ExAcquirePushLockShared(PEX_PUSH_LOCK PushLock);
+extern VOID NTAPI ExReleasePushLockShared(PEX_PUSH_LOCK PushLock);
+extern VOID NTAPI ExAcquirePushLockExclusive(PEX_PUSH_LOCK PushLock);
+extern VOID NTAPI ExReleasePushLockExclusive(PEX_PUSH_LOCK PushLock);
 extern ULONGLONG NTAPI KeQueryInterruptTime(VOID);
 extern LARGE_INTEGER NTAPI KeQueryPerformanceCounter(_Out_opt_ PLARGE_INTEGER PerformanceFrequency);
 extern PDEVICE_OBJECT NTAPI IoGetAttachedDeviceReference(PDEVICE_OBJECT DeviceObject);

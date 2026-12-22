@@ -332,6 +332,52 @@ static VOID GhStreamRingDoorbell(PGH_STREAM_CHANNEL Ch, uint32_t QueueId)
 #include "gh_stream_win_io.h"
 
 /* ------------------------------------------------------------------------
+ * Opens Against a Control Device That Goes
+ * ------------------------------------------------------------------------ */
+
+/*
+ * Windows may let an open through, then the device it is for is deleted, and
+ * only then does the open reach the driver. The framework finds its own device
+ * through DeviceExtension, which it has cleared by then, and does not look
+ * whether it has. So each open comes here first: a delete waits while the
+ * framework has one, and one that comes after the delete ends here. A handle
+ * that is open needs none of this: the framework keeps the device until it
+ * closes, and Windows lets no second open through meanwhile.
+ */
+static EX_PUSH_LOCK     GhStreamOpenLock;
+static PDRIVER_DISPATCH GhStreamFrameworkCreate;
+
+static NTSTATUS NTAPI GhStreamDispatchCreate(
+	_In_ PDEVICE_OBJECT DeviceObject,
+	_Inout_ PIRP Irp)
+{
+	NTSTATUS status;
+
+	KeEnterCriticalRegion();
+	ExAcquirePushLockShared(&GhStreamOpenLock);
+	if (DeviceObject->DeviceExtension) {
+		status = GhStreamFrameworkCreate(DeviceObject, Irp);
+	} else {
+		status = STATUS_NO_SUCH_DEVICE;
+		Irp->IoStatus.Status = status;
+		Irp->IoStatus.Information = 0;
+		IoCompleteRequest(Irp, IO_NO_INCREMENT);
+	}
+	ExReleasePushLockShared(&GhStreamOpenLock);
+	KeLeaveCriticalRegion();
+	return status;
+}
+
+static VOID GhStreamDeleteControlDevice(WDFDEVICE CtrlDev)
+{
+	KeEnterCriticalRegion();
+	ExAcquirePushLockExclusive(&GhStreamOpenLock);
+	WdfObjectDelete(CtrlDev);
+	ExReleasePushLockExclusive(&GhStreamOpenLock);
+	KeLeaveCriticalRegion();
+}
+
+/* ------------------------------------------------------------------------
  * Channel Control Device Creation & Teardown
  * ------------------------------------------------------------------------ */
 
@@ -519,7 +565,7 @@ err_delete:
 	Ch->PendingWriteQueue = NULL;
 	Ch->IoLock = NULL;
 	Ch->ControlDevice = NULL;
-	WdfObjectDelete(ctrlDev);
+	GhStreamDeleteControlDevice(ctrlDev);
 	return status;
 }
 
@@ -614,7 +660,7 @@ static VOID GhStreamTeardownChannels(PGH_STREAM_DEVICE_CONTEXT DevCtx)
 				RtlInitUnicodeString(&primLink, ch->Spec->SymLinkName);
 				(void)IoDeleteSymbolicLink(&primLink);
 			}
-			WdfObjectDelete(ctrlDev);
+			GhStreamDeleteControlDevice(ctrlDev);
 		}
 
 		ch->TxHdr = NULL;
@@ -802,13 +848,22 @@ NTSTATUS NTAPI DriverEntry(
 	_In_ PUNICODE_STRING RegistryPath)
 {
 	WDF_DRIVER_CONFIG config;
+	NTSTATUS status;
 
 	WDF_DRIVER_CONFIG_INIT(&config, GhStreamEvtDeviceAdd);
 	config.DriverPoolTag = GHBUS_POOL_TAG_STREAM;
 
-	return WdfDriverCreate(DriverObject,
-			       RegistryPath,
-			       WDF_NO_OBJECT_ATTRIBUTES,
-			       &config,
-			       WDF_NO_HANDLE);
+	status = WdfDriverCreate(DriverObject,
+				 RegistryPath,
+				 WDF_NO_OBJECT_ATTRIBUTES,
+				 &config,
+				 WDF_NO_HANDLE);
+	if (!NT_SUCCESS(status))
+		return status;
+
+	/* The framework has filled in the dispatch table; no device is there yet. */
+	ExInitializePushLock(&GhStreamOpenLock);
+	GhStreamFrameworkCreate = DriverObject->MajorFunction[IRP_MJ_CREATE];
+	DriverObject->MajorFunction[IRP_MJ_CREATE] = GhStreamDispatchCreate;
+	return STATUS_SUCCESS;
 }
