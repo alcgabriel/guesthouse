@@ -492,6 +492,8 @@ static VOID NTAPI GhNetQueueCleanup(_In_ WDFOBJECT QueueObject)
 		ref->Rx->Rings = NULL;
 		ref->Rx = NULL;
 	}
+	/* The adapter's epoch callback outlives its queues, and may have this one still. */
+	KeFlushQueuedDpcs();
 }
 
 static VOID NTAPI GhNetEvtOffloadSetTxChecksum(
