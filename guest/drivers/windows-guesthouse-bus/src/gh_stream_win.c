@@ -347,6 +347,7 @@ static NTSTATUS GhStreamCreateChannelDevice(PGH_STREAM_DEVICE_CONTEXT DevCtx,
 	WDF_OBJECT_ATTRIBUTES attrs;
 	WDF_IO_QUEUE_CONFIG queueCfg;
 	WDFDEVICE ctrlDev = NULL;
+	BOOLEAN symLinkCreated = FALSE;
 	NTSTATUS status;
 
 	/*
@@ -418,9 +419,14 @@ static NTSTATUS GhStreamCreateChannelDevice(PGH_STREAM_DEVICE_CONTEXT DevCtx,
 		goto err_delete;
 
 	RtlInitUnicodeString(&symLink, Ch->Spec->SymLinkName);
-	status = WdfDeviceCreateSymbolicLink(ctrlDev, &symLink);
+	/*
+	 * Not the framework's own call: it takes a control device's link away by
+	 * name when the last handle closes, by when the link may be the next one's.
+	 */
+	status = IoCreateSymbolicLink(&symLink, &devName);
 	if (!NT_SUCCESS(status))
 		goto err_delete;
+	symLinkCreated = TRUE;
 
 	if (Ch->Spec->CompatSymLinkName) {
 		UNICODE_STRING compatLink;
@@ -485,6 +491,8 @@ static NTSTATUS GhStreamCreateChannelDevice(PGH_STREAM_DEVICE_CONTEXT DevCtx,
 	return STATUS_SUCCESS;
 
 err_delete:
+	if (symLinkCreated)
+		(void)IoDeleteSymbolicLink(&symLink);
 	if (Ch->LegacyDevSymLinkCreated && Ch->Spec->LegacyDevSymLinkName) {
 		UNICODE_STRING legacyDevLink;
 
