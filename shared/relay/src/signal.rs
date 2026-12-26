@@ -13,7 +13,26 @@ extern "C" fn note_signal(_signal: libc::c_int) {
 
 /// Starts watching for SIGTERM and SIGINT. Afterwards [`asked_to_end`] says whether one has come.
 pub fn watch_for_end() -> io::Result<()> {
-    for signal in [libc::SIGTERM, libc::SIGINT] {
+    watch(&[libc::SIGTERM, libc::SIGINT])
+}
+
+/// As [`watch_for_end`], and for SIGHUP, which a login session that ends can send as well. A program started
+/// with hangups ignored, as with `nohup`, goes on ignoring them.
+pub fn watch_for_logout() -> io::Result<()> {
+    watch_for_end()?;
+    if hangups_ignored() { Ok(()) } else { watch(&[libc::SIGHUP]) }
+}
+
+fn hangups_ignored() -> bool {
+    // SAFETY: with no new action this only reads the current one into zeroed memory.
+    unsafe {
+        let mut now: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut now) == 0 && now.sa_sigaction == libc::SIG_IGN
+    }
+}
+
+fn watch(signals: &[libc::c_int]) -> io::Result<()> {
+    for &signal in signals {
         // SAFETY: the action is zeroed and then given a handler that only stores to an atomic, with
         // no flags, so nothing interrupted by the signal is left half done. The signal is a valid one.
         let failed = unsafe {

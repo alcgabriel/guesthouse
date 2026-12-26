@@ -4,6 +4,12 @@
 // What only the machines of the other hosts use so far.
 #![cfg_attr(windows, allow(dead_code))]
 
+/// In place of the standard one in all of this crate, which panics when nobody reads the log any more. That would
+/// end the machine at once, without the last saves of its disks.
+macro_rules! eprintln {
+    ($($line:tt)*) => { $crate::os::write_stderr_line(&::std::format!($($line)*)) };
+}
+
 pub mod acpi;
 pub mod arch;
 pub mod control;

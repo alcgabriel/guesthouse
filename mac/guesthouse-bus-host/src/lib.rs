@@ -6,6 +6,19 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+/// In place of the standard one, which panics when nobody reads the log any more. These services run in the VMM too,
+/// where that would end the machine without the last saves of its disks.
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($line:tt)*) => { $crate::say(&::std::format!($($line)*)) };
+}
+
+#[allow(dead_code)]
+fn say(line: &str) {
+    use std::io::Write;
+    let _ = std::io::stderr().lock().write_all(::std::format!("{line}\n").as_bytes());
+}
+
 pub mod ffi;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
