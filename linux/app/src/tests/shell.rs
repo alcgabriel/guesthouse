@@ -16,6 +16,38 @@ fn closing_the_window_without_a_tray_ends_the_app() {
 }
 
 #[test]
+fn the_display_going_away_ends_the_app_without_running_on_close() {
+    use crate::shell::desktop::DisplayServer;
+    for server in [DisplayServer::X11, DisplayServer::Wayland] {
+        let scratch = Scratch::new();
+        let mut app = app_with(&scratch, machines(&scratch));
+        app.update(Message::DisplayGone(server));
+        assert!(app.window.closing && !app.done && app.display_lost);
+
+        app.update(Message::WindowClosed);
+        assert!(app.done && app.display_lost);
+
+        // When no window is open (kept by the tray, or at-login), DisplayGone ends immediately.
+        let mut hidden = app_with(&scratch, machines(&scratch));
+        hidden.window.open = false;
+        hidden.update(Message::DisplayGone(server));
+        assert!(hidden.done && hidden.display_lost);
+    }
+}
+
+#[test]
+fn intentional_quit_before_display_gone_keeps_normal_shutdown() {
+    use crate::shell::desktop::DisplayServer;
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    app.update(Message::Tray(crate::shell::tray::TrayAsk::Quit));
+    assert!(app.window.closing && !app.display_lost);
+
+    app.update(Message::DisplayGone(DisplayServer::X11));
+    assert!(!app.display_lost);
+}
+
+#[test]
 fn a_request_for_the_window_while_it_is_open_leaves_it_open_and_asks_for_attention() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));

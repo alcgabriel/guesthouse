@@ -1,6 +1,7 @@
 //! The pieces around the window: the tray, notifications, starting at login, what the app remembers,
 //! and its own icons. None of them draws anything.
 
+pub mod desktop;
 pub mod login;
 pub mod notify;
 pub mod prefs;

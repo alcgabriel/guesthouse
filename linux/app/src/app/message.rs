@@ -6,6 +6,7 @@ use super::running_tools::ToolsKept;
 use super::updates::UpdateMsg;
 use crate::actions::{devices, dialogs, display, network, new_machine, storage};
 use crate::instance::Asked;
+use crate::shell::desktop::DisplayServer;
 use crate::shell::tray::TrayAsk;
 use guesthouse_app_core::machine::Machine;
 use guesthouse_ui::UiAction;
@@ -16,6 +17,8 @@ pub enum Message {
     /// A second start of the app, or a screen asking for the app.
     Asked(Asked),
     Tray(TrayAsk),
+    /// The display server closed the connection this process was holding for the tray.
+    DisplayGone(DisplayServer),
     /// A notification was clicked.
     NotificationClicked,
     /// The main thread opened a window and waits for its first model; then it closed.
