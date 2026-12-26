@@ -440,6 +440,14 @@ impl MachineConfig {
                     cfg.gpupv_iomem_fd =
                         Some(v.parse::<i32>().map_err(|_| format!("invalid --gpupv-iomem-fd '{v}'"))?);
                 }
+                "--iommufd" => {
+                    let v = next_val("--iommufd", &mut iter)?;
+                    cfg.iommufd = Some(v.parse::<i32>().map_err(|_| format!("invalid --iommufd '{v}'"))?);
+                }
+                "--vfio-fd" => {
+                    let v = next_val("--vfio-fd", &mut iter)?;
+                    cfg.vfio_fds.push(v.parse::<i32>().map_err(|_| format!("invalid --vfio-fd '{v}'"))?);
+                }
                 "--gpupv-global-sock" => {
                     cfg.gpupv_global_sock = Some(PathBuf::from(next_val("--gpupv-global-sock", &mut iter)?));
                 }
@@ -785,6 +793,8 @@ Options:
   --smm <auto|on|off>             x86_64 Q35 System Management Mode policy (default: auto)
   --hyperv [auto|on|off]          Hyper-V enlightenments and VMBus policy (default: auto)
   --gpupv-iomem-fd <fd>           Pre-opened sealed memfd for GPU-PV VMBus IOMEM window (>= 3)
+  --iommufd <fd>                  Pre-opened /dev/iommu file descriptor for VFIO passthrough (>= 3; Linux x86_64)
+  --vfio-fd <fd>                  Pre-opened /dev/vfio/devices/vfioN cdev descriptor (repeatable, >= 3; Linux x86_64)
   --gpupv-global-sock <path>      Unix socket path for GPU-PV Global VMBus channel
   --gpupv-vgpu-sock <path>        Unix socket path for GPU-PV vGPU VMBus channel
   --gpupv-render-vendor <id>      PCI vendor ID for gpupv-render (hex or dec, default: 0x1414)

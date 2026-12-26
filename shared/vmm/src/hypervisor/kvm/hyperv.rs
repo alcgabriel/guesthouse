@@ -18,7 +18,9 @@ use kvm_bindings::{
 };
 use kvm_ioctls::{Kvm, VcpuFd, VmFd};
 
-use super::irq::{FIRST_SINT_GSI, KVM_IRQFD_IOCTL, LEGACY_ROUTES, build_kvm_irqfd, build_x86_irq_routing};
+use super::irq::{
+    FIRST_SINT_GSI, KVM_IRQFD_IOCTL, KvmGsiRouter, LEGACY_ROUTES, build_kvm_irqfd, build_x86_irq_routing,
+};
 use super::{kvm_err, kvm_iow};
 use crate::arch::x86_64::{CpuidEntry, cpuid_from_kvm};
 use crate::devices::vmbus::synic::new_eventfd;
@@ -138,6 +140,41 @@ pub struct KvmSynicBackend {
     eventfds: Mutex<HashMap<u32, RawFd>>,
 }
 
+struct SynicRouterOps {
+    vm: Arc<VmFd>,
+    router: Arc<KvmGsiRouter>,
+}
+
+impl SynicOps for SynicRouterOps {
+    fn set_routing(&self, routing: &KvmIrqRouting) -> Result<(), VmmError> {
+        let mut sints = Vec::new();
+        for entry in routing.as_slice() {
+            if entry.type_ == kvm_bindings::KVM_IRQ_ROUTING_HV_SINT {
+                // SAFETY: `entry.type_ == KVM_IRQ_ROUTING_HV_SINT` selects the `hv_sint` union field.
+                let hv = unsafe { entry.u.hv_sint };
+                sints.push((entry.gsi, hv.vcpu, hv.sint as u8));
+            }
+        }
+        self.router.install_sint_routes(sints)
+    }
+
+    fn set_irq_line(&self, gsi: u32, level: bool) -> Result<(), VmmError> {
+        <VmFd as SynicOps>::set_irq_line(&self.vm, gsi, level)
+    }
+
+    fn register_irqfd_resample(&self, irqfd: RawFd, resamplefd: RawFd, gsi: u32) -> Result<(), VmmError> {
+        <VmFd as SynicOps>::register_irqfd_resample(&self.vm, irqfd, resamplefd, gsi)
+    }
+
+    fn unregister_irqfd(&self, irqfd: RawFd, gsi: u32) -> Result<(), VmmError> {
+        <VmFd as SynicOps>::unregister_irqfd(&self.vm, irqfd, gsi)
+    }
+
+    fn hyperv_eventfd(&self, req: &kvm_hyperv_eventfd) -> Result<(), VmmError> {
+        <VmFd as SynicOps>::hyperv_eventfd(&self.vm, req)
+    }
+}
+
 impl KvmSynicBackend {
     pub fn probe_caps(kvm: &Kvm) -> KvmHypervCaps {
         let has = |cap: u32| kvm.check_extension_raw(cap.into()) > 0;
@@ -166,6 +203,17 @@ impl KvmSynicBackend {
         caps: KvmHypervCaps,
     ) -> Result<Arc<Self>, VmmError> {
         Self::with_ops(vm, mem, num_vcpus, caps)
+    }
+
+    /// Prepare the controller sharing `router` with other dynamic GSI users (such as VFIO MSI/MSI-X).
+    pub fn new_with_router(
+        vm: Arc<VmFd>,
+        router: Arc<KvmGsiRouter>,
+        mem: Arc<GuestMemory>,
+        num_vcpus: u32,
+        caps: KvmHypervCaps,
+    ) -> Result<Arc<Self>, VmmError> {
+        Self::with_ops(Arc::new(SynicRouterOps { vm, router }), mem, num_vcpus, caps)
     }
 
     pub(super) fn with_ops(

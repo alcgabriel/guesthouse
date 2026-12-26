@@ -1,9 +1,9 @@
-//! PCI device inspection, safety checks, setup commands, and VFIO FD handover for QEMU.
+//! PCI device inspection, safety checks, setup commands, and VFIO FD handover for QEMU and `guesthouse-vmm`.
 //!
 //! Each device is identified by its canonical lowercase BDF (`dddd:bb:dd.f`, supporting any 16-bit
-//! PCI domain). Before passing a device to jailed QEMU, Guesthouse opens `/dev/iommu` and each
-//! device's `/dev/vfio/devices/vfioN` cdev in the parent process and passes them as inherited file
-//! descriptors so bubblewrap and Landlock need no `/dev/vfio` path grants.
+//! PCI domain). Before passing a device to jailed QEMU or `guesthouse-vmm`, Guesthouse opens
+//! `/dev/iommu` and each device's `/dev/vfio/devices/vfioN` cdev in the parent process and passes
+//! them as inherited file descriptors so bubblewrap and Landlock need no `/dev/vfio` path grants.
 
 mod inspect;
 mod open;
@@ -20,8 +20,6 @@ pub use setup::{access_command, vfio_access_ready};
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::machine::Machine;
-use crate::native_limits::check_pci_devices;
-use crate::vmm_backend::runs_native;
 use std::collections::BTreeSet;
 use std::os::fd::RawFd;
 
@@ -94,11 +92,6 @@ pub fn add_pci_device(context: &Context, machine: &mut Machine, raw_bdf: &str) -
             raw_bdf.trim()
         ))
     })?;
-    if runs_native(machine) {
-        let mut probe = machine.clone();
-        probe.pci_devices.push(bdf.clone());
-        check_pci_devices(&probe)?;
-    }
     if machine.macos() || machine.android() {
         return Err(Failure::new("PCI passthrough is not supported on macOS or Android machines."));
     }
@@ -139,12 +132,6 @@ pub fn pci_start_problems(context: &Context, machine: &Machine, running_others: 
         return Vec::new();
     }
     let mut found = Vec::new();
-    if runs_native(machine) {
-        if let Err(failure) = check_pci_devices(machine) {
-            found.push(failure.0);
-        }
-        return found;
-    }
     let other_groups = running_pci_groups(context, running_others);
     let mut checked_iommu_dev = false;
     for bdf in &machine.pci_devices {

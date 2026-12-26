@@ -144,7 +144,11 @@ impl MachineConfig {
             ("--kvm-fd", self.kvm_fd),
             ("--ram-fd", self.ram_fd),
             ("--gpupv-iomem-fd", self.gpupv_iomem_fd),
+            ("--iommufd", self.iommufd),
         ];
+        for &fd in &self.vfio_fds {
+            inherited_fds.push(("--vfio-fd", Some(fd)));
+        }
         let handed_drives = self.disks.iter().filter_map(|disk| disk.handed);
         for drive in handed_drives {
             inherited_fds.push(("--disk-spec fd", Some(drive.fd)));
@@ -171,6 +175,20 @@ impl MachineConfig {
                         "{flag_a} and {flag_b} must not refer to the same file descriptor ({fd_a})"
                     ));
                 }
+            }
+        }
+        if self.iommufd.is_some() || !self.vfio_fds.is_empty() {
+            if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                return Err("--iommufd and --vfio-fd are only supported on Linux x86_64".to_string());
+            }
+            if self.iommufd.is_none() {
+                return Err("--vfio-fd requires --iommufd <fd>".to_string());
+            }
+            if self.vfio_fds.is_empty() {
+                return Err("--iommufd requires at least one --vfio-fd <fd>".to_string());
+            }
+            if self.vfio_fds.len() > 6 {
+                return Err("at most 6 --vfio-fd devices are supported per VM".to_string());
             }
         }
         if let Some(ref p) = self.gpupv_global_sock

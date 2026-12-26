@@ -300,6 +300,43 @@ pub(crate) fn assemble_q35_platform(
         pci_bus.add_device(Arc::new(VirtioPciDevice::new(bdf, dev, mem.clone(), pci_irqs.for_device(bdf))))
     })?;
 
+    // 6d. Optional VFIO / iommufd PCI passthrough devices (guest RAM only mapped for DMA;
+    //     GPU-PV gpio/VMBus IOMEM aperture, GPU-PV arena, and PCI MMIO windows explicitly excluded).
+    let mut vfio_devices = Vec::new();
+    if let Some(vfio_deps) = hyperv_deps.vfio {
+        let mut excluded = vec![
+            X86_PCIE_MMIO32_BASE..X86_PCIE_MMIO32_BASE + X86_PCIE_MMIO32_SIZE,
+            acpi_cfg.pci_mmio64_base..acpi_cfg.pci_mmio64_base + acpi_cfg.pci_mmio64_size,
+        ];
+        if let Some(ref vmbus_acpi) = acpi_cfg.vmbus {
+            excluded.push(vmbus_acpi.mmio_base..vmbus_acpi.mmio_base + vmbus_acpi.mmio_size);
+        }
+        if let Some(arena) = gpupv_arena_bounds {
+            excluded.push(arena.clone());
+        }
+        let container = Arc::new(
+            IommufdContainer::from_fd(vfio_deps.iommufd)
+                .map_err(|e| format!("init --iommufd container: {e}"))?,
+        );
+        container.map_guest_ram(&mem, &excluded).map_err(|e| format!("map guest RAM into iommufd: {e}"))?;
+        for (idx, (dev_fd, &bdf)) in vfio_deps.device_fds.into_iter().zip(&slot_plan.vfio_bdfs).enumerate() {
+            let intx_gsi = GSI_PCIE_INTA + (u32::from(bdf.dev) % 4);
+            let dev = Arc::new(
+                VfioPciDevice::attach(
+                    bdf,
+                    dev_fd,
+                    Arc::clone(&container),
+                    intx_gsi,
+                    Arc::clone(&stage2),
+                    Arc::clone(&vfio_deps.irq_backend),
+                )
+                .map_err(|e| format!("attach --vfio-fd #{idx}: {e}"))?,
+            );
+            pci_bus.add_device(dev.clone())?;
+            vfio_devices.push(dev);
+        }
+    }
+
     let board = q35.finish(Q35Host {
         vm_clock: hyperv_deps.vm_clock,
         on_poweroff,
@@ -325,5 +362,6 @@ pub(crate) fn assemble_q35_platform(
         nvfwd,
         virtio_gpu,
         virtio_serial,
+        _vfio_devices: vfio_devices,
     })
 }

@@ -480,6 +480,10 @@ pub struct MachineConfig {
     pub ram_fd: Option<i32>,
     /// Optional pre-opened sealed 64 GiB `memfd` for the GPU-PV VMBus IOMEM window (`--gpupv-iomem-fd <fd>`).
     pub gpupv_iomem_fd: Option<i32>,
+    /// Optional pre-opened `/dev/iommu` descriptor for VFIO PCI passthrough (`--iommufd <fd>`, Linux x86_64).
+    pub iommufd: Option<i32>,
+    /// Pre-opened `/dev/vfio/devices/vfioN` cdev descriptors for VFIO PCI passthrough (`--vfio-fd <fd>`, repeatable).
+    pub vfio_fds: Vec<i32>,
     /// Optional Unix socket path for the GPU-PV Global VMBus channel (`--gpupv-global-sock <path>`).
     pub gpupv_global_sock: Option<PathBuf>,
     /// Optional Unix socket path for the GPU-PV vGPU VMBus channel (`--gpupv-vgpu-sock <path>`).
@@ -634,6 +638,8 @@ impl Default for MachineConfig {
             hyperv: HypervMode::Auto,
             ram_fd: None,
             gpupv_iomem_fd: None,
+            iommufd: None,
+            vfio_fds: Vec::new(),
             gpupv_global_sock: None,
             gpupv_vgpu_sock: None,
             gpupv_render_vendor: None,

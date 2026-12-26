@@ -18,6 +18,7 @@ use crate::linux::amd::AmdMode;
 use crate::linux::card::ForwardedCard;
 use crate::machine::{Kind, Machine};
 use crate::network::{DEFAULT_MAC, GUEST_AGENT_PORT, GUEST_APP_WINDOWS_PORT, GUEST_FILES_PORT, Protocol};
+use crate::pci::{FIRST_VFIO_FD, IOMMUFD_FD, MAX_PCI_DEVICES};
 use crate::vcpu_pin::cpu_list_in_order;
 use crate::vm_args::{
     AmdBoot, Boot, FRAMES_PREFIX, RENDER_SERVER, UbuntuBoot, VmPlan, program_on_path, ssh_port,
@@ -760,6 +761,17 @@ impl NativeVmmLaunchPlan {
         // Per-vCPU host CPU pinning.
         if let Some(cpu_pin) = cpu_pin_spec(plan) {
             push("--cpu-pin", cpu_pin);
+        }
+
+        // Pre-opened VFIO cdev + iommufd PCI passthrough descriptors (zero /dev/vfio opens in VMM).
+        if !plan.pci_devices.is_empty() {
+            if plan.pci_devices.len() > MAX_PCI_DEVICES {
+                return Err(Failure(format!("A machine can have {MAX_PCI_DEVICES} PCI devices at most.")));
+            }
+            push("--iommufd", IOMMUFD_FD.to_string());
+            for idx in 0..plan.pci_devices.len() {
+                push("--vfio-fd", (FIRST_VFIO_FD + idx as RawFd).to_string());
+            }
         }
 
         push("--require-sandbox", bool01(require_sandbox));

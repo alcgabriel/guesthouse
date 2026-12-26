@@ -2,6 +2,7 @@
 
 mod gpu;
 mod jail;
+mod pci;
 
 use super::*;
 use crate::gpu_identity::{AMD_RENDER, IdentityState, NVIDIA_RENDER, Shown, write_state};

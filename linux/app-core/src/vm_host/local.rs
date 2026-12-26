@@ -522,7 +522,6 @@ impl LocalHost<'_> {
         );
         if backend == VmmBackend::Native {
             crate::native_limits::check_start_disk(machine)?;
-            crate::native_limits::check_pci_devices(machine)?;
             let binaries = native_binaries.ok_or_else(|| {
                 Failure::new(
                     "The native guesthouse-vmm backend was requested, but the guesthouse-vmm binary was not found.",

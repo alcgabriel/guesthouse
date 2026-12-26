@@ -17,6 +17,8 @@ pub(crate) struct PciSlotPlan {
     pub nvfwd_bdf: Option<PciBdf>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub virtio_gpu_bdf: Option<PciBdf>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub vfio_bdfs: Vec<PciBdf>,
     pub ahci_bdf: Option<PciBdf>,
     pub xhci_bdf: Option<PciBdf>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -113,6 +115,10 @@ impl PciSlotPlan {
         } else {
             None
         };
+        let mut vfio_bdfs = Vec::with_capacity(cfg.vfio_fds.len());
+        for _ in 0..cfg.vfio_fds.len() {
+            vfio_bdfs.push(alloc_from(&mut used_mask, 6, "no free PCI bus 0 slot for VFIO PCI device")?);
+        }
 
         // Attach temporary/removable CD-ROM/USB controller strictly AFTER permanent devices
         // and extra disks so GPU and disk PCI device instances never shift.
@@ -149,6 +155,7 @@ impl PciSlotPlan {
             gpupv_render_bdf,
             nvfwd_bdf,
             virtio_gpu_bdf,
+            vfio_bdfs,
             ahci_bdf,
             xhci_bdf,
             link_net_bdf,

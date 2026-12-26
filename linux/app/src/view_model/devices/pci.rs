@@ -6,7 +6,6 @@ use crate::actions::devices::pci::PciState;
 use guesthouse_app_core::machine::Machine;
 use guesthouse_app_core::pci::PciGroupInfo;
 use guesthouse_app_core::tasks::Status;
-use guesthouse_app_core::vmm_backend::runs_native;
 use guesthouse_ui::areas::devices::{CardVm, DevicesAction, DevicesRow, QuestionVm};
 
 pub(super) fn card(
@@ -19,18 +18,8 @@ pub(super) fn card(
         return None;
     }
     let off = is_off(status);
-    let native = runs_native(machine);
     let facts = state.facts.as_ref().filter(|facts| facts.machine == machine.id);
     let mut rows = Vec::new();
-
-    if native {
-        rows.push(DevicesRow::Note(note(
-            "pci-native",
-            "QEMU backend required",
-            "Switch this machine to the QEMU backend to pass through PCI devices.",
-            "",
-        )));
-    }
 
     for bdf in &machine.pci_devices {
         let found = facts.and_then(|f| f.devices.iter().find(|(info, _)| info.device.bdf == *bdf));
@@ -65,7 +54,7 @@ pub(super) fn card(
                 &subtitle,
                 &device_help(info),
             );
-            if hard.is_empty() && !native {
+            if hard.is_empty() {
                 if !*ready {
                     row.buttons.push(button("Setup", DevicesAction::PciSetup(bdf.clone()), true));
                 }
@@ -90,7 +79,7 @@ pub(super) fn card(
     }
 
     let card_note = if off {
-        "Passes a whole PCI device (such as a dedicated USB controller) directly to QEMU via VFIO."
+        "Passes a whole PCI device (such as a dedicated USB controller) directly to the VM via VFIO."
     } else {
         "Shut the VM down to add or remove PCI devices."
     };
