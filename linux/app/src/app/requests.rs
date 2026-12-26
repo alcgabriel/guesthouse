@@ -3,6 +3,7 @@
 
 use super::{App, MainAsk, Message, refresh};
 use crate::instance::Asked;
+use crate::shell::desktop::{self, DesktopHold, DisplayServer};
 use crate::shell::notify::Notifier;
 use crate::shell::prefs;
 use crate::shell::sleep::SleepGuard;
@@ -91,9 +92,54 @@ impl App {
         if let Err(error) = crate::shell::write_icons(&icons) {
             self.problem(format!("The tray's icon could not be written: {error}"));
         }
+        let held = inbox.clone();
         self.tray = Tray::start(icons, self.at_login, move |ask| {
             let _ = inbox.send(Message::Tray(ask));
         });
+        if self.tray.is_some() {
+            self.hold_desktop(held);
+        }
+    }
+
+    pub(crate) fn take_down_tray(&mut self) {
+        if let Some(tray) = self.tray.take() {
+            tray.stop();
+        }
+        if let Some(desktop) = self.desktop.take() {
+            desktop.stop();
+        }
+    }
+
+    /// Keeps a connection to the session's display server while the tray is up, including a login
+    /// start that never opened a window. Closing the library window drops GPUI's own connection.
+    fn hold_desktop(&mut self, inbox: Sender<Message>) {
+        if self.desktop.is_some() {
+            return;
+        }
+        let Some(server) = desktop::detect() else { return };
+        match DesktopHold::start(server, move || {
+            let _ = inbox.send(Message::DisplayGone(server));
+        }) {
+            Ok(hold) => self.desktop = Some(hold),
+            Err(error) => {
+                let _ = guesthouse_app_core::log::write_log(
+                    &self.context,
+                    &format!("app: the tray is up, but {} could not be held: {error}", server.name()),
+                );
+            }
+        }
+    }
+
+    /// The display server went away: the app ends, and running machines are left alone.
+    pub(super) fn display_gone(&mut self, server: DisplayServer) {
+        let _ = guesthouse_app_core::log::write_log(
+            &self.context,
+            &format!("app: {} closed the connection", server.name()),
+        );
+        if !self.quitting {
+            self.display_lost = true;
+        }
+        self.quit();
     }
 
     /// The app's last acts: the icon taken down, pairing closed, on-close actions started.
@@ -101,12 +147,12 @@ impl App {
         if let Some(guard) = self.sleep_guard.take() {
             guard.stop();
         }
-        if let Some(tray) = self.tray.take() {
-            tray.stop();
-        }
+        self.take_down_tray();
         if !self.look_only {
-            for entry in &self.machines {
-                guesthouse_app_core::pause::apply_on_close(&self.context, &entry.machine);
+            if !self.display_lost {
+                for entry in &self.machines {
+                    guesthouse_app_core::pause::apply_on_close(&self.context, &entry.machine);
+                }
             }
             remote_view::quitting(&self.context);
         }

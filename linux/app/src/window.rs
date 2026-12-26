@@ -31,7 +31,9 @@ pub fn run(
             *slot = Some(send);
         }
         // The controller answers with the window's first model.
-        let _ = inbox.send(Message::WindowOpened);
+        if inbox.send(Message::WindowOpened).is_err() {
+            break;
+        }
         let Ok(initial) = updates.recv() else { break };
         let actions = Mutex::new(inbox.clone());
         let on_action = Arc::new(move |action: UiAction| {

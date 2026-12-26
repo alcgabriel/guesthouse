@@ -25,6 +25,7 @@ pub use message::Message;
 pub use questions::Question;
 
 use crate::actions::AreaState;
+use crate::shell::desktop::DesktopHold;
 use crate::shell::notify::Notifier;
 use crate::shell::prefs::{self, Look};
 use crate::shell::sleep::SleepGuard;
@@ -157,9 +158,13 @@ pub struct App {
     pub starts_at_login: bool,
     pub window: WindowState,
     quitting: bool,
+    /// Set when the display server went away on its own, so `stop` leaves machines running.
+    pub(crate) display_lost: bool,
     /// Set once the controller is to stop.
     pub done: bool,
     pub tray: Option<Tray>,
+    /// Keeps a display connection while the tray is up so a closed display server still ends the app.
+    desktop: Option<DesktopHold>,
     notifier: Option<Notifier>,
     sleep_guard: Option<SleepGuard>,
     /// Where the tray's clicks are sent.
@@ -226,8 +231,10 @@ impl App {
             login_started: false,
             window: WindowState::default(),
             quitting: false,
+            display_lost: false,
             done: false,
             tray: None,
+            desktop: None,
             notifier: None,
             sleep_guard: None,
             tray_inbox: None,
@@ -333,6 +340,7 @@ impl App {
             Message::Ui(action) => crate::actions::act(self, action),
             Message::Asked(asked) => self.asked(asked),
             Message::Tray(ask) => self.tray_asked(ask),
+            Message::DisplayGone(server) => self.display_gone(server),
             Message::NotificationClicked => self.present(),
             Message::WindowOpened => self.window_opened(),
             Message::WindowClosed => self.window_closed(),
@@ -395,6 +403,9 @@ pub fn run(mut app: App, inbox: Receiver<Message>, models: Arc<Mutex<Option<Send
         if app.done {
             break;
         }
+    }
+    if let Ok(mut slot) = models.lock() {
+        *slot = None;
     }
     app.stop();
 }

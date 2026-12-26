@@ -175,8 +175,8 @@ fn toggle_tray(app: &mut App) {
     let wanted = app.tray.is_none();
     if wanted {
         app.put_up_tray();
-    } else if let Some(tray) = app.tray.take() {
-        tray.stop();
+    } else {
+        app.take_down_tray();
     }
     let there = app.tray.is_some();
     app.remember(fields(json!({ prefs::TRAY: there })));
