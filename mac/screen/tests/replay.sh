@@ -14,6 +14,7 @@ xcrun clang ${GH_PROBE:-} ${GH_REPLAY_CFLAGS:-} -Wall -Wextra -Werror -g -O1 -fo
     -I"$ROOT/mac/screen/shim" -I"$ROOT/mac/screen/tests" -I"$ROOT/mac/rmframes" \
     "$ROOT/mac/screen/tests/replay.m" \
     "$ROOT/mac/screen/shim/presenter.m" \
+    "$ROOT/mac/screen/shim/metalfx.m" \
     "$ROOT/mac/screen/shim/identity.m" \
     "$ROOT/mac/screen/shim/pasteboard.m" \
     "$ROOT/mac/screen/shim/window.m" \
@@ -23,7 +24,7 @@ xcrun clang ${GH_PROBE:-} ${GH_REPLAY_CFLAGS:-} -Wall -Wextra -Werror -g -O1 -fo
     "$ROOT/mac/screen/shim/resource_card.m" \
     -framework AppKit -framework ApplicationServices -framework QuartzCore \
     -framework CoreGraphics -framework GameController -framework ImageIO \
-    -framework Carbon -framework Metal -framework IOSurface \
+    -framework Carbon -framework Metal -framework MetalFX -framework IOSurface \
     -framework Foundation -framework CoreFoundation -framework Security \
     -o "$OUT"
 

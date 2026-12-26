@@ -9,10 +9,12 @@ use std::time::Duration;
 
 use guesthouse_core::app_windows::{CONTROL, remember_icon, shortcut_id};
 use guesthouse_core::share::folders::{Folders, Mode};
-use guesthouse_ui::TabId;
+use guesthouse_ui::areas::devices::{DevicesAction, DevicesSwitch};
+use guesthouse_ui::{TabId, UiAction};
 
 use super::{make_test_app, write_test_machine};
 use crate::actions::apps::shortcuts::{map_guest_files, sync_icons_now};
+use crate::app::App;
 use crate::app::message::AppMsg;
 use crate::args::{LaunchOptions, OsmoseOpen, SecondLaunchAsk};
 use crate::instance;
@@ -282,4 +284,92 @@ fn osmose_sync_icons_upgrades_installed_shortcut_when_window_icon_arrives() {
     assert_eq!(after["programs"]["notepad.exe"]["has_icon"], true);
     // Running sync again is a no-op once upgraded.
     assert_eq!(sync_icons_now(&support, &support, "win11", &run_dir, &targets, false).unwrap(), 0);
+}
+
+#[test]
+fn app_windows_offer_display_settings_only_for_older_reported_drivers() {
+    use crate::app::drivers::CachedDriverInfo;
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "win", "win", "windows");
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    app.handle_message(AppMsg::Ui(UiAction::SelectMachine("win".into())));
+    let page = |app: &App| crate::actions::apps::page(app, app.current().unwrap()).unwrap();
+    let driver = |v| CachedDriverInfo::from_status(&serde_json::json!({"installed": v}));
+    app.driver_cache.insert("win".into(), driver("0.3.229.2"));
+    assert!(page(&app).graphics_advice.is_none());
+    app.handle_message(AppMsg::Ui(UiAction::Devices(DevicesAction::Toggle(DevicesSwitch::AppWindows))));
+    assert!(page(&app).graphics_advice.unwrap().contains("0.3.242"));
+    assert!(page(&app).programs.iter().any(|p| p.id == "notepad.exe" && p.can_open));
+    for v in ["0.3.241", "0.3.242", "0.3.242.0", "0.4.0", "unknown"] {
+        app.driver_cache.insert("win".into(), driver(v));
+        assert_eq!(page(&app).graphics_advice.is_some(), v == "0.3.241", "{v}");
+    }
+    app.driver_cache.clear();
+    assert!(page(&app).graphics_advice.is_none());
+}
+
+#[test]
+fn app_windows_only_promise_automatic_start_for_a_confirmed_managed_install() {
+    use guesthouse_core::driver_update::clipboard_parts::{keep_heard, parse};
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "win", "win", "windows");
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    app.handle_message(AppMsg::Ui(UiAction::SelectMachine("win".into())));
+    app.handle_message(AppMsg::Ui(UiAction::Devices(DevicesAction::Toggle(DevicesSwitch::AppWindows))));
+    let folder = tmp.path().join("Machines/win");
+    for (report, automatic) in
+        [("ok ready-v2", false), ("ok ready-v3", false), ("ok ready-v4", true), ("failed 0xosmose", false)]
+    {
+        keep_heard(&folder, &parse(&format!("guesthouse: clipboard-helper {report}")));
+        let page = crate::actions::apps::page(&app, app.current().unwrap()).unwrap();
+        let note = page.note.unwrap();
+        assert_eq!(note.contains("starts Osmose automatically"), automatic, "{note}");
+        if automatic {
+            assert!(page.setup.is_none());
+        }
+    }
+}
+
+#[test]
+fn app_windows_are_per_windows_machine_and_keep_dock_choices() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (id, kind) in [("win", "windows"), ("other", "windows"), ("linux", "linux")] {
+        write_test_machine(tmp.path(), id, id, kind);
+    }
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    app.handle_message(AppMsg::Ui(UiAction::SelectMachine("win".into())));
+    app.handle_message(AppMsg::Ui(UiAction::SelectTab(TabId::Apps)));
+    let toggle = || AppMsg::Ui(UiAction::Devices(DevicesAction::Toggle(DevicesSwitch::AppWindows)));
+    assert!(app.current().unwrap().machine.launch.as_ref().unwrap().app_windows_socket.is_none());
+    app.handle_message(toggle());
+    assert!(app.current().unwrap().machine.launch.as_ref().unwrap().app_windows_socket.is_some());
+    app.handle_message(AppMsg::Ui(UiAction::Devices(DevicesAction::Launcher("notepad.exe".into(), true))));
+    let page = crate::actions::apps::page(&app, app.current().unwrap()).unwrap();
+    #[cfg(target_os = "macos")]
+    assert_eq!(TabId::Apps.label(), "Osmose");
+    assert_eq!(page.switch.title, "Enable Osmose");
+    assert!(page.programs.iter().any(|p| p.id == "notepad.exe" && p.can_open && p.in_launcher));
+    app.handle_message(AppMsg::Ui(UiAction::SelectMachine("other".into())));
+    assert!(!crate::actions::apps::page(&app, app.current().unwrap()).unwrap().switch.on);
+    app.handle_message(AppMsg::Ui(UiAction::SelectMachine("linux".into())));
+    assert_ne!(app.tab, TabId::Apps);
+    assert!(!app.build_model().tabs.unwrap().contains(&TabId::Apps));
+    app.handle_message(toggle());
+    assert!(!tmp.path().join("Machines/linux/app-windows").exists());
+    app.handle_message(AppMsg::Ui(UiAction::SelectMachine("win".into())));
+    app.handle_message(toggle());
+    assert!(app.current().unwrap().machine.launch.as_ref().unwrap().app_windows_socket.is_none());
+}
+
+#[test]
+fn app_windows_drop_a_launch_when_the_machine_cannot_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "win", "win", "windows");
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    app.handle_message(AppMsg::Ui(UiAction::SelectMachine("win".into())));
+    app.handle_message(AppMsg::Ui(UiAction::Devices(DevicesAction::Toggle(DevicesSwitch::AppWindows))));
+    app.driver_checks.preparing = Some("win".into());
+    app.handle_message(AppMsg::Ui(UiAction::Devices(DevicesAction::OpenApp("notepad.exe".into()))));
+    let page = crate::actions::apps::page(&app, app.current().unwrap()).unwrap();
+    assert!(page.programs.iter().any(|p| p.id == "notepad.exe" && !p.opening));
 }

@@ -51,7 +51,7 @@ mod snapshot;
 mod spawn;
 mod start_over;
 mod tpm;
-mod vdec;
+pub(crate) mod vdec;
 mod webdav;
 mod webdav_bridge;
 

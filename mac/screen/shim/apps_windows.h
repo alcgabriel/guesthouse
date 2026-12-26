@@ -316,7 +316,11 @@ static void layoutCells(GHScreenUI *ui, NSDictionary *layout) {
         }
         if (!popup) {
             NSWindowCollectionBehavior wantBehavior = osmoseCollectionBehavior(cell);
-            if (win.collectionBehavior != wantBehavior) win.collectionBehavior = wantBehavior;
+            NSWindowCollectionBehavior fsMask = NSWindowCollectionBehaviorFullScreenPrimary |
+                NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorFullScreenNone;
+            if ((win.collectionBehavior & fsMask) != wantBehavior) {
+                win.collectionBehavior = (win.collectionBehavior & ~fsMask) | wantBehavior;
+            }
         }
         win.title = title;
         // A layout can still carry the old state while Windows acts on a Dock click.

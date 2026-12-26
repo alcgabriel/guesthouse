@@ -48,6 +48,18 @@ impl Collection {
             }
         }
     }
+
+    /// Adds a file when it exists and is non-empty, leaving absent or empty logs out of `missing`.
+    fn add_optional_file(&mut self, name: &str, path: &Path) -> bool {
+        let Ok(bytes) = fs::read(path) else {
+            return false;
+        };
+        if bytes.is_empty() {
+            return false;
+        }
+        self.add(name, String::from_utf8_lossy(&bytes).into_owned());
+        true
+    }
 }
 
 /// Where the parts are.
@@ -127,6 +139,22 @@ fn machine(found: &mut Collection, request: &Request, places: &Places, id: &str)
     }
     for (name, file) in logs {
         if found.add_file(name, &run.join(file), "the machine has not run, or this log was not made") {
+            found.has_run_logs = true;
+        }
+    }
+    let helper_logs = [
+        ("machine/vdec.log", crate::agent::vdec::VDEC_LOG_FILE),
+        ("machine/screen.log", "screen.log"),
+        ("machine/swtpm.log", crate::security::TPM_LOG_FILE),
+        ("machine/share.log", "share.out"),
+        ("machine/audio-helper.log", "audio-helper.log"),
+        ("machine/net-helper.log", "net-helper.log"),
+        ("machine/usb-helper.log", "usb-helper.log"),
+        ("machine/fsd-sup.log", "fsd-sup.log"),
+        ("machine/local-dns.log", "local-dns.log"),
+    ];
+    for (name, file) in helper_logs {
+        if found.add_optional_file(name, &run.join(file)) {
             found.has_run_logs = true;
         }
     }
