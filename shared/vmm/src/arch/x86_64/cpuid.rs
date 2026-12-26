@@ -148,6 +148,40 @@ pub fn filter_cpuid_entries(
     }
 }
 
+/// Clamp guest physical address width fields in CPUID leaf `0x8000_0008.EAX`
+/// (`PhysAddrSize` in bits 7:0 and nonzero `GuestPhysAddrSize` in bits 23:16)
+/// to at most `max_bits` (clamped to `36..=52`), leaving `LinearAddrSize` (bits 15:8)
+/// and bits `31:24` unchanged. Never widens a narrower leaf.
+pub fn clamp_phys_addr_bits(entries: &mut [CpuidEntry], max_bits: u32) {
+    let limit = max_bits.clamp(36, 52);
+    for e in entries.iter_mut().filter(|e| e.function == 0x8000_0008) {
+        let phys = (e.eax & 0xff).min(limit);
+        let guest_phys = (e.eax >> 16) & 0xff;
+        let guest_phys = if guest_phys != 0 { guest_phys.min(limit) } else { 0 };
+        e.eax = (e.eax & 0xff00_ff00) | (guest_phys << 16) | phys;
+    }
+}
+
+/// Parse the kernel-reported physical address width from Linux `/proc/cpuinfo`
+/// (`address sizes : N bits physical, ...`). On AMD hosts with SME/TSME, Linux
+/// already subtracts `CPUID 0x8000_001F.EBX[11:6]` (`PhysAddrReduction`).
+pub fn parse_cpuinfo_phys_bits(cpuinfo: &str) -> Option<u32> {
+    cpuinfo.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        if key.trim() != "address sizes" {
+            return None;
+        }
+        value.split_whitespace().next()?.parse::<u32>().ok().filter(|&bits| (36..=52).contains(&bits))
+    })
+}
+
+/// Read the host kernel's effective physical address width from `/proc/cpuinfo`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn host_phys_bits() -> Option<u32> {
+    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+    parse_cpuinfo_phys_bits(&cpuinfo)
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn cpuid_from_kvm(cpuid: &kvm_bindings::CpuId) -> Vec<CpuidEntry> {
     cpuid

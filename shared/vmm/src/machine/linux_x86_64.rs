@@ -8,8 +8,8 @@ use crate::arch::x86_64::layout::{
     X86_PCIE_MMIO32_SIZE,
 };
 use crate::arch::x86_64::{
-    HypervConfig, SmiInjector, SmiTarget, SmmCoordinator, SmmMemoryController, X86PFlash, cpuid_from_kvm,
-    igvm_parameter_areas,
+    HypervConfig, SmiInjector, SmiTarget, SmmCoordinator, SmmMemoryController, X86PFlash,
+    clamp_phys_addr_bits, cpuid_from_kvm, host_phys_bits, igvm_parameter_areas,
 };
 use crate::control::ControlServer;
 use crate::control::qmp_input::BoundInputSocket;
@@ -414,7 +414,10 @@ impl Machine {
             .kvm()
             .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
             .map_err(|e| format!("KVM_GET_SUPPORTED_CPUID: {e}"))?;
-        let base_cpuid = cpuid_from_kvm(&supported_cpuid);
+        let mut base_cpuid = cpuid_from_kvm(&supported_cpuid);
+        if let Some(max_bits) = host_phys_bits() {
+            clamp_phys_addr_bits(&mut base_cpuid, max_bits);
+        }
         let reset_msrs =
             query_reset_msrs(vm.kvm(), hyperv_enabled).map_err(|e| format!("KVM_GET_MSR_INDEX_LIST: {e}"))?;
         let chips = KvmChipState::capture(vm.vm_fd()).map_err(|e| format!("read KVM irqchip state: {e}"))?;

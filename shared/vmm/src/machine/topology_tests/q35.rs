@@ -186,16 +186,21 @@ fn q35_ovmf_mmio64_hints_and_relocated_virtio_bar_stay_in_the_router() {
 
     const GIB: u64 = 1 << 30;
     const HINT: &str = "opt/ovmf/X-PciMmio64Mb";
-    for (bits, vmbus_gib, override_mb, expected_gib) in [
-        (36, None, None, 32u64),
-        (39, None, None, 256),
-        (40, None, None, 256),
-        (40, Some(1024u64), None, 256),
-        (39, Some(256), None, 128),
-        (40, Some(512), None, 256),
-        (39, Some(256), Some("32768"), 32),
-        (46, Some(1024), None, 256),
-        (48, None, None, 256),
+    for (bits, vmbus_gib, override_mb, expected_gib, expected_acpi_gib) in [
+        (36, None, None, 32u64, 32u64),
+        (39, None, None, 256, 256),
+        (40, None, None, 256, 512),
+        (40, Some(1024u64), None, 256, 512),
+        (39, Some(256), None, 128, 160),
+        (40, Some(512), None, 256, 384),
+        (39, Some(256), Some("32768"), 32, 160),
+        (43, Some(1024), None, 256, 512),
+        (46, Some(1024), None, 256, 512),
+        (48, None, None, 256, 512),
+        (48, Some(1024), None, 256, 512),
+        (48, Some(1024), Some("0"), 0, 512),
+        (48, Some(1024), Some("131072"), 128, 512),
+        (48, Some(1024), Some("1048576"), 1024, 1920),
     ] {
         let mut cfg = MachineConfig::default();
         if let Some(base) = vmbus_gib {
@@ -228,12 +233,21 @@ fn q35_ovmf_mmio64_hints_and_relocated_virtio_bar_stay_in_the_router() {
         let fw = &platform.fw_cfg;
         let floor = u64::from_le_bytes(read_file(fw, "etc/reserved-memory-end").try_into().unwrap());
         let size = String::from_utf8(read_file(fw, HINT)).unwrap().parse::<u64>().unwrap() << 20;
-        assert_eq!(size, expected_gib * GIB);
-        let base = floor.next_multiple_of(size);
+        assert_eq!(size, expected_gib * GIB, "bits={bits} vmbus={vmbus_gib:?} override={override_mb:?}");
         let (start, len) = platform.mmio64_window;
         assert_eq!(platform.pci_bus.mmio64_window(), (start, len));
-        assert_eq!((platform.acpi_cfg.pci_mmio64_base, platform.acpi_cfg.pci_mmio64_size), (start, len));
-        assert!(start <= base && base + size <= start + len);
+        let (acpi_start, acpi_len) = (platform.acpi_cfg.pci_mmio64_base, platform.acpi_cfg.pci_mmio64_size);
+        assert_eq!(
+            (acpi_start, acpi_len),
+            (start, expected_acpi_gib * GIB),
+            "bits={bits} vmbus={vmbus_gib:?} override={override_mb:?}"
+        );
+        assert!(acpi_len <= len);
+        assert!(acpi_start + acpi_len <= limit);
+        if size != 0 {
+            let base = floor.next_multiple_of(size);
+            assert!(acpi_start <= base && base + size <= acpi_start + acpi_len);
+        }
         if let Some(ref window) = platform.acpi_cfg.vmbus {
             let arena = platform.gpupv_arena_bounds.as_ref().unwrap();
             assert!(start + len <= window.mmio_base || start >= arena.end);
@@ -251,11 +265,43 @@ fn q35_ovmf_mmio64_hints_and_relocated_virtio_bar_stay_in_the_router() {
             assert_eq!(bus.mapped_bar_ipa(rng, 4), Some(addr));
             assert_eq!(platform.mmio.read(addr + 0x12, 2), Some(1));
         };
-        check_bar(base + size - 0x1_0000);
+        if size != 0 {
+            let base = floor.next_multiple_of(size);
+            check_bar(base + size - 0x1_0000);
+        }
         check_bar(limit - limit / 4);
         check_bar(limit - 0x1_0000);
         platform.shutdown_hyperv_devices();
     }
+
+    // Oversized X-PciMmio64Mb override fails during Q35Plan::new.
+    let mut bad_cfg = MachineConfig {
+        hyperv: HypervMode::On,
+        vmbus_mmio_base: 256 * GIB,
+        vmbus_mmio_base_explicit: true,
+        ..MachineConfig::default()
+    };
+    bad_cfg.fw_cfg_strings.push((HINT.into(), (129 * 1024).to_string()));
+    let err = assemble_q35_platform(
+        &bad_cfg,
+        Arc::new(GuestMemory::new_shm(0, 16 << 20).unwrap()),
+        Arc::new(FakeIrqSink::new()),
+        Arc::new(FakeStage2Mapper::new()),
+        Arc::new(FakeIoeventRegistry::new()),
+        Arc::new(|| 0),
+        Arc::new(|| {}),
+        Arc::new(|| {}),
+        None,
+        None,
+        false,
+        false,
+        Arc::new(NoopSmmMemoryController),
+        Arc::new(NoopSmiInjector),
+        Q35HypervPlatformDeps { ovmf_gpa_limit: 1 << 39, ..Q35HypervPlatformDeps::for_test(None) },
+    )
+    .err()
+    .unwrap();
+    assert!(err.contains(HINT), "unexpected override error: {err}");
 }
 
 #[test]
