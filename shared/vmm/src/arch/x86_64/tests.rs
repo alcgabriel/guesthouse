@@ -161,6 +161,44 @@ fn an_amd_cpu_s_own_leaves_say_the_same_cores_as_the_rest() {
 }
 
 #[test]
+fn clamp_phys_addr_bits_reduces_only_physical_width_fields() {
+    let mut entries = [
+        CpuidEntry { eax: 0x0530_3030, ebx: 0x1234, ecx: 0x501f, ..leaf(0x8000_0008) },
+        CpuidEntry { eax: 0x0000_3030, ..leaf(0x8000_0008) },
+        CpuidEntry { eax: 0x0000_3027, ..leaf(0x8000_0008) },
+        CpuidEntry { eax: 0x0034_3934, ..leaf(0x8000_0008) },
+        CpuidEntry { eax: 0xdead_beef, ..leaf(0x8000_0001) },
+    ];
+    clamp_phys_addr_bits(&mut entries, 43);
+    assert_eq!(entries[0].eax, 0x052b_302b);
+    assert_eq!((entries[0].ebx, entries[0].ecx), (0x1234, 0x501f));
+    assert_eq!(entries[1].eax, 0x0000_302b, "zero GuestPhysAddrSize stays zero");
+    assert_eq!(entries[2].eax, 0x0000_3027, "narrower 39-bit leaf is never widened");
+    assert_eq!(entries[3].eax, 0x002b_392b, "52-bit leaf clamps to 43 while LinearAddrSize stays 57");
+    assert_eq!(entries[4].eax, 0xdead_beef, "other leaves stay untouched");
+
+    // Bounds clamp to [36, 52].
+    let mut high = [CpuidEntry { eax: 0x0034_3934, ..leaf(0x8000_0008) }];
+    clamp_phys_addr_bits(&mut high, 64);
+    assert_eq!(high[0].eax, 0x0034_3934);
+    clamp_phys_addr_bits(&mut high, 20);
+    assert_eq!(high[0].eax, 0x0024_3924);
+}
+
+#[test]
+fn parse_cpuinfo_phys_bits_handles_valid_and_invalid_inputs() {
+    for bits in [36u32, 39, 43, 47, 48, 52] {
+        let info = format!("processor\t: 0\naddress sizes\t: {bits} bits physical, 48 bits virtual\n");
+        assert_eq!(parse_cpuinfo_phys_bits(&info), Some(bits));
+    }
+    assert_eq!(parse_cpuinfo_phys_bits("processor\t: 0\nmodel name\t: AMD Ryzen\n"), None);
+    assert_eq!(parse_cpuinfo_phys_bits("address sizes\t: 32 bits physical, 48 bits virtual\n"), None);
+    assert_eq!(parse_cpuinfo_phys_bits("address sizes\t: 53 bits physical, 57 bits virtual\n"), None);
+    assert_eq!(parse_cpuinfo_phys_bits("address sizes\t: 64 bits physical, 64 bits virtual\n"), None);
+    assert_eq!(parse_cpuinfo_phys_bits("address sizes\t: unknown\n"), None);
+}
+
+#[test]
 fn cpuid_preserves_valid_clock_and_does_not_invent_pv_capabilities() {
     let clock = CpuidEntry { eax: 2, ebx: 250, ecx: 24_000_000, ..leaf(0x15) };
     let mut list = vec![CpuidEntry { edx: u32::MAX, ..leaf(1) }, clock, leaf(7)];

@@ -222,6 +222,52 @@ impl Q35HighMmioLayout {
     }
 }
 
+/// Default cap for the OS-visible ACPI `PCI0._CRS` 64-bit aperture, matching
+/// [`x86_pcie_mmio64_window`]. The MMIO router can still span up to `ovmf_gpa_limit`
+/// so older OVMF builds that place BARs in the top quarter of their physical space
+/// continue to decode, while keeping `PCI0._CRS` bounded well below `0x0000_FFFF_FFFF_FFFF`.
+pub(crate) const DEFAULT_ACPI_MMIO64_SIZE: u64 = 512 << 30;
+
+/// Compute the bounded ACPI `PCI0._CRS` 64-bit aperture size inside `[base, base + router_size)`.
+///
+/// Expands above [`DEFAULT_ACPI_MMIO64_SIZE`] only when required by an explicit
+/// `opt/ovmf/X-PciMmio64Mb` override (`hint_end`) or a device minimum (`required_min`),
+/// and never exceeds `router_size`.
+pub(crate) fn bounded_acpi_mmio64_size(
+    base: u64,
+    router_size: u64,
+    hint_end: Option<u64>,
+    required_min: u64,
+) -> u64 {
+    let hint_span = hint_end.map_or(0, |end| end.saturating_sub(base));
+    DEFAULT_ACPI_MMIO64_SIZE.max(required_min).max(hint_span).min(router_size)
+}
+
+/// Validate an explicit `opt/ovmf/X-PciMmio64Mb` override against the router window
+/// `[base, base + size)`. Returns `Ok(Some(end))` for a non-zero aperture or `Ok(None)`
+/// when the override is `0` (explicitly disabling the firmware aperture).
+pub(crate) fn validate_ovmf_mmio64_hint(base: u64, size: u64, data: &[u8]) -> Result<Option<u64>, String> {
+    let mib = std::str::from_utf8(data)
+        .ok()
+        .and_then(|v| v.trim_end_matches('\0').trim().parse::<u32>().ok())
+        .filter(|&mib| mib <= 16 * 1024 * 1024)
+        .ok_or_else(|| format!("{OVMF_MMIO64_MB} must be a decimal MiB value up to 16 TiB"))?;
+    // A zero-size override explicitly disables the firmware aperture.
+    if mib == 0 {
+        return Ok(None);
+    }
+    let aperture = (u64::from(mib) << 20).next_multiple_of(1 << 30);
+    let align = 1u64 << aperture.ilog2();
+    let router_end =
+        base.checked_add(size).ok_or_else(|| "Q35 PCI MMIO64 window overflows u64".to_string())?;
+    let end = base
+        .checked_next_multiple_of(align)
+        .and_then(|aligned| aligned.checked_add(aperture))
+        .filter(|&end| end <= router_end)
+        .ok_or_else(|| format!("{OVMF_MMIO64_MB}={mib} exceeds the Q35 PCI MMIO64 window"))?;
+    Ok(Some(end))
+}
+
 /// PlatformGetFirstNonAddress rounds the size up to whole GiB and aligns
 /// the base to the largest power of two in that size. The router ends at a
 /// power of two, so any power-of-two aperture no larger than it fits.
@@ -232,18 +278,7 @@ pub(crate) fn install_ovmf_mmio64(
     requested: Option<Vec<u8>>,
 ) -> Result<(), String> {
     let hint = if let Some(data) = requested {
-        let mib = std::str::from_utf8(&data)
-            .ok()
-            .and_then(|v| v.trim_end_matches('\0').trim().parse::<u32>().ok())
-            .filter(|&mib| mib <= 16 * 1024 * 1024)
-            .ok_or_else(|| format!("{OVMF_MMIO64_MB} must be a decimal MiB value up to 16 TiB"))?;
-        // A zero-size override explicitly disables the firmware aperture.
-        if mib != 0 {
-            let aperture = (u64::from(mib) << 20).next_multiple_of(1 << 30);
-            if base.next_multiple_of(1 << aperture.ilog2()) + aperture > base + size {
-                return Err(format!("{OVMF_MMIO64_MB}={mib} exceeds the Q35 PCI MMIO64 window"));
-            }
-        }
+        validate_ovmf_mmio64_hint(base, size, &data)?;
         data
     } else {
         let aperture = (1u64 << size.ilog2()).min(256 << 30);

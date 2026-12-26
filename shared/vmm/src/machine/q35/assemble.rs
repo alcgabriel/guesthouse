@@ -2,8 +2,30 @@
 //! The machine, put together from its devices. A host calls [`Q35Plan::new`], [`Q35Builder::new`] and
 //! [`Q35Builder::finish`], and puts devices that only it has on the bus before the last one.
 
-use super::high_mmio::Q35HighMmioLayout;
+use super::high_mmio::{Q35HighMmioLayout, bounded_acpi_mmio64_size, validate_ovmf_mmio64_hint};
 use super::*;
+
+/// Extract the effective (last-writer-wins) `opt/ovmf/X-PciMmio64Mb` override across
+/// `--fw-cfg*` options so `Q35Plan::new` can size ACPI `PCI0._CRS` without re-reading files.
+fn read_ovmf_mmio64_hint(cfg: &MachineConfig) -> Result<Option<Vec<u8>>, String> {
+    let mut hint = None;
+    for (name, data) in &cfg.fw_cfg {
+        if name == OVMF_MMIO64_MB {
+            hint = Some(data.clone());
+        }
+    }
+    for (name, value) in &cfg.fw_cfg_strings {
+        if name == OVMF_MMIO64_MB {
+            hint = Some(value.as_bytes().to_vec());
+        }
+    }
+    for (name, path) in &cfg.fw_cfg_files {
+        if name == OVMF_MMIO64_MB {
+            hint = Some(read_fw_cfg_file(path, name)?);
+        }
+    }
+    Ok(hint)
+}
 
 fn vmbus_acpi(cfg: &MachineConfig, layout: &Q35HighMmioLayout) -> Option<X86VmbusAcpiConfig> {
     layout.vmbus.map(|(mmio_base, mmio_size)| X86VmbusAcpiConfig {
@@ -41,7 +63,11 @@ pub(crate) fn build_x86_acpi_config(
 pub(crate) struct Q35Plan {
     pub(crate) slots: PciSlotPlan,
     pub(crate) acpi: X86AcpiConfig,
+    /// Full PCI MMIO64 decode range registered in `PciBus` and `MmioRouter` (may extend up to
+    /// `ovmf_gpa_limit` so older OVMF builds continue to decode top-down BARs).
+    pub(crate) mmio64_window: (u64, u64),
     pub(crate) gpupv_arena: Option<Range<u64>>,
+    ovmf_mmio64_hint: Option<Vec<u8>>,
 }
 
 impl Q35Plan {
@@ -56,9 +82,33 @@ impl Q35Plan {
         let high_ram = mem.high_size() as u64;
         let high_ram_end = X86_HIGH_RAM_BASE.saturating_add(high_ram);
         let mut high_mmio = resolve_q35_high_mmio_layout(cfg, high_ram_end)?;
-        if cfg.kernel.is_none() {
+        let mut ovmf_mmio64_hint = None;
+        let acpi_mmio64_size = if cfg.kernel.is_none() {
             high_mmio.fit_ovmf_mmio64(high_ram_end, ovmf_gpa_limit)?;
-        }
+            ovmf_mmio64_hint = read_ovmf_mmio64_hint(cfg)?;
+            let hint_end = match ovmf_mmio64_hint.as_deref() {
+                Some(data) => {
+                    validate_ovmf_mmio64_hint(high_mmio.pci_mmio64_base, high_mmio.pci_mmio64_size, data)?
+                }
+                None => None,
+            };
+            let mut required_mmio64 = 0u64;
+            if cfg.nvfwd_sock.is_some() {
+                required_mmio64 = required_mmio64.max((128u64 << 30).max(cfg.nvfwd_win_bytes()));
+            }
+            if cfg.virgl_sock.is_some() {
+                required_mmio64 = required_mmio64.max(cfg.virgl_hostmem_bytes());
+            }
+            bounded_acpi_mmio64_size(
+                high_mmio.pci_mmio64_base,
+                high_mmio.pci_mmio64_size,
+                hint_end,
+                required_mmio64,
+            )
+        } else {
+            high_mmio.pci_mmio64_size
+        };
+        let mmio64_window = (high_mmio.pci_mmio64_base, high_mmio.pci_mmio64_size);
         let acpi = X86AcpiConfig {
             num_cpus: cfg.cpus,
             low_ram_size: low_ram,
@@ -66,10 +116,10 @@ impl Q35Plan {
             tpm_enabled: cfg.tpm_enabled(),
             smm_enabled,
             pci_mmio64_base: high_mmio.pci_mmio64_base,
-            pci_mmio64_size: high_mmio.pci_mmio64_size,
+            pci_mmio64_size: acpi_mmio64_size,
             vmbus: vmbus_acpi(cfg, &high_mmio),
         };
-        Ok(Self { slots, acpi, gpupv_arena: high_mmio.gpupv_arena })
+        Ok(Self { slots, acpi, mmio64_window, gpupv_arena: high_mmio.gpupv_arena, ovmf_mmio64_hint })
     }
 }
 
@@ -211,8 +261,8 @@ impl<'a> Q35Builder<'a> {
         let pci_bus = Arc::new(PciBus::new_with_windows(
             X86_PCIE_MMIO32_BASE,
             X86_PCIE_MMIO32_SIZE,
-            plan.acpi.pci_mmio64_base,
-            plan.acpi.pci_mmio64_size,
+            plan.mmio64_window.0,
+            plan.mmio64_window.1,
         ));
         // 00:00.0 Q35 MCH host bridge & 00:1f.0 ICH9 LPC bridge.
         if let Some(ref smm) = smm {
@@ -391,7 +441,13 @@ impl<'a> Q35Builder<'a> {
 
     pub(crate) fn finish(self, host: Q35Host) -> Result<Q35Board, String> {
         let Self { cfg, mem, irq, plan, smm, pci_bus, .. } = self;
-        let Q35Plan { slots: slot_plan, acpi: acpi_cfg, gpupv_arena: gpupv_arena_bounds } = plan;
+        let Q35Plan {
+            slots: slot_plan,
+            acpi: acpi_cfg,
+            mmio64_window: (mmio64_base, mmio64_size),
+            gpupv_arena: gpupv_arena_bounds,
+            ovmf_mmio64_hint,
+        } = plan;
         let Q35Host {
             vm_clock,
             on_poweroff,
@@ -403,7 +459,6 @@ impl<'a> Q35Builder<'a> {
             io_apic,
         } = host;
         let (low_ram, high_ram) = (acpi_cfg.low_ram_size, acpi_cfg.high_ram_size);
-        let (mmio64_base, mmio64_size) = (acpi_cfg.pci_mmio64_base, acpi_cfg.pci_mmio64_size);
 
         // 7. Firmware configuration (`fw_cfg`), `etc/e820`, x86_64 ACPI, SMBIOS 3.0, `ramfb`, `bootorder`.
         let fw_cfg = Arc::new(FwCfg::new(cfg.cpus, Arc::clone(&mem)));
@@ -483,11 +538,9 @@ impl<'a> Q35Builder<'a> {
         }
 
         // Keep the normal last-writer-wins precedence across --fw-cfg* options.
-        let mut mmio64_hint = None;
-        let mut add_file = |name: &str, data: Vec<u8>| {
-            if cfg.kernel.is_none() && name == OVMF_MMIO64_MB {
-                mmio64_hint = Some(data);
-            } else {
+        // `OVMF_MMIO64_MB` was already extracted in `Q35Plan::new` for OVMF boots.
+        let add_file = |name: &str, data: Vec<u8>| {
+            if !(cfg.kernel.is_none() && name == OVMF_MMIO64_MB) {
                 fw_cfg.add_file(name, data);
             }
         };
@@ -498,10 +551,12 @@ impl<'a> Q35Builder<'a> {
             add_file(name, value.as_bytes().to_vec());
         }
         for (name, path) in &cfg.fw_cfg_files {
-            add_file(name, read_fw_cfg_file(path, name)?);
+            if !(cfg.kernel.is_none() && name == OVMF_MMIO64_MB) {
+                add_file(name, read_fw_cfg_file(path, name)?);
+            }
         }
         if cfg.kernel.is_none() {
-            install_ovmf_mmio64(&fw_cfg, mmio64_base, mmio64_size, mmio64_hint)?;
+            install_ovmf_mmio64(&fw_cfg, mmio64_base, mmio64_size, ovmf_mmio64_hint)?;
         }
 
         // 8. Platform MMIO devices: ACPI GED (`ACPI0013`) and optional TPM 2.0 CRB (`MSFT0101`).

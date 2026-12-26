@@ -56,7 +56,8 @@ pub(crate) fn assemble_q35_platform(
     let low_ram = plan.acpi.low_ram_size;
     let smm = smm_enabled.then(|| Arc::new(SmmCoordinator::new(smm_mem_ctrl, smi_injector, low_ram)));
     let q35 = Q35Builder::new(cfg, Arc::clone(&mem), Arc::clone(&irq), plan, smm)?;
-    let Q35Plan { slots: slot_plan, acpi: acpi_cfg, gpupv_arena: gpupv_arena_bounds } = &q35.plan;
+    let Q35Plan { slots: slot_plan, acpi: acpi_cfg, mmio64_window, gpupv_arena: gpupv_arena_bounds, .. } =
+        &q35.plan;
     let (pci_bus, pci_irqs) = (Arc::clone(&q35.pci_bus), Arc::clone(&q35.pci_irqs));
 
     let sound = match (slot_plan.sound_bdf, &cfg.sound_sock) {
@@ -306,7 +307,7 @@ pub(crate) fn assemble_q35_platform(
     if let Some(vfio_deps) = hyperv_deps.vfio {
         let mut excluded = vec![
             X86_PCIE_MMIO32_BASE..X86_PCIE_MMIO32_BASE + X86_PCIE_MMIO32_SIZE,
-            acpi_cfg.pci_mmio64_base..acpi_cfg.pci_mmio64_base + acpi_cfg.pci_mmio64_size,
+            mmio64_window.0..mmio64_window.0 + mmio64_window.1,
         ];
         if let Some(ref vmbus_acpi) = acpi_cfg.vmbus {
             excluded.push(vmbus_acpi.mmio_base..vmbus_acpi.mmio_base + vmbus_acpi.mmio_size);

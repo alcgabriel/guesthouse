@@ -24,7 +24,7 @@ pub use boot::{
     load_direct_linux_bzimage_with_acpi,
 };
 pub use cmos::CmosRtc;
-pub use cpuid::{CpuidEntry, filter_cpuid_entries};
+pub use cpuid::{CpuidEntry, clamp_phys_addr_bits, filter_cpuid_entries, parse_cpuinfo_phys_bits};
 pub use hyperv::{
     HYPERV_DEFAULT_SPINLOCKS, HYPERV_DEFAULT_VENDOR_ID, HypervConfig, build_hyperv_cpuid_entries,
     merge_hyperv_cpuid,
@@ -47,7 +47,7 @@ pub use smm::{
 pub use tpm_ppi::{TPM_PPI_CONFIG_FILE, TpmPpi, tpm_ppi_config};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use cpuid::{cpuid_from_kvm, cpuid_to_kvm};
+pub use cpuid::{cpuid_from_kvm, cpuid_to_kvm, host_phys_bits};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use msrs::{linux_long_mode_vcpu_state, ovmf_reset_vcpu_state};
 
