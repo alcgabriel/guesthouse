@@ -30,6 +30,7 @@ build_for() {
     echo "nvfwd: building for driver $version on kernel $kernel"
     mkdir -p "$log_folder"
     if "$here/build-parts.sh" "$driver/sources.tar" "$version" "$kernel" > "$log" 2>&1; then
+        sync -f "$target" # or a reset soon after leaves an empty module that counts as built
         echo "$image_id $kernel" > "$target/built-for"
     else
         echo "nvfwd: the build for kernel $kernel failed, see $log. The next boot tries again"

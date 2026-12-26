@@ -125,6 +125,7 @@ if [ "$(cat "$target/built-for" 2>/dev/null)" != "$built_for" ]; then
     if ! "$here/build-parts.sh" "$driver/sources.tar" "$version" > "$build_log" 2>&1; then
         gpu_off "the build for driver $version on kernel $kernel failed, see $build_log"
     fi
+    sync -f "$target" # or a reset soon after leaves an empty module that counts as built
     echo "$built_for" > "$target/built-for"
 fi
 
