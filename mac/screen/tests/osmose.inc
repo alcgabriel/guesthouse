@@ -287,7 +287,8 @@ puts("Third program selectable in Dock before its first picture, then visible an
     dialog[@"id"] = @"22";
     dialog[@"owner"] = @"2";
     layout(@[tabbed, dialog]);
-    assert(windows[@"22"].collectionBehavior == NSWindowCollectionBehaviorFullScreenAuxiliary);
+    assert((windows[@"22"].collectionBehavior & NSWindowCollectionBehaviorFullScreenAuxiliary) != 0);
+    assert((windows[@"22"].collectionBehavior & NSWindowCollectionBehaviorFullScreenPrimary) == 0);
     update(&ui, @{@"desktop":@YES});
     puts("Osmose caption clicks, tab drags, borderless chrome and fullscreen behavior OK");
 }

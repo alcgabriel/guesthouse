@@ -256,6 +256,67 @@ fn native_vmm_log_is_collected_and_redacted_in_the_report_bundle() {
     let _ = fs::remove_dir_all(root);
 }
 
+#[test]
+fn optional_helper_logs_are_collected_and_scrubbed_when_non_empty() {
+    let helper_logs = [
+        ("vdec.out", "machine/vdec.log"),
+        ("screen.log", "machine/screen.log"),
+        ("swtpm.log", "machine/swtpm.log"),
+        ("share.out", "machine/share.log"),
+        ("audio-helper.log", "machine/audio-helper.log"),
+        ("net-helper.log", "machine/net-helper.log"),
+        ("usb-helper.log", "machine/usb-helper.log"),
+        ("fsd-sup.log", "machine/fsd-sup.log"),
+        ("local-dns.log", "machine/local-dns.log"),
+    ];
+
+    // Empty optional logs stay out of both `items` and `missing`.
+    let (empty_root, empty_places) = world("helper-logs-empty");
+    let empty_run = empty_places.support.join("Run/windows-11");
+    fs::write(empty_run.join("host.out"), "graphics ready\n").unwrap();
+    for (file, _) in helper_logs {
+        fs::write(empty_run.join(file), "").unwrap();
+    }
+    let found_empty = collect::collect(&request(), &empty_places);
+    for (_, name) in helper_logs {
+        assert!(!found_empty.items.iter().any(|(item, _)| item == name), "{name} should be skipped");
+        assert!(!found_empty.missing.iter().any(|(item, _)| item == name), "{name} should not be missing");
+    }
+    let _ = fs::remove_dir_all(empty_root);
+
+    // Populated helper logs are collected, scrubbed, and archived.
+    let (root, places) = world("helper-logs");
+    let run = places.support.join("Run/windows-11");
+    fs::write(run.join("host.out"), "graphics ready\n").unwrap();
+    let fp = "9f2c41ab".repeat(8);
+    for (file, _) in helper_logs {
+        let body = format!(
+            "{file}: started {}/Library/x for Quill's Windows password=hunter2 fp={fp}\n",
+            root.display()
+        );
+        fs::write(run.join(file), body).unwrap();
+    }
+    let req = request();
+    let found = collect::collect(&req, &places);
+    assert!(found.has_run_logs);
+    assert!(!found.missing.iter().any(|(name, _)| name.starts_with("machine/")), "{:?}", found.missing);
+    let prepared = prepare(&req, &found, &places).unwrap();
+    let listing = Command::new("tar").arg("-tzf").arg(&prepared.archive).output().unwrap();
+    let listing = String::from_utf8_lossy(&listing.stdout);
+    for (file, name) in helper_logs {
+        assert!(found.items.iter().any(|(item, _)| item == name), "{name} missing from items");
+        let text = fs::read_to_string(prepared.folder.join(name)).unwrap();
+        assert!(text.contains(file), "{name}:\n{text}");
+        assert!(text.contains("password=<hidden>"), "{name}:\n{text}");
+        assert!(text.contains("<fingerprint>"), "{name}:\n{text}");
+        for secret in ["hunter2", fp.as_str(), root.to_str().unwrap(), "Quill"] {
+            assert!(!text.contains(secret), "{secret} leaked into {name}:\n{text}");
+        }
+        assert!(listing.lines().any(|line| line.ends_with(name)), "{name} not in {listing}");
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
 /// Answers the requests on `socket` with what `answer` makes of each `op`, until an answer that
 /// is not "unknown operation": an old agent is asked twice, a new one once.
 fn stand_in_agent(

@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub(super) const VDEC_PID_FILE: &str = "vdec.pid";
-pub(super) const VDEC_LOG_FILE: &str = "vdec.out";
+pub(crate) const VDEC_LOG_FILE: &str = "vdec.out";
 pub(super) const VDEC_SOCKET_FILE: &str = "vdec.sock";
 /// A decoder that keeps ending is not started for ever: as many as the graphics process gets.
 const RESTARTS_MOST: usize = 3;
