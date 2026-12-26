@@ -161,6 +161,7 @@ pub fn scratch_context(scratch: &Scratch) -> Context {
     context.security_modules = scratch.write("lsm", "capability,landlock");
     context.apparmor = scratch.path("apparmor.d");
     context.udmabuf_limit = scratch.path("udmabuf-limit");
+    context.scope = Arc::new(crate::scope::NoScope);
     context
 }
 
