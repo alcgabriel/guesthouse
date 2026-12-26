@@ -583,5 +583,105 @@ puts("Third program selectable in Dock before its first picture, then visible an
     puts("Osmose layout shortcuts (US/German/Russian), Cmd+W, Option chars and dead keys OK");
 }
 
+// Cross-window drag-and-drop routing respects z-order, host occlusion and button-up targeting.
+{
+    fixtureActive = @YES;
+    update(&ui, @{@"begin":@YES});
+    layout(@[explorer, editor]);
+    NSWindow *winA = windows[@"1"];
+    NSWindow *winB = windows[@"2"];
+    GHCellView *viewA = viewOf(winA);
+    GHCellView *viewB = viewOf(winB);
+    assert(winA && winB && viewA && viewB);
+    NSRect area = (winA.screen ?: NSScreen.mainScreen).visibleFrame;
+    [winA setFrameOrigin:NSMakePoint(NSMinX(area) + 20, NSMinY(area) + 40)];
+    [winB setFrameOrigin:NSMakePoint(NSMaxX(winA.frame) + 40, NSMinY(area) + 40)];
+    setConfirmedFocus(viewA);
+    captureKeyboard(tv.cb.ctx);
+
+    osmoseWindowNumberAtPoint = testWindowNumberAtPoint;
+    NSPoint localA = NSMakePoint(50, 60);
+    NSPoint winPtA = [viewA convertPoint:localA toView:nil];
+    NSPoint localB = NSMakePoint(80, 90);
+    NSPoint screenPtB = [winB convertPointToScreen:[viewB convertPoint:localB toView:nil]];
+    NSPoint inAForB = [winA convertPointFromScreen:screenPtB];
+
+    // 1. LMB drag from Window A into Window B and drop in Window B.
+    testTopWindowNumber = winA.windowNumber;
+    NSEvent *lDown = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:winPtA
+        modifierFlags:0 timestamp:0 windowNumber:winA.windowNumber context:nil
+        eventNumber:0 clickCount:1 pressure:1];
+    [viewA mouseDown:lDown];
+    assert([lastPointKey isEqual:@"1"] && downButtons[@(0)] == viewA);
+
+    testTopWindowNumber = winB.windowNumber;
+    NSEvent *lDragB = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged location:inAForB
+        modifierFlags:0 timestamp:0 windowNumber:winA.windowNumber context:nil
+        eventNumber:0 clickCount:1 pressure:1];
+    [viewA mouseDragged:lDragB];
+    assert([lastPointKey isEqual:@"2"] && fabs(lastPointX - localB.x) < 1.0 && fabs(lastPointY - localB.y) < 1.0);
+    assert(hoveredCell == viewB);
+
+    // Dragging back into Window A routes to Window A.
+    testTopWindowNumber = winA.windowNumber;
+    NSEvent *lDragA = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged location:winPtA
+        modifierFlags:0 timestamp:0 windowNumber:winA.windowNumber context:nil
+        eventNumber:0 clickCount:1 pressure:1];
+    [viewA mouseDragged:lDragA];
+    assert([lastPointKey isEqual:@"1"] && fabs(lastPointX - localA.x) < 1.0 && fabs(lastPointY - localA.y) < 1.0);
+
+    // Host window covering Window B blocks routing into Window B (falls back to Window A).
+    testTopWindowNumber = 999999;
+    [viewA mouseDragged:lDragB];
+    assert([lastPointKey isEqual:@"1"]);
+
+    // Mouse-up over visible Window B sends Window B coords before releasing button 0.
+    testTopWindowNumber = winB.windowNumber;
+    NSEvent *lUpB = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:inAForB
+        modifierFlags:0 timestamp:0 windowNumber:winA.windowNumber context:nil
+        eventNumber:0 clickCount:1 pressure:0];
+    [viewA mouseUp:lUpB];
+    assert([lastPointKey isEqual:@"2"] && fabs(lastPointX - localB.x) < 1.0 && fabs(lastPointY - localB.y) < 1.0);
+    assert(!downButtons[@(0)]);
+
+    // 2. RMB drag from Window A into Window B and release over Window B.
+    CGFloat primaryH = NSScreen.screens.firstObject.frame.size.height;
+    NSEvent *(^rightEvent)(CGEventType, NSPoint) = ^NSEvent *(CGEventType t, NSPoint screenPt) {
+        CGPoint cgPt = CGPointMake(screenPt.x, primaryH - screenPt.y);
+        CGEventRef cg = CGEventCreateMouseEvent(NULL, t, cgPt, kCGMouseButtonRight);
+        NSEvent *ev = [NSEvent eventWithCGEvent:cg];
+        CFRelease(cg);
+        assert(ev.buttonNumber == kCGMouseButtonRight);
+        return ev;
+    };
+    NSPoint screenPtA = [winA convertPointToScreen:winPtA];
+    testTopWindowNumber = winA.windowNumber;
+    [viewA rightMouseDown:rightEvent(kCGEventRightMouseDown, screenPtA)];
+    assert([lastPointKey isEqual:@"1"] && downButtons[@(1)] == viewA);
+
+    testTopWindowNumber = winB.windowNumber;
+    [viewA rightMouseDragged:rightEvent(kCGEventRightMouseDragged, screenPtB)];
+    assert([lastPointKey isEqual:@"2"] && fabs(lastPointX - localB.x) < 1.0 && fabs(lastPointY - localB.y) < 1.0);
+
+    [viewA rightMouseUp:rightEvent(kCGEventRightMouseUp, screenPtB)];
+    assert([lastPointKey isEqual:@"2"] && !downButtons[@(1)]);
+
+    // 3. Covered Window B is never targeted even if its window number is reported.
+    NSMutableDictionary *coveredB = [editor mutableCopy];
+    coveredB[@"state"] = @"covered";
+    viewB.cell = coveredB;
+    testTopWindowNumber = winB.windowNumber;
+    [viewA mouseDown:lDown];
+    [viewA mouseDragged:lDragB];
+    assert([lastPointKey isEqual:@"1"]);
+    [viewA mouseUp:lUpB];
+    assert([lastPointKey isEqual:@"1"] && !downButtons[@(0)]);
+
+    osmoseWindowNumberAtPoint = NULL;
+    update(&ui, @{@"desktop":@YES});
+    fixtureActive = nil;
+    puts("Osmose cross-window drag routing, z-order and host occlusion OK");
+}
+
 #include "osmose_shortcuts.inc"
 #include "osmose_keys.inc"

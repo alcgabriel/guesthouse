@@ -493,21 +493,47 @@ static BOOL buttonUp(NSEventType type) {
     return NSMakeRect(b.origin.x + (b.size.width - w) * 0.5,
                       b.origin.y + (b.size.height - h) * 0.5, w, h);
 }
-- (void)point:(NSEvent *)event {
+- (void)sendPoint:(NSPoint)p {
     if (!windows || !_cell || blocked || suspended) return;
     NSRect shown = [self shownPictureRect];
     if (shown.size.width <= 0 || shown.size.height <= 0) return;
-    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     gh_apps_point(_cb.ctx, [_cell[@"id"] UTF8String],
                   p.x - shown.origin.x, p.y - shown.origin.y,
                   shown.size.width, shown.size.height);
+}
+- (void)point:(NSEvent *)event {
+    if (!windows || !_cell || blocked || suspended) return;
+    [self sendPoint:[self convertPoint:event.locationInWindow fromView:nil]];
+}
+- (void)pointForDrag:(NSEvent *)event {
+    if (!windows || !_cell || blocked || suspended || self.inLiveResize) return;
+    NSPoint screenPt;
+    if (event.window) {
+        screenPt = [event.window convertPointToScreen:event.locationInWindow];
+    } else if (self.window && event.windowNumber == self.window.windowNumber) {
+        screenPt = [self.window convertPointToScreen:event.locationInWindow];
+    } else if (event.windowNumber == 0) {
+        screenPt = event.locationInWindow;
+    } else {
+        screenPt = [NSEvent mouseLocation];
+    }
+    NSPoint local = NSZeroPoint;
+    GHCellView *target = osmoseDragTargetAtPoint(screenPt, &local);
+    if (target) {
+        if (target != hoveredCell && [target cursorInsideAtPoint:local]) {
+            [target updateHoveredAtPoint:local];
+        }
+        [target sendPoint:local];
+        return;
+    }
+    [self point:event];
 }
 - (void)mouseMoved:(NSEvent *)event {
     [self updateHoveredAtPoint:[self convertPoint:event.locationInWindow fromView:nil]];
     [self point:event];
 }
 - (void)mouseDragged:(NSEvent *)event {
-    if (!_pendingKeys.count) { [self point:event]; return; }
+    if (!_pendingKeys.count) { [self pointForDrag:event]; return; }
     physicalModifiers = modifierSides(event.modifierFlags, 0);
     // A long drag must not fill the focus queue.
     if (_pendingKeys.lastObject.event.type == event.type) [_pendingKeys removeLastObject];
@@ -529,7 +555,8 @@ static BOOL buttonUp(NSEventType type) {
     BOOL up = buttonUp(event.type);
     if (up && !downButtons[@(button)]) return;
     [self syncModifiers:up ? typingModifiers(physicalModifiers) : physicalModifiers];
-    [self point:event];
+    if (up) [self pointForDrag:event];
+    else [self point:event];
     if (up) [self releaseButton:button];
     else if (_cb.on_mouse_button) {
         downButtons[@(button)] = self;
@@ -656,7 +683,7 @@ static BOOL buttonUp(NSEventType type) {
             case NSEventTypeRightMouseDragged:
             case NSEventTypeOtherMouseDragged:
                 [self syncModifiers:typingModifiers(input.modifiers)];
-                [self point:event];
+                [self pointForDrag:event];
                 break;
             default: [self sendButton:event]; break;
         }

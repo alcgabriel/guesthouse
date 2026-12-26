@@ -50,8 +50,8 @@ impl AppWindowsHub {
     /// The user has gone to something that isn't one of the guest's windows: the guest hears of it, so
     /// that an open menu closes and its window no longer looks like the one in use.
     pub(super) fn tell_blur(&mut self) {
-        // While the compositor moves or sizes a window it can have the keyboard, and gives it back.
-        if self.dragging || self.blur_at.is_none_or(|at| Instant::now() < at) {
+        // While the compositor moves/sizes a window or routes an internal drag, it can hold keyboard focus.
+        if self.dragging || self.guest_drag.is_active() || self.blur_at.is_none_or(|at| Instant::now() < at) {
             return;
         }
         self.blur_at = None;
@@ -64,6 +64,13 @@ impl AppWindowsHub {
         if self.buttons_down.is_empty() {
             apply_hover_cursor(self, sid, x, y, qh);
         }
+        if self.maybe_start_guest_drag(sid, x, y, qh) {
+            return;
+        }
+        self.move_guest_pointer_throttled(sid, x, y);
+    }
+
+    pub(super) fn move_guest_pointer_throttled(&mut self, sid: u32, x: f64, y: f64) {
         if let Some(pt) = self.guest_point_for(sid, x, y) {
             let pos = (tablet_value(pt.x, self.screen_size.w), tablet_value(pt.y, self.screen_size.h));
             if self.pending_abs == Some(pos) || (self.pending_abs.is_none() && self.last_pointer == Some(pos))
@@ -72,6 +79,39 @@ impl AppWindowsHub {
             }
             self.pending_abs = Some(pos);
             self.flush_pending_abs_if_due();
+        }
+    }
+
+    pub(super) fn move_guest_pointer_now(&mut self, sid: u32, x: f64, y: f64) {
+        self.pending_abs = None;
+        let Some(pt) = self.guest_point_for(sid, x, y) else { return };
+        let Some(guest) = self.guest_input.as_mut() else { return };
+        if !guest.knows_mice() {
+            return;
+        }
+        if !self.guest_tablet_primed {
+            guest.point_with(TABLET);
+            self.guest_tablet_primed = true;
+        }
+        let pos = (tablet_value(pt.x, self.screen_size.w), tablet_value(pt.y, self.screen_size.h));
+        self.last_pointer = Some(pos);
+        self.last_abs_sent = Some(Instant::now());
+        guest.move_to(pos.0, pos.1);
+        guest.flush();
+    }
+
+    pub(super) fn set_guest_left_button(&mut self, down: bool) {
+        if !down && !self.buttons_down.contains("left") {
+            return;
+        }
+        if let Some(guest) = self.guest_input.as_mut() {
+            guest.button("left", down);
+            guest.flush();
+        }
+        if down {
+            self.buttons_down.insert("left");
+        } else {
+            self.buttons_down.remove("left");
         }
     }
 
@@ -157,7 +197,19 @@ impl AppWindowsHub {
         }
     }
 
+    pub(super) fn release_held_keys(&mut self) {
+        self.super_tap.forget();
+        if let Some(guest) = self.guest_input.as_mut() {
+            for &code in &self.keys_down {
+                guest.key(code, false);
+            }
+            guest.flush();
+        }
+        self.keys_down.clear();
+    }
+
     pub(super) fn release_held_input(&mut self) {
+        self.cancel_guest_drag();
         self.super_tap.forget();
         if let Some(guest) = self.guest_input.as_mut() {
             for &code in &self.keys_down {
