@@ -71,7 +71,13 @@ static int resized, focused, closed, minimized, restored, clicked, keys, keyPres
 static bool lastKeyRepeat;
 static int flagEvents, pointEvents;
 static uint16_t lastFlagCode;
+static NSString *lastPointKey;
 static double lastPointX, lastPointY, lastPointW, lastPointH;
+static NSInteger testTopWindowNumber;
+static NSInteger testWindowNumberAtPoint(NSPoint pt) {
+    (void)pt;
+    return testTopWindowNumber;
+}
 static NSMutableArray<NSString *> *textActions;
 
 // Observe the bridge callbacks, independently of the view's bookkeeping.
@@ -157,8 +163,9 @@ void gh_apps_action(const char *action, const char *key, int32_t w, int32_t h) {
 }
 
 void gh_apps_point(void *ctx, const char *key, double x, double y, double w, double h) {
-    (void)ctx; (void)key;
+    (void)ctx;
     pointEvents++;
+    lastPointKey = key ? [NSString stringWithUTF8String:key] : nil;
     lastPointX = x; lastPointY = y; lastPointW = w; lastPointH = h;
 }
 
@@ -291,6 +298,7 @@ int main(void) {
         (void)b; (void)fixture; (void)input; (void)wakes; (void)keyPresses; (void)lastKeyRepeat;
         (void)fixtureSendKeyUps;
         (void)flagEvents; (void)pointEvents; (void)lastFlagCode;
+        (void)lastPointKey; (void)testTopWindowNumber; (void)testWindowNumberAtPoint;
         (void)lastPointX; (void)lastPointY; (void)lastPointW; (void)lastPointH;
 #endif
 

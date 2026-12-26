@@ -3,6 +3,7 @@
 
 pub mod activation;
 mod dispatch;
+mod drag;
 mod frames;
 pub mod hub;
 pub mod identity;

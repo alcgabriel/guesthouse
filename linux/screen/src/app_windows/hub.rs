@@ -2,6 +2,7 @@
 //! `xdg_toplevel` and `xdg_popup` surfaces, shared zero-copy `HeldFrame` fanout, `SecureWindow`,
 //! `SuperTap`, clipboard, file drop, and guest helper layout sync.
 
+use super::drag::GuestDrag;
 use super::identity;
 use super::plan::{
     BetweenModes, Order, ScaleFollow, SizeFollow, Step, follow_guest_state, owner_window, steps,
@@ -96,6 +97,7 @@ pub struct AppWindowsHub {
     pub colour: ColourTracker,
     pub seat: SeatInput,
     pub data: WaylandData,
+    pub guest_drag: GuestDrag,
     pub outputs: HashMap<u32, OutputInfo>,
     pub link: MachineLink,
     pub sizer: Option<GuestSizer>,
@@ -233,6 +235,7 @@ impl AppWindowsHub {
             colour: ColourTracker::default(),
             seat: SeatInput::new(),
             data: WaylandData::new(data_tx),
+            guest_drag: GuestDrag::default(),
             outputs: HashMap::new(),
             link,
             sizer,
@@ -312,14 +315,8 @@ impl AppWindowsHub {
             }
         });
         let _ = loop_handle.insert_source(files_rx, |ev, _, h: &mut Self| {
-            if let calloop::channel::Event::Msg(FileEvent::StartHostDrag { landing, .. }) = ev
-                && let (Some(mgr), Some(sid)) = (&h.data_mgr, h.focused_surface)
-                && let Some(view) = h.views.get(&sid)
-                && let Ok(paths) = landing.wait()
-            {
-                let qh = h.qh.clone();
-                let surf = view.surface.clone();
-                h.data.start_drag_out(mgr, &surf, h.seat.last_input_serial, paths, &qh);
+            if let calloop::channel::Event::Msg(ev) = ev {
+                h.handle_file_event(ev);
             }
         });
 
@@ -633,6 +630,9 @@ impl AppWindowsHub {
     }
 
     fn sync_secure_desktop(&mut self, desktop: Desktop) {
+        if desktop != Desktop::Normal {
+            self.cancel_guest_drag();
+        }
         if desktop == Desktop::Normal {
             if let Some(sid) = self.secure_surface.take() {
                 let came_from = self.views.remove(&sid).and_then(|v| match v.role {
@@ -685,6 +685,10 @@ impl AppWindowsHub {
     }
 
     pub(super) fn close_surface(&mut self, sid: u32) {
+        self.guest_drag.state.on_surface_closed(sid);
+        if self.guest_drag.host_dnd_target.is_some_and(|(tsid, _, _)| tsid == sid) {
+            self.guest_drag.host_dnd_target = None;
+        }
         if let Some(view) = self.views.remove(&sid) {
             self.by_cell.remove(&view.cell_id);
             self.published.remove(sid);

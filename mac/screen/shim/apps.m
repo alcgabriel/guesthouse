@@ -547,6 +547,28 @@ static void sendTextChunks(NSString *cellId, NSString *text) {
     }
 }
 
+static NSInteger (*osmoseWindowNumberAtPoint)(NSPoint);
+
+static GHCellView *osmoseDragTargetAtPoint(NSPoint screenPt, NSPoint *outLocal) {
+    if (!windows || blocked || suspended) return nil;
+    NSInteger topNum = osmoseWindowNumberAtPoint
+        ? osmoseWindowNumberAtPoint(screenPt)
+        : [NSWindow windowNumberAtPoint:screenPt belowWindowWithWindowNumber:0];
+    if (topNum <= 0) return nil;
+    for (NSWindow *win in windows.allValues) {
+        if (win.windowNumber != topNum) continue;
+        if (!win.visible || win.miniaturized || !win.onActiveSpace || win.attachedSheet) return nil;
+        GHCellView *v = viewOf(win);
+        if (!v || !v.cell || v.inLiveResize) return nil;
+        if ([v.cell[@"state"] isEqual:@"covered"] || [v.cell[@"state"] isEqual:@"minimized"]) return nil;
+        NSPoint local = [v convertPoint:[win convertPointFromScreen:screenPt] fromView:nil];
+        if (!NSPointInRect(local, v.bounds)) return nil;
+        if (outLocal) *outLocal = local;
+        return v;
+    }
+    return nil;
+}
+
 #include "apps_view.h"
 
 static BOOL isMenuWindow(NSWindow *win) {

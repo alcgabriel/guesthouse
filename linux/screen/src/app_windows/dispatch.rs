@@ -1,9 +1,10 @@
 //! Wayland protocol `Dispatch` implementations for `AppWindowsHub`.
 
+use super::drag::GuestDragSource;
 use super::hub::AppWindowsHub;
 use super::view::{ViewRole, edge_cursor_shape};
 use crate::session::evdev_button_name;
-use crate::wayland::clipboard::{DataSourceKind, WaylandDataEvent};
+use crate::wayland::clipboard::DataSourceKind;
 use crate::wayland::output_colours::{OutputDescTag, handle_cm_output_event, handle_desc_event};
 use crate::wayland::own_surface::{BufferParamTag, PictureTag, PresentTag};
 use crate::wayland::pacing::FrameDoneTag;
@@ -443,7 +444,11 @@ impl Dispatch<WlKeyboard, ()> for AppWindowsHub {
                 s.focused_surface = None;
                 s.blur_at = Some(Instant::now() + BLUR_AFTER);
                 s.seat.repeat.clear();
-                s.release_held_input();
+                if s.guest_drag.is_active() {
+                    s.release_held_keys();
+                } else {
+                    s.release_held_input();
+                }
             }
             wl_keyboard::Event::Key { serial, key, state: WEnum::Value(ks), .. } => {
                 s.seat.last_input_serial = serial;
@@ -477,6 +482,7 @@ impl Dispatch<WlPointer, ()> for AppWindowsHub {
                 s.seat.pointer_surface_id = Some(sid);
                 s.seat.pointer_x = surface_x;
                 s.seat.pointer_y = surface_y;
+                s.finish_stale_guest_drag();
                 s.drag_is_over();
                 s.on_pointer_move(sid, surface_x, surface_y, qh);
             }
@@ -518,6 +524,18 @@ impl Dispatch<WlPointer, ()> for AppWindowsHub {
                     }
                 }
                 if let Some(name) = evdev_button_name(button) {
+                    if button == 0x110 {
+                        if down {
+                            s.guest_drag.state.note_lmb_press(
+                                sid,
+                                serial,
+                                s.seat.pointer_x,
+                                s.seat.pointer_y,
+                            );
+                        } else {
+                            s.guest_drag.state.clear_lmb_press();
+                        }
+                    }
                     s.handle_button(sid, name, down);
                 }
             }
@@ -718,29 +736,6 @@ impl Dispatch<WpImageDescriptionInfoV1, u32> for AppWindowsHub {
     }
 }
 
-impl AppWindowsHub {
-    pub(super) fn handle_data_event(&mut self, ev: WaylandDataEvent) {
-        match ev {
-            WaylandDataEvent::HostText(text) => {
-                if let Some(cw) = self.clipboard.as_mut() {
-                    cw.host_text(text);
-                }
-            }
-            WaylandDataEvent::DndHover(paths) => {
-                if let Some(f) = &self.files {
-                    f.stage_drop(paths);
-                }
-            }
-            WaylandDataEvent::DndDrop => {
-                if let Some(f) = &self.files {
-                    f.finish();
-                }
-            }
-            WaylandDataEvent::DndLeave => {}
-        }
-    }
-}
-
 impl Dispatch<WlDataDevice, ()> for AppWindowsHub {
     fn event(
         s: &mut Self,
@@ -750,10 +745,7 @@ impl Dispatch<WlDataDevice, ()> for AppWindowsHub {
         conn: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let want_clip = s.clipboard.is_some();
-        if let Some(ev) = s.data.on_device_event(conn, ev, want_clip) {
-            s.handle_data_event(ev);
-        }
+        s.on_data_device_event(conn, ev);
     }
 
     wayland_client::event_created_child!(AppWindowsHub, WlDataDevice, [
@@ -770,7 +762,7 @@ impl Dispatch<WlDataOffer, ()> for AppWindowsHub {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        s.data.on_offer_event(offer.id().protocol_id(), ev);
+        s.on_data_offer_event(offer, ev);
     }
 }
 
@@ -784,6 +776,19 @@ impl Dispatch<WlDataSource, DataSourceKind> for AppWindowsHub {
         _: &QueueHandle<Self>,
     ) {
         s.data.on_source_event(kind, ev);
+    }
+}
+
+impl Dispatch<WlDataSource, GuestDragSource> for AppWindowsHub {
+    fn event(
+        s: &mut Self,
+        source: &WlDataSource,
+        ev: wl_data_source::Event,
+        _: &GuestDragSource,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        s.on_guest_drag_source_event(source, ev);
     }
 }
 
