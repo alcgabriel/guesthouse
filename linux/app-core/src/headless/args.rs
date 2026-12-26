@@ -87,6 +87,14 @@ pub(super) enum DiskChange<'a> {
     Remove { path: &'a str, delete: bool },
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PciChange<'a> {
+    List { machine: Option<&'a str> },
+    Add { machine: &'a str, bdf: &'a str },
+    Remove { machine: &'a str, bdf: &'a str },
+    Setup { bdf: &'a str },
+}
+
 /// `plugins`: what is on this PC's shelf, and a plugin on a machine. `plugin` is a plugin's id. `yes`
 /// on Enable is the SHA-256 of the plugin's folder the user said yes to, which `--yes` goes with.
 #[derive(Debug, PartialEq, Eq)]
@@ -186,6 +194,7 @@ pub(super) enum Command<'a> {
         name: &'a str,
         change: DiskChange<'a>,
     },
+    Pci(PciChange<'a>),
     Setup {
         driver: Option<&'a str>,
         card: Option<&'a str>,
@@ -522,6 +531,7 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Command<'_>, Pr
         }
         "plugins" => parse_plugins(rest),
         "disk" => parse_disk(rest),
+        "pci" => parse_pci(rest),
         "setup" => {
             let split = Split::new(command, rest, &SETUP_OPTIONS, &[])?;
             split.exactly(command, "", 0)?;
@@ -583,6 +593,23 @@ fn parse_disk(rest: &[String]) -> std::result::Result<Command<'_>, Problem> {
             "disk needs a machine and list, add GIB [--folder PATH], attach PATH, grow PATH GIB, or remove PATH [--delete].",
         )),
     }
+}
+
+fn parse_pci(rest: &[String]) -> std::result::Result<Command<'_>, Problem> {
+    let split = Split::new("pci", rest, &[], &[])?;
+    let change = match *split.words.as_slice() {
+        ["list"] => PciChange::List { machine: None },
+        ["list", machine] => PciChange::List { machine: Some(machine) },
+        ["add", machine, bdf] => PciChange::Add { machine, bdf },
+        ["remove", machine, bdf] => PciChange::Remove { machine, bdf },
+        ["setup", bdf] => PciChange::Setup { bdf },
+        _ => {
+            return Err(mistake(
+                "pci needs list [MACHINE], add MACHINE BDF, remove MACHINE BDF, or setup BDF.",
+            ));
+        }
+    };
+    Ok(Command::Pci(change))
 }
 
 #[test]

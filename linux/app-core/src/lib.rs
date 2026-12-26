@@ -98,6 +98,7 @@ pub mod parking;
 pub mod paths;
 pub mod pause;
 pub mod payload_install;
+pub mod pci;
 pub mod pin_cores;
 pub mod pin_layout;
 pub mod plugins;

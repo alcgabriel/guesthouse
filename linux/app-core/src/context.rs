@@ -69,6 +69,10 @@ pub struct Context {
     pub udev_data: PathBuf,
     pub pci_devices: PathBuf,
     pub pci_names: PathBuf,
+    /// Linux 6.2+ IOMMUFD control node (`/dev/iommu`) for jailed VFIO passthrough.
+    pub iommu_dev: PathBuf,
+    /// VFIO per-device character nodes (`/dev/vfio/devices`).
+    pub vfio_devices: PathBuf,
     /// The NVIDIA driver's own list of its cards, a folder for each by PCI address.
     pub nvidia_cards: PathBuf,
     /// The DRM class in sysfs, where each render node links to its PCI device.
@@ -132,6 +136,8 @@ impl Context {
             udev_data: "/run/udev/data".into(),
             pci_devices: "/sys/bus/pci/devices".into(),
             pci_names: first_present(&PCI_NAMES),
+            iommu_dev: crate::pci::IOMMU_DEV.into(),
+            vfio_devices: crate::pci::VFIO_DEVICES_DIR.into(),
             nvidia_cards: "/proc/driver/nvidia/gpus".into(),
             drm_class: "/sys/class/drm".into(),
             kvm: "/dev/kvm".into(),

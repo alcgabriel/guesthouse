@@ -756,6 +756,9 @@ pub(super) fn show(context: &Context, machine: &Machine, out: &mut dyn Write) ->
         let paths: Vec<&str> = machine.extra_disks.iter().map(|disk| disk.path.as_str()).collect();
         line(out, "extra-disks", &paths.join(":"))?;
     }
+    if !machine.pci_devices.is_empty() {
+        line(out, "pci", &machine.pci_devices.join(", "))?;
+    }
     if !machine.backing_files.is_empty() {
         let files: Vec<&str> = machine.backing_files.iter().map(|file| file.path.as_str()).collect();
         line(out, "backing-files", &files.join(":"))?;

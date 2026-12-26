@@ -196,6 +196,7 @@ impl VmPlan {
         arguments.extend(self.clipboard_port_arguments());
         arguments.extend(self.qemu_sandbox_arguments());
         arguments.extend(self.plugin_serial_arguments());
+        arguments.extend(self.pci_arguments());
         arguments
     }
 

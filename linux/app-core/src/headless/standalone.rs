@@ -218,6 +218,9 @@ pub(super) fn command(context: &Context, machine: &Machine, out: &mut dyn Write)
         )?;
         writeln!(out, "# Here nothing stops that: don't mount a drive while QEMU has it.")?;
     }
+    if !plan.pci_devices.is_empty() {
+        writeln!(out, "# PCI passthrough devices must be bound to vfio-pci with sufficient memlock limit.")?;
+    }
     show(out, &qemu_steps(&plan))?;
     if let Some(files) = &plan.memory_by_path {
         writeln!(out, "\n# Stop QEMU before the daemon, and free the memory once both have gone.")?;

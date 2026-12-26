@@ -27,6 +27,8 @@ pub enum CardId {
     Printers,
     /// Devices area: USB devices.
     Usb,
+    /// Devices area: host PCI passthrough (VFIO).
+    Pci,
     /// Display area: screen size, rate, HDR, the driver.
     Screen,
     /// Display area: the viewer and its keys.
@@ -82,7 +84,7 @@ use CardId::*;
 /// The machine's tabs and the cards on each, in order. The Linux app lists the tabs in this order.
 pub const PLACEMENT: &[(TabId, &[CardId])] = &[
     (TabId::Overview, &[Token]),
-    (TabId::Hardware, &[Processor, Gpu, VideoMemory, CardShare, Sound, Printers, Usb]),
+    (TabId::Hardware, &[Processor, Gpu, VideoMemory, CardShare, Sound, Printers, Usb, Pci]),
     (TabId::Display, &[Screen, Viewer, ViewerInput, GraphicsTuning]),
     (TabId::Storage, &[Disk, Snapshots, VirtualDisks, HostDrives, Disc, Copies]),
     (TabId::Network, &[NetworkMode, Forwards, NetworkAdvanced]),
@@ -123,6 +125,7 @@ pub fn has(m: &MachineVm, card: CardId) -> bool {
         Sound => devices.sound.is_some(),
         Printers => devices.printers.is_some(),
         Usb => devices.usb.is_some(),
+        Pci => devices.pci.is_some(),
         Screen => display.screen.is_some() || display.rate.is_some() || !display.display_rows.is_empty(),
         Viewer => display.viewer.is_some(),
         ViewerInput => display.input.is_some(),

@@ -357,6 +357,7 @@ impl VmPlan {
         arguments.extend(self.own_linux_arguments());
         arguments.extend(self.drive_arguments());
         arguments.extend(self.plugin_serial_arguments());
+        arguments.extend(self.pci_arguments());
         arguments
     }
 

@@ -8,6 +8,7 @@
 
 pub mod apps;
 pub mod facts;
+pub mod pci;
 pub mod plugins;
 pub mod printers;
 pub mod usb;
@@ -47,6 +48,7 @@ pub struct DevicesState {
     remove_asked: Option<String>,
     pub printers: printers::Printers,
     pub usb: usb::UsbState,
+    pub pci: pci::PciState,
     pub apps: apps::AppsState,
     pub plugins: plugins::PluginsState,
 }
@@ -58,6 +60,8 @@ pub enum Asked {
     Remove { owned: bool },
     /// A device this user can't open: the commands that give it, run as root.
     RootStep { body: String, commands: String },
+    /// Host VFIO setup commands for a PCI passthrough device and its IOMMU group.
+    PciSetup { body: String, commands: String },
     /// Attach a device to Windows for the driver a plugin's profile suggests: the suggestion, which
     /// the yes is for while it still holds.
     WindowsDriver(Box<usb::driver::Suggestion>),
@@ -97,6 +101,8 @@ pub enum DevicesMsg {
     /// A USB device was attached or detached, or why it wasn't.
     UsbChanged(Result<(), String>),
     UsbAlias(Box<usb::SavedAlias>),
+    Pci(Box<pci::PciFacts>),
+    PciChanged(String, Result<Box<pci::PciChanged>, String>),
     Apps(Box<apps::AppsRead>),
     AppsSwitched(Result<(), String>),
     LauncherChanged(Result<(), String>),
@@ -126,6 +132,7 @@ const NEED_FACTS: [CardId; 4] = [CardId::Processor, CardId::VideoMemory, CardId:
 pub fn tick(app: &mut App) {
     printers::tick(app);
     usb::tick(app);
+    pci::tick(app);
     apps::tick(app);
     plugins::tick(app);
     let Some(machine) = app.current().map(|entry| entry.machine.clone()) else { return };
@@ -291,6 +298,10 @@ pub fn act(app: &mut App, action: DevicesAction) {
         DevicesAction::Launcher(app_id, add) => apps::launcher(app, &machine, &app_id, add),
         DevicesAction::AttachUsb(device) if running => usb::attach(app, &machine, &device),
         DevicesAction::DetachUsb(device) if running => usb::detach(app, &machine, &device),
+        DevicesAction::LookAtPci => pci::read(app),
+        DevicesAction::AddPci(bdf) if off => pci::add(app, &machine, bdf),
+        DevicesAction::RemovePci(bdf) if off => pci::remove(app, &machine, bdf),
+        DevicesAction::PciSetup(bdf) => pci::setup(app, &machine, &bdf),
         // One change at a time, each read back before the next.
         DevicesAction::AddPlugin
         | DevicesAction::AddPluginZip
@@ -461,7 +472,7 @@ fn answered(app: &mut App, yes: bool) {
                 Message::Devices(DevicesMsg::Removed(machine.id.clone(), done))
             });
         }
-        Asked::RootStep { .. } => {}
+        Asked::RootStep { .. } | Asked::PciSetup { .. } => {}
         Asked::WindowsDriver(hint) => usb::driver::confirm(app, &machine, *hint),
         Asked::AttachInUse(device) => usb::change(app, &machine, device, true),
         Asked::InstallZip { sha256, trust, .. } => plugins::install_zip(app, &machine, &sha256, trust),
@@ -516,6 +527,8 @@ pub fn took(app: &mut App, msg: DevicesMsg) {
         }
         DevicesMsg::Printers(generation, result) => printers::received(app, generation, result),
         DevicesMsg::Usb(facts) => usb::took(app, *facts),
+        DevicesMsg::Pci(facts) => pci::took(app, *facts),
+        DevicesMsg::PciChanged(id, done) => pci::changed(app, id, done),
         DevicesMsg::Apps(read) => apps::took(app, *read),
         DevicesMsg::AppsSwitched(done) => apps::switched(app, done),
         DevicesMsg::LauncherChanged(done) => apps::launcher_changed(app, done),

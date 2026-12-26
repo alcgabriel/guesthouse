@@ -85,6 +85,7 @@ pub(crate) fn sections(tab: TabId, area: &DevicesArea, cx: &PageCx, out: &mut Ca
         (CardId::VideoMemory, &area.video_memory),
         (CardId::Printers, &area.printers),
         (CardId::Sound, &area.sound),
+        (CardId::Pci, &area.pci),
         (CardId::Guest, &area.guest),
         (CardId::Security, &area.security),
         (CardId::Startup, &area.startup),

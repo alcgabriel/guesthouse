@@ -196,6 +196,7 @@ fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
     let ram_limit = ram_limit_for(context, machine)?;
     let vcache_threads = if machine.fixed_pin() { preferred_cpus(&context.cpus).len() } else { 0 };
     let others = other_machines(context);
+    settings_problems.extend(crate::pci::pci_start_problems(context, machine, &others));
     let own_disks = disks_in_use(machine);
     let disk_in_use =
         own_disks.iter().any(|disk| others.iter().any(|other| disks_in_use(other).contains(disk)))

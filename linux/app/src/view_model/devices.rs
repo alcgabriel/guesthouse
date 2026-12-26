@@ -6,6 +6,7 @@
 //! waits for them.
 
 mod apps;
+mod pci;
 mod plugins;
 
 use crate::actions::devices::Asked;
@@ -131,6 +132,7 @@ pub fn fill(app: &App, entry: &Entry, area: &mut DevicesArea) {
     area.machine = facts.map(|facts| remove(machine, status, facts, asked, state.removing.is_some()));
     area.apps = (machine.kind == Kind::Windows).then(|| apps::apps(machine, &state.apps));
     area.usb = Some(usb(machine, status, &state.usb, asked));
+    area.pci = pci::card(machine, status, &state.pci, asked);
     area.plugins = plugins::card(machine, &state.plugins, asked);
     area.security = Some(CardVm {
         title: "Security".to_owned(),
