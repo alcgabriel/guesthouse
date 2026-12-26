@@ -6,7 +6,7 @@
 # that points main at it, and release-credits.yml writes the Thanks into the notes.
 #
 # The display driver can only be built on Windows, and every new build of it is a new package id that
-# each guest installs again (app-core's actions/display.rs). So, as by hand, the previous release's DLL and INF are used again,
+# each guest installs again (app-core's actions/display.rs). So, as by hand, the previous release's DLL, INF and signed catalog are used again,
 # checked against the payload hash install.sh records for that release, unless something compiled in guest/drivers/windows-display
 # changed since that release. Then it's built here on a Windows runner.
 #
@@ -190,9 +190,17 @@ jobs:
           printf '%s' "$WANT" | grep -Eqx '[0-9a-f]{64}' || { echo "::error::install.sh has no payload hash."; exit 1; }
           gh release download "$PREVIOUS" -R "$GITHUB_REPOSITORY" -p "guesthouse-$OLD-x86_64.tar.xz"
           echo "$WANT  guesthouse-$OLD-x86_64.tar.xz" | sha256sum -c -
-          tar -xJf "guesthouse-$OLD-x86_64.tar.xz" -C "$RUNNER_TEMP/display-driver" --strip-components=2 \
-            "guesthouse-$OLD-x86_64/display-driver/GuesthouseDisplay.dll" \
-            "guesthouse-$OLD-x86_64/display-driver/GuesthouseDisplay.inf"
+          FROM=guesthouse-$OLD-x86_64/display-driver
+          set -- "$FROM/GuesthouseDisplay.dll" "$FROM/GuesthouseDisplay.inf"
+          # Its catalog, signed for these two files. Without it each guest signs the driver itself, with
+          # a root of its own. A release can be without one, and tar would stop at a name that isn't there.
+          tar -tJf "guesthouse-$OLD-x86_64.tar.xz" >files
+          if grep -qxF "$FROM/GuesthouseDisplay.cat" files; then
+            set -- "$@" "$FROM/GuesthouseDisplay.cat"
+          else
+            echo "::warning::$PREVIOUS has no signed catalog for the display driver, so guests sign it themselves."
+          fi
+          tar -xJf "guesthouse-$OLD-x86_64.tar.xz" -C "$RUNNER_TEMP/display-driver" --strip-components=2 "$@"
           rm -rf "$RUNNER_TEMP/previous"
 
       - name: The display driver built for this release
