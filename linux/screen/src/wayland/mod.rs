@@ -17,6 +17,7 @@ use crate::bar_paint::Painter;
 use crate::frames::screen_frame::{Placement, fit_picture};
 use crate::frames::{FrameSource, SlotFrame};
 use crate::session::ScreenSession;
+use crate::session::capture_state::Capture;
 use crate::session::files_worker::FileEvent;
 use crate::vulkan::offload::is_cross_gpu;
 use crate::vulkan::VulkanPresenter;
@@ -35,6 +36,7 @@ use overlays::OverlayLayers;
 use own_surface::{OwnSurface, OwnSurfaceGlobals};
 use shm_pool::ShmPool;
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::time::{Duration, Instant};
 use wayland_client::protocol::{
     wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_data_device_manager::WlDataDeviceManager,
@@ -571,9 +573,14 @@ impl WaylandScreen {
         self.sync_captured_cursor();
     }
 
-    fn update_tearing_hint(&mut self) {
-        let force_tearing = std::env::var_os("GUESTHOUSE_TEARING").is_some_and(|v| v == "1");
-        let allow_async = self.fullscreen && (force_tearing || self.session.direct_frames);
+    pub(super) fn update_tearing_hint(&mut self) {
+        let tearing_override = std::env::var_os("GUESTHOUSE_TEARING");
+        let allow_async = allow_async_presentation(
+            self.fullscreen,
+            self.session.direct_frames,
+            self.session.capture,
+            tearing_override.as_deref(),
+        );
         if let Some(own) = &mut self.own_surface {
             own.set_tearing(allow_async);
         }
@@ -715,6 +722,89 @@ impl Drop for WaylandScreen {
         }
         if let Some(s) = self.surface.take() {
             s.destroy();
+        }
+    }
+}
+
+/// Decides whether the picture subsurface should request tearing (`PresentationHint::Async`).
+///
+/// Uncaptured fullscreen keeps tearing off because KWin on NVIDIA drops the hardware cursor plane
+/// when tearing is active, leaving the host pointer stuck. While capture is held the host pointer
+/// is hidden, so fullscreen captured sessions keep low-latency tearing when direct frames are on.
+/// `GUESTHOUSE_TEARING=0` forces vsync and `GUESTHOUSE_TEARING=1` forces tearing in fullscreen.
+fn allow_async_presentation(
+    fullscreen: bool,
+    direct_frames: bool,
+    capture: Capture,
+    tearing_override: Option<&OsStr>,
+) -> bool {
+    if !fullscreen {
+        return false;
+    }
+    match tearing_override.and_then(OsStr::to_str) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => direct_frames && capture.held(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windowed_never_requests_tearing() {
+        for direct_frames in [false, true] {
+            for capture in [Capture::Off, Capture::Asked, Capture::Held] {
+                for env in [None, Some(OsStr::new("0")), Some(OsStr::new("1")), Some(OsStr::new("other"))] {
+                    assert!(
+                        !allow_async_presentation(false, direct_frames, capture, env),
+                        "windowed should never tear (direct_frames={direct_frames}, capture={capture:?}, env={env:?})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fullscreen_default_gates_tearing_on_direct_frames_and_held_capture() {
+        assert!(!allow_async_presentation(true, true, Capture::Off, None));
+        assert!(!allow_async_presentation(true, true, Capture::Asked, None));
+        assert!(allow_async_presentation(true, true, Capture::Held, None));
+
+        assert!(!allow_async_presentation(true, false, Capture::Off, None));
+        assert!(!allow_async_presentation(true, false, Capture::Asked, None));
+        assert!(!allow_async_presentation(true, false, Capture::Held, None));
+    }
+
+    #[test]
+    fn env_override_zero_forces_tearing_off() {
+        let zero = Some(OsStr::new("0"));
+        for direct_frames in [false, true] {
+            for capture in [Capture::Off, Capture::Asked, Capture::Held] {
+                assert!(!allow_async_presentation(true, direct_frames, capture, zero));
+            }
+        }
+    }
+
+    #[test]
+    fn env_override_one_forces_tearing_on_in_fullscreen() {
+        let one = Some(OsStr::new("1"));
+        for direct_frames in [false, true] {
+            for capture in [Capture::Off, Capture::Asked, Capture::Held] {
+                assert!(allow_async_presentation(true, direct_frames, capture, one));
+            }
+        }
+    }
+
+    #[test]
+    fn unrecognized_env_value_falls_back_to_default() {
+        for raw in ["", "true", "2"] {
+            let env = Some(OsStr::new(raw));
+            assert!(!allow_async_presentation(true, true, Capture::Off, env));
+            assert!(!allow_async_presentation(true, true, Capture::Asked, env));
+            assert!(allow_async_presentation(true, true, Capture::Held, env));
+            assert!(!allow_async_presentation(true, false, Capture::Held, env));
         }
     }
 }

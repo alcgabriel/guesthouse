@@ -270,6 +270,12 @@ impl OwnSurface {
             } else {
                 PresentationHint::Vsync
             });
+            // wp_tearing_control_v1 hints are double-buffered, so commit the desync picture
+            // subsurface now to drop Async immediately when leaving capture on a static screen.
+            // OwnSurface never leaves a pending buffer or wp_linux_drm_syncobj_surface_v1 acquire
+            // or release point uncommitted across calls, so a bufferless commit satisfies the
+            // explicit-sync rule (sync points are set if and only if a non-null buffer is attached).
+            self.surface.commit();
         }
     }
 

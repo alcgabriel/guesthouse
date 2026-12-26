@@ -218,6 +218,7 @@ impl WaylandScreen {
                 self.session.bar.menu_open = false;
                 self.sync_shortcuts_inhibit(qh);
                 self.sync_captured_cursor();
+                self.update_tearing_hint();
                 self.overlay_dirty = true;
             }
             Step::Leave { had_mouse } => {
@@ -227,6 +228,7 @@ impl WaylandScreen {
                 self.session.apply_capture_step(Step::Leave { had_mouse });
                 self.sync_shortcuts_inhibit(qh);
                 self.sync_captured_cursor();
+                self.update_tearing_hint();
                 self.refresh_cursor();
                 self.overlay_dirty = true;
             }
