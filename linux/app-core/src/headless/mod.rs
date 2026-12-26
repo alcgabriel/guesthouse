@@ -20,6 +20,7 @@ mod mcp_pointer;
 mod mcp_screen;
 mod open;
 mod pause;
+mod pci;
 mod pick;
 mod plain;
 mod plugins;
@@ -190,6 +191,9 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
   disk MACHINE list|add GIB [--folder PATH]|attach PATH|grow PATH GIB|remove PATH [--delete]
                              extra virtual disks of a machine that is off, qcow2 ones on QEMU and
                              raw ones on the native backend
+  pci list [MACHINE]|add MACHINE BDF|remove MACHINE BDF|setup BDF
+                             inspect host PCI devices, attach or detach VFIO passthrough devices on
+                             a QEMU machine that is off, or print the host sudo setup commands
 
   setup [--driver PATH] [--card PCI]
                              the first-run setup for GPU machines
@@ -264,6 +268,7 @@ pub fn run(context: &Context, arguments: &[String], out: &mut dyn Write) -> std:
         Command::Set { name, key, value } => change::set(context, find(context, name)?, key, value, out)?,
         Command::Forward { name, change } => change::forward(context, find(context, name)?, &change, out)?,
         Command::Disk { name, change } => disks::run(context, find(context, name)?, &change, out)?,
+        Command::Pci(change) => pci::run(context, &change, out)?,
         Command::Setup { driver, card } => setup::setup(context, driver, card, out)?,
         Command::Remove { name, yes } => make::remove(context, &find(context, name)?, yes, out)?,
         Command::Snapshots(name) => snapshots::list(context, &find(context, name)?, out)?,

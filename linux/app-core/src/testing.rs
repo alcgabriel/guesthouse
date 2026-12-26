@@ -146,6 +146,8 @@ pub fn scratch_context(scratch: &Scratch) -> Context {
     context.drm_class = scratch.path("drm");
     context.pci_devices = scratch.path("pci");
     context.pci_names = scratch.path("pci.ids");
+    context.iommu_dev = scratch.path("dev/iommu");
+    context.vfio_devices = scratch.path("dev/vfio/devices");
     context.reserve_memory = crate::guest_memory::GuestMemory::sized;
     // A test's pretend programs are shell scripts, which no jail would let run as they do.
     context.jail_offer = |_| crate::jailing::Offer::nothing();

@@ -26,6 +26,8 @@ const NO_AMD_LINUX: &str = "The native backend can't give a Linux machine its GP
     guesthouse-virgl-worker was not found.";
 const NOT_FROM_DRIVE: &str = "The native backend starts a machine from its disk image only, and not from a \
     drive of this PC. guesthouse-vm set NAME system-drive none has it start from its image.";
+const NO_PCI_DEVICES: &str = "The native backend does not support PCI passthrough yet. Switch this machine \
+    to the QEMU backend to pass through PCI devices.";
 const NO_PROGRAM: &str =
     "The native backend is not in this build of Guesthouse: guesthouse-vmm was not found.";
 
@@ -88,6 +90,11 @@ pub(crate) fn check_start_disk(machine: &Machine) -> Result<()> {
     if machine.starts_from_drive() { Err(Failure::new(NOT_FROM_DRIVE)) } else { Ok(()) }
 }
 
+/// Refuses a machine with PCI passthrough devices on the native backend.
+pub(crate) fn check_pci_devices(machine: &Machine) -> Result<()> {
+    if !machine.pci_devices.is_empty() { Err(Failure::new(NO_PCI_DEVICES)) } else { Ok(()) }
+}
+
 /// Whether the native backend can run a machine like this one here, whatever format its disks are in now.
 pub fn check_native(context: &Context, machine: &Machine) -> Result<()> {
     if machine.macos() || machine.android() {
@@ -97,6 +104,7 @@ pub fn check_native(context: &Context, machine: &Machine) -> Result<()> {
         return Err(Failure::new(NO_UBUNTU));
     }
     check_start_disk(machine)?;
+    check_pci_devices(machine)?;
     let native = find_native_vmm_binaries(&context.paths).ok_or_else(|| Failure::new(NO_PROGRAM))?;
     if let Some(problem) = linux_gpu_problem(context, machine, &native) {
         return Err(Failure::new(problem));
@@ -192,6 +200,9 @@ mod tests {
         let drive = Some(crate::machine::SystemDrive::new("ata-Drive_1", "table"));
         let on_drive = Machine { system_drive: drive, ..machine.clone() };
         assert_eq!(check_native(&context, &on_drive).unwrap_err().0, NOT_FROM_DRIVE);
+        let with_pci = Machine { pci_devices: vec!["0000:31:00.3".into()], ..machine.clone() };
+        assert_eq!(check_native(&context, &with_pci).unwrap_err().0, NO_PCI_DEVICES);
+        assert!(NO_PCI_DEVICES.contains("QEMU backend"));
         let mac = Machine { opencore: "/m/opencore.qcow2".into(), ..machine.clone() };
         assert_eq!(check_native(&context, &mac).unwrap_err().0, NOT_THIS_KIND);
         let ubuntu = Machine { kind: Kind::Linux, ..machine.clone() };

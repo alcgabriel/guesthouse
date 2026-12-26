@@ -38,6 +38,8 @@ pub struct DevicesArea {
     pub printers: Option<CardVm<DevicesRow>>,
     /// USB Devices.
     pub usb: Option<CardVm<DevicesRow>>,
+    /// PCI Passthrough (Linux QEMU VFIO).
+    pub pci: Option<CardVm<DevicesRow>>,
     /// Plugins: the plugins on this PC, and which the machine runs.
     pub plugins: Option<CardVm<DevicesRow>>,
     /// App windows.
@@ -295,6 +297,17 @@ pub enum DevicesAction {
     /// Attach the USB device with this QEMU id, or detach it.
     AttachUsb(String),
     DetachUsb(String),
+    /// Refresh the host PCI device list.
+    #[cfg(target_os = "linux")]
+    LookAtPci,
+    /// Attach or detach a host PCI device by BDF while the VM is off.
+    #[cfg(target_os = "linux")]
+    AddPci(String),
+    #[cfg(target_os = "linux")]
+    RemovePci(String),
+    /// Show the copyable sudo setup commands for a PCI device and its IOMMU group.
+    #[cfg(target_os = "linux")]
+    PciSetup(String),
     /// Ask the guest for its programs again.
     LookAtApps,
     ShowAllApps,

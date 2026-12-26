@@ -24,6 +24,7 @@ use crate::native_vmm::{
     BUS_SWTPM_PID_FILE, NATIVE_FORWARDS_FILE, NamespaceHost, NativeForwardsNote, NativeHelperKind,
     NativeHelperSpec, NativeTpmSpec, NativeVmmLaunchPlan, TPM_SUBDIR, VMM_NOTE_FILE,
 };
+use crate::pci::OpenPciDevices;
 use crate::processes::{bus_helper_pids, memory_taken, passt_pid, qemu_pid};
 use crate::run_files::GUEST_SERIAL;
 use crate::setup::swtpm_profile::{self, missing_rules};
@@ -122,6 +123,7 @@ impl<'a> LocalHost<'a> {
 /// What the app opened for QEMU, to leave open in it.
 struct Handed<'a> {
     drives: &'a OpenDrives,
+    pci: &'a OpenPciDevices,
     throwaway: Option<&'a ThrowawayRun>,
 }
 
@@ -254,6 +256,7 @@ impl LocalHost<'_> {
             memory.hand_to(&mut qemu);
         }
         handed.drives.hand_to(&mut qemu);
+        handed.pci.hand_to(&mut qemu);
         if let Some(serial) = &serial {
             leave_open_at(&mut qemu, &[(serial, SERIAL_FD)]);
         }
@@ -519,6 +522,7 @@ impl LocalHost<'_> {
         );
         if backend == VmmBackend::Native {
             crate::native_limits::check_start_disk(machine)?;
+            crate::native_limits::check_pci_devices(machine)?;
             let binaries = native_binaries.ok_or_else(|| {
                 Failure::new(
                     "The native guesthouse-vmm backend was requested, but the guesthouse-vmm binary was not found.",
@@ -542,6 +546,7 @@ impl LocalHost<'_> {
             None if machine.starts_from_drive() => return Err(Failure::new(NOT_FROM_DRIVE)),
             None => OpenDrives::open(self.context, &plan.drives)?,
         };
+        let pci = OpenPciDevices::open(self.context, &plan.pci_devices)?;
         let mut kept = self.throwaway.lock().unwrap_or_else(PoisonError::into_inner);
         let run = ThrowawayRun::kept_or_new(&mut kept, self.context, machine, VmmBackend::Qemu)?;
         let plan = run.map_or_else(|| Ok(plan.clone()), |run| run.applied_to(plan))?;
@@ -549,7 +554,7 @@ impl LocalHost<'_> {
         if run.is_some() {
             plan.checked_backing_files()?;
         }
-        let handed = Handed { drives: &drives, throwaway: run };
+        let handed = Handed { drives: &drives, pci: &pci, throwaway: run };
         let _ram_guard = crate::startup_ram::check_launch(self.context, machine)?;
         let started = if !plan.is_gpu() {
             self.start_plain(&plan, machine, &handed)

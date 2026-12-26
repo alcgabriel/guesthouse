@@ -17,6 +17,7 @@ mod macos;
 mod nic;
 mod own_linux;
 mod passt_age;
+mod pci;
 mod plugin_ports;
 mod qemu_jail;
 mod remote_view_forward;
@@ -218,6 +219,8 @@ pub struct VmPlan {
     pub drives: Vec<Drive>,
     /// Extra virtual disks (`qcow2`), sharing the controller's free ports with `drives`.
     pub extra_disks: Vec<ExtraDisk>,
+    /// Host PCI devices passed through via VFIO (`iommufd` + cdev FD handover).
+    pub pci_devices: Vec<String>,
     /// An ISO mounted on `cd0` (`ahci.1`) for a GPU machine after installation.
     pub mounted_iso: Option<String>,
     pub share_program: PathBuf,
@@ -289,6 +292,7 @@ impl VmPlan {
         let run_folder = context.paths.run_folder(slot);
         let drives = Self::drives_for(machine, &boot);
         let extra_disks = Self::extra_disks_for(machine, &boot);
+        let pci_devices = Self::pci_devices_for(machine, &boot);
         let mounted_iso = (boot == Boot::Gpu && !machine.installing && !machine.iso.is_empty())
             .then(|| machine.iso.clone());
         let tools = context.paths.store.join("iso/tools.iso");
@@ -357,6 +361,7 @@ impl VmPlan {
             share_read_only: machine.share_read_only,
             drives,
             extra_disks,
+            pci_devices,
             mounted_iso,
             share_program: context.paths.binary(SHARE_PROGRAM),
             launcher: context.paths.binary(LAUNCHER),
