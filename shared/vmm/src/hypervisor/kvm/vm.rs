@@ -17,7 +17,7 @@ use super::hyperv::{KvmHypervCaps, KvmSynicBackend};
 use super::ioevent::KvmIoeventRegistry;
 use super::irq::KvmIrqChip;
 #[cfg(target_arch = "x86_64")]
-use super::irq::build_x86_irq_routing;
+use super::irq::{KvmGsiRouter, build_x86_irq_routing};
 use super::kvm_err;
 use super::memory::KvmStage2Mapper;
 use crate::error::VmmError;
@@ -187,6 +187,8 @@ pub struct KvmVm {
     kvm: Kvm,
     vm_fd: Arc<VmFd>,
     caps: KvmCaps,
+    #[cfg(target_arch = "x86_64")]
+    gsi_router: Arc<KvmGsiRouter>,
 }
 
 impl KvmVm {
@@ -285,7 +287,16 @@ impl KvmVm {
             enable_halt_poll_cap(&vm_fd, halt_poll_ns, caps.halt_poll)?;
         }
 
-        Ok(Self { kvm, vm_fd: Arc::new(vm_fd), caps })
+        let vm_fd = Arc::new(vm_fd);
+        #[cfg(target_arch = "x86_64")]
+        let gsi_router = Arc::new(KvmGsiRouter::new(Arc::clone(&vm_fd), caps.msi_devid));
+        Ok(Self {
+            kvm,
+            vm_fd,
+            caps,
+            #[cfg(target_arch = "x86_64")]
+            gsi_router,
+        })
     }
 
     /// Underlying shared KVM VM file descriptor.
@@ -339,6 +350,12 @@ impl KvmVm {
     /// Create a [`KvmIrqChip`] bound to this VM's file descriptor and MSI capabilities.
     pub fn irq_chip(&self) -> KvmIrqChip {
         KvmIrqChip::new(Arc::clone(&self.vm_fd), self.caps.msi_devid)
+    }
+
+    /// Shared x86_64 GSI routing table coordinator for SynIC SINTs and VFIO MSI/MSI-X routes.
+    #[cfg(target_arch = "x86_64")]
+    pub fn gsi_router(&self) -> Arc<KvmGsiRouter> {
+        Arc::clone(&self.gsi_router)
     }
 
     /// Create a [`KvmIoeventRegistry`] bound to this VM's file descriptor.

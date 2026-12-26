@@ -759,3 +759,75 @@ fn the_pcs_graphics_card_is_off_unless_it_is_asked_for() {
         assert_eq!(with(&handed).unwrap().gpu_starter_handles.as_deref(), Some("asks=4"));
     }
 }
+
+#[test]
+fn vfio_iommufd_cli_flags_validate_fds_and_platform() {
+    let base = ["--code", "/fw/OVMF_CODE.fd", "--vars", "/vm/OVMF_VARS.fd"];
+    let parse = |extra: &[&str]| {
+        let mut args = base.to_vec();
+        args.extend_from_slice(extra);
+        MachineConfig::parse_args(args)
+    };
+
+    assert!(CLI_USAGE.contains("--iommufd"));
+    assert!(CLI_USAGE.contains("--vfio-fd"));
+
+    // Invalid FD numbers (< 3) and duplicate FDs are always rejected on every platform.
+    assert!(parse(&["--iommufd", "2", "--vfio-fd", "58"]).unwrap_err().contains("must be >= 3"));
+    assert!(parse(&["--iommufd", "57", "--vfio-fd", "1"]).unwrap_err().contains("must be >= 3"));
+    assert!(parse(&["--iommufd", "57", "--vfio-fd", "57"]).unwrap_err().contains("same file descriptor"));
+    assert!(
+        parse(&["--iommufd", "57", "--vfio-fd", "58", "--vfio-fd", "58"])
+            .unwrap_err()
+            .contains("same file descriptor")
+    );
+    assert!(
+        parse(&["--ram-fd", "13", "--iommufd", "13", "--vfio-fd", "58"])
+            .unwrap_err()
+            .contains("same file descriptor")
+    );
+
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let CliParseOutcome::Run(cfg) =
+            parse(&["--iommufd", "57", "--vfio-fd", "58", "--vfio-fd", "59"]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.iommufd, Some(57));
+        assert_eq!(cfg.vfio_fds, vec![58, 59]);
+        let slots = crate::machine::PciSlotPlan::from_config(&cfg).unwrap();
+        assert_eq!(slots.vfio_bdfs.len(), 2);
+        assert_ne!(slots.vfio_bdfs[0], slots.vfio_bdfs[1]);
+
+        assert!(parse(&["--iommufd", "57"]).unwrap_err().contains("at least one --vfio-fd"));
+        assert!(parse(&["--vfio-fd", "58"]).unwrap_err().contains("requires --iommufd"));
+        assert!(
+            parse(&[
+                "--iommufd",
+                "57",
+                "--vfio-fd",
+                "58",
+                "--vfio-fd",
+                "59",
+                "--vfio-fd",
+                "60",
+                "--vfio-fd",
+                "61",
+                "--vfio-fd",
+                "62",
+                "--vfio-fd",
+                "63",
+                "--vfio-fd",
+                "64",
+            ])
+            .unwrap_err()
+            .contains("at most 6")
+        );
+    } else {
+        assert!(
+            parse(&["--iommufd", "57", "--vfio-fd", "58"])
+                .unwrap_err()
+                .contains("only supported on Linux x86_64")
+        );
+    }
+}

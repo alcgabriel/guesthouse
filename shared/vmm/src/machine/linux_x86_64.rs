@@ -3,7 +3,10 @@
 //! OVMF UEFI & direct Linux bzImage boot, single-threaded pre-jail resource binding, Landlock +
 //! strict seccomp-BPF confinement, and deterministic teardown.
 
-use crate::arch::x86_64::layout::{GSI_PCIE_INTA, X86_HIGH_RAM_BASE, X86_LOW_RAM_BASE, X86_LOW_RAM_MAX};
+use crate::arch::x86_64::layout::{
+    GSI_PCIE_INTA, X86_HIGH_RAM_BASE, X86_LOW_RAM_BASE, X86_LOW_RAM_MAX, X86_PCIE_MMIO32_BASE,
+    X86_PCIE_MMIO32_SIZE,
+};
 use crate::arch::x86_64::{
     HypervConfig, SmiInjector, SmiTarget, SmmCoordinator, SmmMemoryController, X86PFlash, cpuid_from_kvm,
     igvm_parameter_areas,
@@ -33,8 +36,9 @@ use crate::mem::GuestMemory;
 use crate::pci::{
     GPUPV_RENDER_DEFAULT_DEVICE_ID, GPUPV_RENDER_DEFAULT_HOSTCAPS, GPUPV_RENDER_DEFAULT_LUID,
     GPUPV_RENDER_DEFAULT_VENDOR_ID, GPUPV_RENDER_DEFAULT_VERSION, GpupvRenderConfig, GpupvRenderPci,
-    GuesthouseBusPci, GuesthouseBusPciConfig, HdaConfig, HdaPci, NvfwdProxyConfig, NvfwdProxyPci, PciBdf,
-    PciDummyFunc0, SoundLink, parse_guesthouse_bus_services,
+    GuesthouseBusPci, GuesthouseBusPciConfig, HdaConfig, HdaPci, IommufdContainer, NvfwdProxyConfig,
+    NvfwdProxyPci, PciBdf, PciDummyFunc0, SoundLink, VfioIrqBackend, VfioPciDevice,
+    parse_guesthouse_bus_services,
 };
 use crate::psci::ExitReason;
 use crate::sandbox::{HelperIsolation, NamespaceIsolation, SandboxReport, SandboxStatus};
@@ -80,13 +84,21 @@ pub(crate) const X86_KVM_TSS_ADDR: u64 = 0xfeef_c000;
 /// Quiescent `ramfb` frame polling frequency while guest framebuffer is active and unpaused.
 const RAMFB_REFRESH_HZ: u32 = 30;
 
-/// KVM address limit and optional Hyper-V / VMBus / GPU-PV platform dependencies.
+/// Adopted VFIO cdev + `iommufd` descriptors and KVM IRQ backend handed to Q35 assembly.
+pub(crate) struct Q35VfioDeps {
+    pub(crate) iommufd: OwnedFd,
+    pub(crate) device_fds: Vec<OwnedFd>,
+    pub(crate) irq_backend: Arc<dyn VfioIrqBackend>,
+}
+
+/// KVM address limit and optional Hyper-V / VMBus / GPU-PV / VFIO platform dependencies.
 pub(crate) struct Q35HypervPlatformDeps {
     pub(crate) ovmf_gpa_limit: u64,
     pub(crate) synic: Option<Arc<dyn SynicBackend>>,
     pub(crate) vm_clock: Arc<dyn VmClock>,
     pub(crate) is_paused: Arc<dyn Fn() -> bool + Send + Sync>,
     pub(crate) gpupv_iomem_fd: Option<OwnedFd>,
+    pub(crate) vfio: Option<Q35VfioDeps>,
 }
 
 #[cfg(test)]
@@ -116,6 +128,7 @@ impl Q35HypervPlatformDeps {
             vm_clock: Arc::new(NoopTestVmClock),
             is_paused: Arc::new(|| false),
             gpupv_iomem_fd,
+            vfio: None,
         }
     }
 }
@@ -138,6 +151,8 @@ pub(crate) struct AssembledQ35Platform {
     pub(crate) nvfwd: Option<Arc<NvfwdProxyPci>>,
     pub(crate) virtio_gpu: Option<Arc<VirtioGpuDevice>>,
     pub(crate) virtio_serial: Option<Arc<VirtioSerialDevice>>,
+    /// Held so VFIO devices and their shared `iommufd` container drop with the platform before RAM unmap.
+    pub(crate) _vfio_devices: Vec<Arc<VfioPciDevice>>,
 }
 
 /// Its devices are in two places only because of who else has them.
@@ -242,7 +257,7 @@ fn adopt_inherited_fd(flag: &str, raw_fd: i32) -> Result<OwnedFd, String> {
 ///
 /// Only called by [`Machine::run`] after every inherited FD adoption succeeds (never on failure
 /// and never in unit-test helpers that borrow caller FDs).
-fn close_adopted_raw_fds(fds: [Option<i32>; 3]) {
+fn close_adopted_raw_fds(fds: impl IntoIterator<Item = Option<i32>>) {
     for raw_fd in fds.into_iter().flatten() {
         // SAFETY: `cfg.validate()` ensured each raw FD is `>= 3` and distinct, and all of them
         // were already duplicated via `F_DUPFD_CLOEXEC` before this call.
@@ -357,7 +372,14 @@ impl Machine {
         let adopted_ram_fd = cfg.ram_fd.map(|fd| adopt_inherited_fd("--ram-fd", fd)).transpose()?;
         let adopted_gpupv_iomem_fd =
             cfg.gpupv_iomem_fd.map(|fd| adopt_inherited_fd("--gpupv-iomem-fd", fd)).transpose()?;
-        close_adopted_raw_fds([cfg.kvm_fd, cfg.ram_fd, cfg.gpupv_iomem_fd]);
+        let adopted_iommufd = cfg.iommufd.map(|fd| adopt_inherited_fd("--iommufd", fd)).transpose()?;
+        let adopted_vfio_fds: Vec<OwnedFd> =
+            cfg.vfio_fds.iter().map(|&fd| adopt_inherited_fd("--vfio-fd", fd)).collect::<Result<_, _>>()?;
+        close_adopted_raw_fds(
+            [cfg.kvm_fd, cfg.ram_fd, cfg.gpupv_iomem_fd, cfg.iommufd]
+                .into_iter()
+                .chain(cfg.vfio_fds.iter().copied().map(Some)),
+        );
 
         // Open or adopt `/dev/kvm` and initialize in-kernel IRQCHIP, PIT2, TSS, identity map,
         // and optional per-VM halt-poll cap.
@@ -428,8 +450,14 @@ impl Machine {
 
         let kvm_synic: Option<Arc<KvmSynicBackend>> = if hyperv_enabled {
             Some(
-                KvmSynicBackend::new(Arc::clone(vm.vm_fd()), Arc::clone(&mem), cfg.cpus, hv_caps)
-                    .map_err(|e| format!("KvmSynicBackend::new: {e}"))?,
+                KvmSynicBackend::new_with_router(
+                    Arc::clone(vm.vm_fd()),
+                    vm.gsi_router(),
+                    Arc::clone(&mem),
+                    cfg.cpus,
+                    hv_caps,
+                )
+                .map_err(|e| format!("KvmSynicBackend::new: {e}"))?,
             )
         } else {
             None
@@ -549,6 +577,11 @@ impl Machine {
                 vm_clock: Arc::clone(&vm_clock) as Arc<dyn VmClock>,
                 is_paused,
                 gpupv_iomem_fd: adopted_gpupv_iomem_fd,
+                vfio: adopted_iommufd.map(|iommufd| Q35VfioDeps {
+                    iommufd,
+                    device_fds: adopted_vfio_fds,
+                    irq_backend: vm.gsi_router() as Arc<dyn VfioIrqBackend>,
+                }),
             },
         )?;
 

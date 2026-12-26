@@ -399,8 +399,23 @@ fn start_problems_catch_unbound_native_and_running_conflicts() {
     assert!(conflict.iter().any(|p| p.contains("in use by Other")), "{conflict:?}");
 
     let native_vm = Machine { vmm_backend: VmmBackend::Native, ..vm };
-    let native_err = pci_start_problems(&context, &native_vm, &[]);
-    assert!(native_err.iter().any(|p| p.contains("QEMU backend")), "{native_err:?}");
+    assert!(pci_start_problems(&context, &native_vm, &[]).is_empty());
+
+    add_fake_pci(
+        &scratch,
+        FakePci {
+            bdf: "0000:32:00.0",
+            vendor: "0x1022",
+            device: "0x149d",
+            class: "0x0c0330",
+            driver: Some("xhci_hcd"),
+            group: Some(16),
+            cdev: None,
+        },
+    );
+    let unbound_native = Machine { pci_devices: vec!["0000:32:00.0".into()], ..native_vm };
+    let unbound_err = pci_start_problems(&context, &unbound_native, &[]);
+    assert!(unbound_err.iter().any(|p| p.contains("not vfio-pci")), "{unbound_err:?}");
 }
 
 #[test]

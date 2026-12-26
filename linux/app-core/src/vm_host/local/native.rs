@@ -215,8 +215,9 @@ impl LocalHost<'_> {
         let namespace_host = NamespaceHost::detect(bwrap_namespaces, direct_namespaces);
         let initial_plan =
             NativeVmmLaunchPlan::build_with_namespaces(plan, machine, binaries, &namespace_host)?;
-        // Before anything is started, so a drive that can't be had leaves nothing running.
+        // Before anything is started, so a drive or PCI device that can't be had leaves nothing running.
         let drives = OpenDrives::open(self.context, &plan.drives)?;
+        let pci = OpenPciDevices::open(self.context, &plan.pci_devices)?;
         let mut kept = self.throwaway.lock().unwrap_or_else(PoisonError::into_inner);
         let run = ThrowawayRun::kept_or_new(&mut kept, self.context, machine, VmmBackend::Native)?;
 
@@ -384,6 +385,7 @@ impl LocalHost<'_> {
             memory.hand_to(&mut vmm_cmd);
         }
         drives.hand_to(&mut vmm_cmd);
+        pci.hand_to(&mut vmm_cmd);
         if let Some(run) = run {
             run.hand_to(&mut vmm_cmd);
         }

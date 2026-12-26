@@ -20,6 +20,8 @@ pub mod nvfwd;
 pub mod nvme;
 #[cfg(unix)]
 pub mod pvg_fwd;
+#[cfg(target_os = "linux")]
+pub mod vfio;
 pub mod xhci;
 
 pub use ahci::{AhciConfig, AhciPci, CdromMedia};
@@ -43,6 +45,8 @@ pub use nvfwd::{NvfwdProxyConfig, NvfwdProxyPci};
 pub use nvme::{NvmePci, NvmePciConfig};
 #[cfg(unix)]
 pub use pvg_fwd::{PvgFwdConfig, PvgFwdPci};
+#[cfg(target_os = "linux")]
+pub use vfio::{IommufdContainer, VfioIrqBackend, VfioPciDevice};
 #[cfg(windows)]
 pub use xhci::CameraLink;
 #[cfg(unix)]

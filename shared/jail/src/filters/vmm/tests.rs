@@ -180,10 +180,11 @@ fn vmm_strict_defaults_to_eperm_and_omits_forbidden_syscalls() {
 fn vmm_strict_restricts_ioctl_prctl_clone_and_tgkill() {
     let filter = vmm_strict();
 
-    // `ioctl` must NEVER be unconditionally allowed — only KVM type 0xAE, FIONBIO, FIOCLEX.
+    // `ioctl` must NEVER be unconditionally allowed: only KVM type 0xAE, FIONBIO, FIOCLEX,
+    // and the exact VFIO / iommufd ioctl request numbers.
     assert!(!has_unconditional_allow(&filter, SYS_ioctl), "SYS_ioctl must not be unconditionally allowed");
     let ioctl_rules: Vec<&Rule> = filter.rules.iter().filter(|r| r.call == SYS_ioctl).collect();
-    assert_eq!(ioctl_rules.len(), 3);
+    assert_eq!(ioctl_rules.len(), 3 + VMM_VFIO_IOCTLS.len());
     assert_eq!(
         ioctl_rules[0],
         &Rule::when(
@@ -202,6 +203,12 @@ fn vmm_strict_restricts_ioctl_prctl_clone_and_tgkill() {
         Condition::Equals(1, FIOCLEX as u32),
         Action::Allow,
     )));
+    for &request in &VMM_VFIO_IOCTLS {
+        assert!(
+            ioctl_rules.contains(&&Rule::when(SYS_ioctl, Condition::Equals(1, request), Action::Allow)),
+            "vmm_strict must allow VFIO/iommufd ioctl {request:#x}"
+        );
+    }
 
     // `prctl` must NEVER be unconditionally allowed — only explicit safe options.
     assert!(!has_unconditional_allow(&filter, SYS_prctl), "SYS_prctl must not be unconditionally allowed");
@@ -450,6 +457,58 @@ fn vmm_strict_allows_arm64_kvm_ioctls_and_generic_syscalls() {
             eval_filter(&filter, allowed, [0; 6]),
             Action::Allow,
             "vmm_strict must allow generic syscall {allowed}"
+        );
+    }
+}
+
+#[test]
+fn vmm_strict_allows_only_exact_vfio_and_iommufd_ioctls() {
+    let filter = vmm_strict();
+    assert!(seccomp::ready(&filter).is_ok(), "vmm_strict BPF compilation failed");
+
+    // Exact VFIO cdev + iommufd ioctl request numbers allowed on pre-opened descriptors.
+    for cmd in [
+        0x3b6bu64, // VFIO_DEVICE_GET_INFO
+        0x3b6cu64, // VFIO_DEVICE_GET_REGION_INFO
+        0x3b6du64, // VFIO_DEVICE_GET_IRQ_INFO
+        0x3b6eu64, // VFIO_DEVICE_SET_IRQS
+        0x3b6fu64, // VFIO_DEVICE_RESET
+        0x3b76u64, // VFIO_DEVICE_BIND_IOMMUFD
+        0x3b77u64, // VFIO_DEVICE_ATTACH_IOMMUFD_PT
+        0x3b78u64, // VFIO_DEVICE_DETACH_IOMMUFD_PT
+        0x3b80u64, // IOMMU_DESTROY
+        0x3b81u64, // IOMMU_IOAS_ALLOC
+        0x3b85u64, // IOMMU_IOAS_MAP
+        0x3b86u64, // IOMMU_IOAS_UNMAP
+    ] {
+        assert_eq!(
+            eval_filter(&filter, SYS_ioctl, [58, cmd, 0, 0, 0, 0]),
+            Action::Allow,
+            "vmm_strict must allow VFIO/iommufd ioctl {cmd:#x}"
+        );
+    }
+
+    // Unlisted ';' (0x3b) ioctls (legacy VFIO container/group ioctls, IOMMU_HWPT_ALLOC,
+    // IOMMU_IOAS_COPY, etc.) and unrelated driver ioctls must stay blocked with EPERM.
+    for blocked in [
+        0x3b64u64,      // VFIO_GET_API_VERSION
+        0x3b66u64,      // VFIO_SET_IOMMU
+        0x3b68u64,      // VFIO_GROUP_SET_CONTAINER
+        0x3b6au64,      // VFIO_GROUP_GET_DEVICE_FD
+        0x3b70u64,      // VFIO_DEVICE_GET_PCI_HOT_RESET_INFO
+        0x3b71u64,      // VFIO_DEVICE_PCI_HOT_RESET
+        0x3b84u64,      // IOMMU_IOAS_COPY
+        0x3b88u64,      // IOMMU_HWPT_ALLOC
+        0x3b89u64,      // IOMMU_GET_HW_INFO
+        0xc040_6400u64, // DRM
+        0xc020_462au64, // NVIDIA RM
+        TIOCSTI,
+        u64::from(USBDEVFS_BULK),
+    ] {
+        assert_eq!(
+            eval_filter(&filter, SYS_ioctl, [58, blocked, 0, 0, 0, 0]),
+            Action::Fail(EPERM),
+            "vmm_strict must block unlisted ioctl {blocked:#x}"
         );
     }
 }

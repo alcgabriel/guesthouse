@@ -39,6 +39,28 @@ const KVM_IOCTL_TYPE_VALUE: u32 = 0x0000_AE00;
 const DRM_IOCTL_TYPE_VALUE: u32 = 0x0000_6400; // 'd' = 0x64
 const DMABUF_IOCTL_TYPE_VALUE: u32 = 0x0000_6200; // 'b' = 0x62
 
+/// Exact VFIO cdev (`linux/vfio.h`) and `iommufd` (`linux/iommufd.h`) ioctl request numbers
+/// permitted post-jail on pre-opened `/dev/iommu` and `/dev/vfio/devices/vfioN` descriptors.
+///
+/// Both subsystems use `_IO(';', nr)` (`0x3b00 | nr`) without `_IOC_READ`/`_IOC_WRITE` bits.
+/// Listing exact request numbers keeps legacy VFIO container/group ioctls (`0x3b64..=0x3b6a`)
+/// and unrelated `iommufd` admin commands blocked with `EPERM`, while zero `/dev/vfio` or
+/// `/dev/iommu` filesystem paths are granted to the VMM.
+pub const VMM_VFIO_IOCTLS: [u32; 12] = [
+    0x3b6b, // VFIO_DEVICE_GET_INFO          = _IO(';', 107)
+    0x3b6c, // VFIO_DEVICE_GET_REGION_INFO   = _IO(';', 108)
+    0x3b6d, // VFIO_DEVICE_GET_IRQ_INFO      = _IO(';', 109)
+    0x3b6e, // VFIO_DEVICE_SET_IRQS          = _IO(';', 110)
+    0x3b6f, // VFIO_DEVICE_RESET             = _IO(';', 111)
+    0x3b76, // VFIO_DEVICE_BIND_IOMMUFD      = _IO(';', 118)
+    0x3b77, // VFIO_DEVICE_ATTACH_IOMMUFD_PT = _IO(';', 119)
+    0x3b78, // VFIO_DEVICE_DETACH_IOMMUFD_PT = _IO(';', 120)
+    0x3b80, // IOMMU_DESTROY                 = _IO(';', 0x80)
+    0x3b81, // IOMMU_IOAS_ALLOC              = _IO(';', 0x81)
+    0x3b85, // IOMMU_IOAS_MAP                = _IO(';', 0x85)
+    0x3b86, // IOMMU_IOAS_UNMAP              = _IO(';', 0x86)
+];
+
 /// Descriptor-owner signal commands (`F_SETOWN`, `F_SETOWN_EX`, `F_SETSIG`) that could name an
 /// arbitrary PID for async I/O signals. Refused ahead of the general `fcntl` allow rule.
 const SIGNAL_OWNER_COMMANDS: [c_int; 3] = [F_SETOWN, 15, 10];
@@ -237,13 +259,19 @@ fn push_fcntl_refusals(rules: &mut Vec<Rule>) {
 /// `unshare`/`setns`, `bpf`, `PROT_EXEC` mappings, and non-KVM ioctls (including NVIDIA
 /// `'F'`=`0x46` and DRM `'d'`=`0x64`) — fails closed with `EPERM`.
 pub fn vmm_strict() -> Filter {
-    // Hot path #1: KVM ioctls (type 0xAE) plus non-blocking/CLOEXEC flags. Every other ioctl
-    // (including GPU drivers `'F'`/`'d'`, TIOCSTI, FIOSETOWN) falls through to `EPERM`.
+    // Hot path #1: KVM ioctls (type 0xAE), non-blocking/CLOEXEC flags, and exact VFIO/iommufd
+    // ioctls on pre-opened passthrough descriptors. Every other ioctl (including GPU drivers
+    // 'F'/'d', legacy VFIO container/group ioctls, TIOCSTI, FIOSETOWN) falls through to EPERM.
     let mut rules = vec![
         Rule::when(SYS_ioctl, Condition::Masked(1, KVM_IOCTL_TYPE_MASK, KVM_IOCTL_TYPE_VALUE), Action::Allow),
         Rule::when(SYS_ioctl, Condition::Equals(1, FIONBIO as u32), Action::Allow),
         Rule::when(SYS_ioctl, Condition::Equals(1, FIOCLEX as u32), Action::Allow),
     ];
+    rules.extend(
+        VMM_VFIO_IOCTLS
+            .iter()
+            .map(|&request| Rule::when(SYS_ioctl, Condition::Equals(1, request), Action::Allow)),
+    );
 
     // Refuse `fcntl` async signal-owner steering before allowing normal `fcntl` commands.
     push_fcntl_refusals(&mut rules);

@@ -1,8 +1,8 @@
-//! Pre-opening `/dev/iommu` and VFIO device cdevs for jailed QEMU.
+//! Pre-opening `/dev/iommu` and VFIO device cdevs for jailed QEMU and `guesthouse-vmm`.
 //!
 //! Opening both before spawning bubblewrap / `guesthouse-jail` and passing them at fixed descriptor
-//! numbers (`IOMMUFD_FD`, `FIRST_VFIO_FD..`) means jailed QEMU needs zero `/dev/vfio` or
-//! `/dev/iommu` path grants in bubblewrap or Landlock.
+//! numbers (`IOMMUFD_FD`, `FIRST_VFIO_FD..`) means neither QEMU nor `guesthouse-vmm` needs
+//! `/dev/vfio` or `/dev/iommu` path grants in bubblewrap or Landlock.
 
 use super::{FIRST_VFIO_FD, IOMMUFD_FD, MAX_PCI_DEVICES, VFIO_DRIVER, inspect_device, parse_bdf};
 use crate::context::Context;
@@ -15,7 +15,7 @@ use std::os::fd::{OwnedFd, RawFd};
 use std::path::Path;
 use std::process::Command;
 
-/// Opened `/dev/iommu` and `/dev/vfio/devices/vfioN` descriptors handed to QEMU across exec.
+/// Opened `/dev/iommu` and `/dev/vfio/devices/vfioN` descriptors handed to QEMU or `guesthouse-vmm`.
 #[derive(Debug, Default)]
 pub struct OpenPciDevices {
     iommufd: Option<OwnedFd>,

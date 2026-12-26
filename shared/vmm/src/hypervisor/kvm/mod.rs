@@ -41,6 +41,8 @@ pub use ioevent::{
     IoeventEntry, IoeventTracker, KVM_IOEVENTFD_FLAG_DATAMATCH, KVM_IOEVENTFD_FLAG_DEASSIGN,
     KVM_IOEVENTFD_FLAG_PIO, KvmIoeventRegistry, build_kvm_ioeventfd,
 };
+#[cfg(target_arch = "x86_64")]
+pub use irq::KvmGsiRouter;
 pub use irq::{KvmIrqChip, build_kvm_irqfd, build_kvm_msi};
 pub use memory::{
     AS_NORMAL, AS_SMM, KvmStage2Mapper, SlotEntry, SlotTable, build_user_memory_region,
