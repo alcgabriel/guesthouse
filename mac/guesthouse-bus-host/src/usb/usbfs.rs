@@ -18,7 +18,7 @@ use super::{UsbControlReply, UsbDeviceSpeed, UsbEvent, UsbHostBackend, UsbTransf
 mod descriptors;
 mod urbs;
 pub(super) use descriptors::parse_endpoints;
-use descriptors::{Endpoints, parse_interfaces, read_config_descriptors, read_endpoints, streams};
+use descriptors::{Endpoints, parse_interfaces, read_config_descriptors, read_endpoints};
 use urbs::{Kind, MAX_KERNEL_BYTES, Urbs};
 
 #[repr(C)]
@@ -203,9 +203,6 @@ impl OpenUsbDevice {
             urbs: Urbs::default(),
         };
         let descriptors = device.active_descriptors().unwrap_or_default();
-        if streams(&descriptors) {
-            return Err("it streams sound or video, which this machine cannot be given yet.".to_owned());
-        }
         device.endpoints = parse_endpoints(&descriptors);
         // All of it now, so that a device another program has is refused here, and not with the guest's
         // first transfer, where nobody would learn why.
@@ -404,11 +401,16 @@ impl OpenUsbDevice {
 
     fn start_transfer(&mut self, ep_addr: u8, buffer: Vec<u8>, limit: usize) -> io::Result<UsbTransferReply> {
         let endpoint = self.endpoints.get(ep_addr)?;
-        let kind = endpoint.kind().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::Unsupported, "isochronous transfers cannot be passed on")
-        })?;
+        let kind = endpoint.kind();
+        let packet = endpoint.packet();
+        if kind == Kind::Isochronous && packet == 0 && !buffer.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "isochronous endpoint has zero max packet size in active alternate setting",
+            ));
+        }
         self.claim(endpoint.interface)?;
-        self.urbs.start(&self.fd, ep_addr, kind, endpoint.packet(), buffer, limit)
+        self.urbs.start(&self.fd, ep_addr, kind, packet, buffer, limit)
     }
 }
 

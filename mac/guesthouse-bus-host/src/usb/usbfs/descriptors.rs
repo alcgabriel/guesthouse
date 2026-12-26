@@ -12,8 +12,10 @@ const TRANSFER_TYPE: u8 = 3;
 const ISOCHRONOUS: u8 = 1;
 const INTERRUPT: u8 = 3;
 
-const CLASS_AUDIO: u8 = 0x01;
-const CLASS_VIDEO: u8 = 0x0e;
+const DESC_INTERFACE: u8 = 4;
+const DESC_ENDPOINT: u8 = 5;
+const DESC_SS_EP_COMPANION: u8 = 0x30;
+const DESC_SSP_ISO_COMPANION: u8 = 0x31;
 
 /// The helper's request doesn't say how an endpoint is asked. Go by the device's descriptor, never by the
 /// guest's endpoint context.
@@ -22,21 +24,29 @@ pub(in crate::usb) struct Endpoint {
     pub(super) interface: u32,
     attributes: u8,
     max_packet: u16,
+    /// Bytes per service interval from a SuperSpeed or SuperSpeedPlus companion descriptor, when non-zero.
+    ss_bytes_per_interval: u32,
 }
 
 impl Endpoint {
-    /// `None` for an isochronous one, which can't be passed on.
-    pub(super) fn kind(self) -> Option<Kind> {
+    pub(super) fn kind(self) -> Kind {
         match self.attributes & TRANSFER_TYPE {
-            ISOCHRONOUS => None,
-            INTERRUPT => Some(Kind::Interrupt),
-            _ => Some(Kind::Bulk),
+            ISOCHRONOUS => Kind::Isochronous,
+            INTERRUPT => Kind::Interrupt,
+            _ => Kind::Bulk,
         }
     }
 
-    /// The most bytes of one packet, or of all that a fast interrupt endpoint has at a time.
+    /// Maximum bytes per service interval: one packet for bulk, up to 3x for high-speed periodic
+    /// endpoints, or `wBytesPerInterval` / `dwBytesPerInterval` for SuperSpeed periodic endpoints.
     pub(super) fn packet(self) -> usize {
-        usize::from(self.max_packet & 0x7ff) * usize::from((self.max_packet >> 11 & 3) + 1)
+        let periodic = matches!(self.attributes & TRANSFER_TYPE, ISOCHRONOUS | INTERRUPT);
+        if periodic && self.ss_bytes_per_interval > 0 {
+            return self.ss_bytes_per_interval as usize;
+        }
+        let base = usize::from(self.max_packet & 0x7ff);
+        let mult = if periodic { usize::from(((self.max_packet >> 11) & 3).min(2) + 1) } else { 1 };
+        base * mult
     }
 }
 
@@ -109,14 +119,16 @@ pub(in crate::usb) fn parse_endpoints(mut descriptors: &[u8]) -> Endpoints {
     let mut endpoints = Endpoints::default();
     let mut ep_owner: HashMap<u8, u32> = HashMap::new();
     let mut current: Option<(u32, u32)> = None;
+    let mut last_ep: Option<(u32, u32, u8, bool)> = None;
     while let [len, kind, ..] = descriptors {
         let len = usize::from(*len);
         if len < 2 || len > descriptors.len() {
             break;
         }
         let desc = &descriptors[..len];
-        match kind {
-            4 => {
+        match *kind {
+            DESC_INTERFACE => {
+                last_ep = None;
                 if len >= 9 {
                     let interface = u32::from(desc[2]);
                     let altsetting = u32::from(desc[3]);
@@ -128,8 +140,9 @@ pub(in crate::usb) fn parse_endpoints(mut descriptors: &[u8]) -> Endpoints {
                     current = None;
                 }
             }
-            5 if len >= 7
-                && let Some((interface, altsetting)) = current =>
+            DESC_ENDPOINT
+                if len >= 7
+                    && let Some((interface, altsetting)) = current =>
             {
                 let addr = desc[2];
                 if let Some(&prev_iface) = ep_owner.get(&addr)
@@ -141,7 +154,37 @@ pub(in crate::usb) fn parse_endpoints(mut descriptors: &[u8]) -> Endpoints {
                 ep_owner.insert(addr, interface);
                 let table = endpoints.by_alt.entry((interface, altsetting)).or_default();
                 let max_packet = u16::from_le_bytes([desc[4], desc[5]]);
-                table.entry(addr).or_insert(Endpoint { interface, attributes: desc[3], max_packet });
+                table.entry(addr).or_insert(Endpoint {
+                    interface,
+                    attributes: desc[3],
+                    max_packet,
+                    ss_bytes_per_interval: 0,
+                });
+                last_ep = Some((interface, altsetting, addr, false));
+            }
+            DESC_SS_EP_COMPANION if len >= 6 => {
+                if let Some((iface, alt, addr, expects_ssp)) = &mut last_ep {
+                    let bytes = u32::from(u16::from_le_bytes([desc[4], desc[5]]));
+                    if bytes > 0
+                        && let Some(ep) =
+                            endpoints.by_alt.get_mut(&(*iface, *alt)).and_then(|table| table.get_mut(addr))
+                    {
+                        ep.ss_bytes_per_interval = bytes;
+                    }
+                    *expects_ssp = (desc[3] & 0x80) != 0;
+                }
+            }
+            DESC_SSP_ISO_COMPANION if len >= 8 => {
+                if let Some((iface, alt, addr, true)) = last_ep {
+                    let bytes = u32::from_le_bytes([desc[4], desc[5], desc[6], desc[7]]);
+                    if bytes > 0
+                        && let Some(ep) =
+                            endpoints.by_alt.get_mut(&(iface, alt)).and_then(|table| table.get_mut(&addr))
+                    {
+                        ep.ss_bytes_per_interval = bytes;
+                    }
+                    last_ep = None;
+                }
             }
             _ => {}
         }
@@ -180,28 +223,4 @@ pub(super) fn read_endpoints(file: &File, count: u8, active: Option<u8>) -> io::
     Ok(read_config_descriptors(file, count, active)?
         .map(|descriptors| parse_endpoints(&descriptors))
         .unwrap_or_default())
-}
-
-/// Whether the device is for sound or video that streams, by an interface of its own for that. An
-/// isochronous endpoint alone isn't it: a Bluetooth adapter has one for calls, and works without.
-pub(super) fn streams(mut descriptors: &[u8]) -> bool {
-    let mut class = 0;
-    while let [len, kind, ..] = descriptors {
-        let len = usize::from(*len);
-        if len < 2 || len > descriptors.len() {
-            break;
-        }
-        let desc = &descriptors[..len];
-        match kind {
-            4 => class = desc.get(5).copied().unwrap_or(0),
-            5 if matches!(class, CLASS_AUDIO | CLASS_VIDEO)
-                && desc.get(3).is_some_and(|attributes| attributes & TRANSFER_TYPE == ISOCHRONOUS) =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-        descriptors = &descriptors[len..];
-    }
-    false
 }

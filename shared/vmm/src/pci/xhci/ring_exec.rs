@@ -364,7 +364,7 @@ pub(super) fn has_transfer(st: &XhciState, mem: &GuestMemory, slot_i: usize, dci
         && (0..MAX_RING_STEPS)
             .map_while(|_| cursor.next(mem))
             .find(|(_, trb)| trb.trb_type() != TRB_NOOP)
-            .is_some_and(|(_, trb)| trb.trb_type() == TRB_NORMAL)
+            .is_some_and(|(_, trb)| matches!(trb.trb_type(), TRB_NORMAL | TRB_ISOCH))
 }
 
 #[derive(PartialEq, Eq)]
@@ -388,6 +388,7 @@ pub(super) struct Transfer {
     control: Option<ControlStages>,
     trbs: Vec<(u64, Trb)>,
     is_in: bool,
+    is_isoch: bool,
     pub(super) total_bytes: usize,
     pub(super) data_out: Vec<u8>,
 }
@@ -440,6 +441,7 @@ impl Transfer {
             control: None,
             trbs: Vec::new(),
             is_in: true,
+            is_isoch: false,
             total_bytes,
             data_out: Vec::new(),
         }
@@ -505,12 +507,15 @@ impl Transfer {
 
     fn drain_data_ep(&mut self, mem: &GuestMemory, first: (u64, Trb)) -> Result<(), ScanError> {
         let (mut gpa, mut trb) = first;
+        let mut is_first = true;
         loop {
             match trb.trb_type() {
                 TRB_NORMAL => self.add_data(gpa, trb)?,
+                TRB_ISOCH if is_first && self.is_isoch => self.add_data(gpa, trb)?,
                 TRB_EVENT_DATA => self.trbs.push((gpa, trb)),
                 _ => return Err(ScanError::Invalid(gpa)),
             }
+            is_first = false;
             if !trb.chain() {
                 return Ok(());
             }
@@ -569,11 +574,16 @@ impl Transfer {
             TransferResult::Nak => return false,
             TransferResult::Stall if self.control.is_none() => {
                 let &(gpa, last) = self.trbs.last().expect("a scanned data TD has at least one TRB");
+                let cc = if self.is_isoch { CC_USB_TRANSACTION_ERROR } else { CC_STALL_ERROR };
                 let event = if last.trb_type() == TRB_EVENT_DATA {
-                    self.event(last.param, CC_STALL_ERROR, 0, true)
+                    self.event(last.param, cc, 0, true)
                 } else {
-                    self.event(gpa, CC_STALL_ERROR, self.total_bytes as u32, false)
+                    self.event(gpa, cc, self.total_bytes as u32, false)
                 };
+                if self.is_isoch {
+                    st.slots[self.slot_i].eps[self.dci].cursor = self.cursor;
+                    return st.enqueue_event(mem, event);
+                }
                 return self.halt(st, mem, event);
             }
             TransferResult::Stall => None,
@@ -647,6 +657,7 @@ pub(super) fn drain(st: &mut XhciState, mem: &GuestMemory, slot_i: usize, dci: u
             control: None,
             trbs: Vec::new(),
             is_in: ep_addr & 0x80 != 0,
+            is_isoch: matches!(st.slots[slot_i].eps[dci].ep_type, EP_TYPE_ISOCH_OUT | EP_TYPE_ISOCH_IN),
             total_bytes: 0,
             data_out: Vec::new(),
         };

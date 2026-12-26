@@ -7,18 +7,26 @@
 //! The kernel has room for a few megabytes of all programs together, so a long transfer goes to it in pieces,
 //! and one that finds no room there waits here.
 
+use std::alloc::Layout;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{c_int, c_uint, c_void};
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
+use std::ptr::NonNull;
 
 use super::super::UsbTransferReply;
 use super::USB;
 
+const TYPE_ISO: u8 = 0;
 const TYPE_INTERRUPT: u8 = 1;
 const TYPE_CONTROL: u8 = 2;
 const TYPE_BULK: u8 = 3;
+
+pub(super) const USBDEVFS_URB_ISO_ASAP: c_uint = 0x02;
+
+/// Maximum isochronous packet descriptors packed into a single `usbdevfs_urb`.
+pub(super) const MAX_ISO_PACKETS: usize = 128;
 
 /// A control transfer's buffer starts with its setup packet.
 const SETUP_BYTES: usize = 8;
@@ -33,7 +41,17 @@ pub(super) const MAX_KERNEL_BYTES: usize = 4 * 1024 * 1024;
 /// the longest a disk is usually asked for, 1 MiB, still goes in one piece.
 const SHARE: usize = 4;
 
-/// `struct usbdevfs_urb`, without the packets of an isochronous one.
+/// `struct usbdevfs_iso_packet_desc` from `linux/usbdevice_fs.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct IsoPacketDesc {
+    pub(super) length: c_uint,
+    pub(super) actual_length: c_uint,
+    pub(super) status: c_uint,
+}
+
+/// `struct usbdevfs_urb` header. Isochronous URBs are allocated with `UrbBox` so
+/// `number_of_packets` [`IsoPacketDesc`] entries immediately follow at `size_of::<Urb>()`.
 #[repr(C)]
 pub(super) struct Urb {
     pub(super) kind: u8,
@@ -48,6 +66,89 @@ pub(super) struct Urb {
     pub(super) error_count: c_int,
     pub(super) signr: c_uint,
     pub(super) usercontext: *mut c_void,
+}
+
+const _: () = assert!(size_of::<Urb>().is_multiple_of(align_of::<IsoPacketDesc>()));
+
+/// Heap allocation holding `Urb` followed immediately by `packets` [`IsoPacketDesc`] entries,
+/// preserving full allocation provenance across the flexible array tail.
+pub(super) struct UrbBox {
+    raw: NonNull<u8>,
+    packets: usize,
+}
+
+// SAFETY: `UrbBox` uniquely owns its heap allocation and is synchronized by `Urbs`.
+unsafe impl Send for UrbBox {}
+
+impl UrbBox {
+    pub(super) fn layout(packets: usize) -> Option<(Layout, usize)> {
+        let header = Layout::new::<Urb>();
+        let tail = Layout::array::<IsoPacketDesc>(packets).ok()?;
+        let (layout, offset) = header.extend(tail).ok()?;
+        debug_assert_eq!(offset, size_of::<Urb>());
+        Some((layout.pad_to_align(), offset))
+    }
+
+    pub(super) fn new(urb: Urb, packets: usize) -> Self {
+        let (layout, _) = Self::layout(packets).expect("URB layout overflow");
+        // SAFETY: `layout` has non-zero size (`size_of::<Urb>() > 0`). All-zero is valid for
+        // trailing `IsoPacketDesc` entries.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        let Some(raw) = NonNull::new(ptr) else {
+            std::alloc::handle_alloc_error(layout);
+        };
+        // SAFETY: `raw` is aligned to `align_of::<Urb>()` and holds at least `size_of::<Urb>()` bytes.
+        unsafe { raw.as_ptr().cast::<Urb>().write(urb) };
+        Self { raw, packets }
+    }
+
+    pub(super) fn as_urb_ptr(&self) -> *mut Urb {
+        self.raw.as_ptr().cast()
+    }
+
+    /// Borrow the `Urb` header while the kernel does not own it.
+    pub(super) fn urb(&self) -> &Urb {
+        // SAFETY: Allocation is live, aligned, and initialized; kernel is not accessing it.
+        unsafe { &*self.raw.as_ptr().cast::<Urb>() }
+    }
+
+    /// Mutably borrow the `Urb` header while the kernel does not own it.
+    pub(super) fn urb_mut(&mut self) -> &mut Urb {
+        // SAFETY: Unique `&mut self` guarantees exclusive access while kernel does not own the URB.
+        unsafe { &mut *self.raw.as_ptr().cast::<Urb>() }
+    }
+
+    /// Mutably borrow both `Urb` and its trailing `IsoPacketDesc` slice without aliasing.
+    pub(super) fn urb_and_packets_mut(&mut self) -> (&mut Urb, &mut [IsoPacketDesc]) {
+        let base = self.raw.as_ptr();
+        // SAFETY: `[0..size_of::<Urb>())` and `[size_of::<Urb>()..)` are disjoint initialized regions
+        // of the same allocation, and `size_of::<Urb>()` is a multiple of `align_of::<IsoPacketDesc>()`.
+        unsafe {
+            let urb = &mut *base.cast::<Urb>();
+            let packets = if self.packets == 0 {
+                &mut []
+            } else {
+                std::slice::from_raw_parts_mut(
+                    base.add(size_of::<Urb>()).cast::<IsoPacketDesc>(),
+                    self.packets,
+                )
+            };
+            (urb, packets)
+        }
+    }
+}
+
+impl Drop for UrbBox {
+    fn drop(&mut self) {
+        let (layout, _) = Self::layout(self.packets).expect("allocated URB layout is valid");
+        // SAFETY: `self.raw` was allocated with `alloc_zeroed(layout)` and the kernel has returned
+        // the URB or the device fd has been closed.
+        unsafe { std::alloc::dealloc(self.raw.as_ptr(), layout) };
+    }
+}
+
+pub(super) fn iso_packet_count(total_len: usize, packet: usize) -> usize {
+    if total_len == 0 { 1 } else { total_len.div_ceil(packet.max(1)).min(MAX_ISO_PACKETS) }
 }
 
 pub(super) const USBDEVFS_SUBMITURB: libc::Ioctl = libc::_IOR::<Urb>(USB, 10);
@@ -91,13 +192,15 @@ impl Usbfs for File {
 /// How an endpoint is asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
+    Isochronous,
     Control,
     Bulk,
     Interrupt,
 }
 
 struct Transfer {
-    urb: *mut Urb,
+    urb: UrbBox,
+    kind: Kind,
     /// All the guest asked for or sends, and before it a control request's setup packet.
     buffer: Vec<u8>,
     is_in: bool,
@@ -110,39 +213,35 @@ struct Transfer {
     piece: Option<usize>,
 }
 
-// SAFETY: The URB is this transfer's own, and its pointer leads to the buffer beside it.
-unsafe impl Send for Transfer {}
-
-impl Drop for Transfer {
-    fn drop(&mut self) {
-        // SAFETY: It came from `Box::into_raw`, and the kernel has given it back or its file is closed.
-        drop(unsafe { Box::from_raw(self.urb) });
-    }
-}
-
 impl Transfer {
     fn new(endpoint: u8, kind: Kind, packet: usize, buffer: Vec<u8>) -> Self {
         let direction = if endpoint == 0 { buffer.first().copied().unwrap_or(0) } else { endpoint };
-        let urb = Box::into_raw(Box::new(Urb {
-            kind: match kind {
-                Kind::Control => TYPE_CONTROL,
-                Kind::Bulk => TYPE_BULK,
-                Kind::Interrupt => TYPE_INTERRUPT,
+        let packet = packet.max(1);
+        let iso_packets = if kind == Kind::Isochronous { iso_packet_count(buffer.len(), packet) } else { 0 };
+        let urb = UrbBox::new(
+            Urb {
+                kind: match kind {
+                    Kind::Isochronous => TYPE_ISO,
+                    Kind::Control => TYPE_CONTROL,
+                    Kind::Bulk => TYPE_BULK,
+                    Kind::Interrupt => TYPE_INTERRUPT,
+                },
+                endpoint,
+                status: 0,
+                flags: if kind == Kind::Isochronous { USBDEVFS_URB_ISO_ASAP } else { 0 },
+                buffer: std::ptr::null_mut(),
+                buffer_length: 0,
+                actual_length: 0,
+                start_frame: 0,
+                number_of_packets: 0,
+                error_count: 0,
+                signr: 0,
+                usercontext: std::ptr::null_mut(),
             },
-            endpoint,
-            status: 0,
-            flags: 0,
-            buffer: std::ptr::null_mut(),
-            buffer_length: 0,
-            actual_length: 0,
-            start_frame: 0,
-            number_of_packets: 0,
-            error_count: 0,
-            signr: 0,
-            usercontext: std::ptr::null_mut(),
-        }));
+            iso_packets,
+        );
         let is_in = direction & 0x80 != 0;
-        Self { urb, buffer, is_in, packet: packet.max(1), moved: 0, piece: None }
+        Self { urb, kind, buffer, is_in, packet, moved: 0, piece: None }
     }
 
     /// Gives the kernel a part of the rest, by the `room` there is for this helper. `false` if the kernel has
@@ -168,21 +267,47 @@ impl Transfer {
     fn next_piece(&self, most: usize) -> usize {
         let rest = self.rest();
         // The kernel takes a control request only whole.
-        if rest <= most || self.head() > 0 {
+        if self.head() > 0 {
             return rest;
         }
-        (most - most % self.packet).max(self.packet).min(rest)
+        let cap = if self.kind == Kind::Isochronous {
+            most.min(self.packet.saturating_mul(MAX_ISO_PACKETS))
+        } else {
+            most
+        };
+        if rest <= cap {
+            return rest;
+        }
+        (cap - cap % self.packet).max(self.packet).min(rest)
     }
 
     fn submit_piece(&mut self, io: &impl Usbfs, length: usize) -> io::Result<()> {
         let head = self.head();
         let piece = &mut self.buffer[self.moved..self.moved + head + length];
         let buffer_length = c_int::try_from(piece.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
-        // SAFETY: The URB is live, and the kernel doesn't have it now.
-        let urb = unsafe { &mut *self.urb };
+        let (urb, packets) = self.urb.urb_and_packets_mut();
         urb.buffer = piece.as_mut_ptr().cast();
-        (urb.buffer_length, urb.actual_length, urb.status) = (buffer_length, 0, 0);
-        io.submit(self.urb)?;
+        urb.buffer_length = buffer_length;
+        urb.actual_length = 0;
+        urb.status = 0;
+        urb.error_count = 0;
+        if self.kind == Kind::Isochronous {
+            let count = iso_packet_count(length, self.packet);
+            debug_assert!(count <= packets.len());
+            let mut left = length;
+            for desc in &mut packets[..count] {
+                let chunk = left.min(self.packet);
+                desc.length = c_uint::try_from(chunk).map_err(|_| io::ErrorKind::InvalidInput)?;
+                desc.actual_length = 0;
+                desc.status = 0;
+                left -= chunk;
+            }
+            debug_assert_eq!(left, 0);
+            urb.flags = USBDEVFS_URB_ISO_ASAP;
+            urb.start_frame = 0;
+            urb.number_of_packets = count as c_int;
+        }
+        io.submit(self.urb.as_urb_ptr())?;
         self.piece = Some(length);
         Ok(())
     }
@@ -191,17 +316,78 @@ impl Transfer {
     /// of the whole transfer.
     fn reaped(&mut self) -> bool {
         let piece = self.piece.take().unwrap_or(0);
-        // SAFETY: The URB is live, and the kernel wrote it when it was reaped.
-        let actual = unsafe { (*self.urb).actual_length };
+        if self.kind == Kind::Isochronous {
+            return self.reaped_iso(piece);
+        }
+        let actual = self.urb.urb().actual_length;
         let moved = usize::try_from(actual).unwrap_or(0).min(piece);
         self.moved += moved;
         self.status() != 0 || moved < piece || self.rest() == 0
     }
 
+    fn reaped_iso(&mut self, piece: usize) -> bool {
+        let (urb, packets) = self.urb.urb_and_packets_mut();
+        let urb_status = urb.status;
+        // Hard URB-level failure (cancel, unplug, protocol error). `-EXDEV` indicates partial
+        // isochronous completion, where individual packet descriptors report per-frame results.
+        if urb_status != 0 && urb_status != -libc::EXDEV {
+            return true;
+        }
+        let count = usize::try_from(urb.number_of_packets).unwrap_or(0).min(packets.len());
+        if self.is_in {
+            let base = self.moved;
+            let mut src = 0usize;
+            let mut dst = 0usize;
+            let mut any_ok = false;
+            let mut first_err: c_int = 0;
+            for desc in &packets[..count] {
+                let pkt_len = (desc.length as usize).min(piece.saturating_sub(src));
+                let pkt_status = desc.status as c_int;
+                if pkt_status == 0 || pkt_status == -libc::EREMOTEIO {
+                    any_ok = true;
+                    let n = (desc.actual_length as usize).min(pkt_len);
+                    if n > 0 {
+                        if dst != src {
+                            self.buffer.copy_within(base + src..base + src + n, base + dst);
+                        }
+                        dst += n;
+                    }
+                } else if first_err == 0 {
+                    first_err = pkt_status;
+                }
+                src += pkt_len;
+            }
+            if !any_ok && first_err != 0 && first_err != -libc::EXDEV {
+                urb.status = first_err;
+                return true;
+            }
+            urb.status = 0;
+            self.moved += dst;
+            return dst < piece || self.rest() == 0;
+        }
+
+        let mut any_ok = false;
+        let mut first_err: c_int = 0;
+        for desc in &packets[..count] {
+            let pkt_status = desc.status as c_int;
+            if pkt_status == 0 || pkt_status == -libc::EXDEV {
+                any_ok = true;
+            } else if first_err == 0 {
+                first_err = pkt_status;
+            }
+        }
+        if !any_ok && first_err != 0 {
+            urb.status = first_err;
+            return true;
+        }
+        urb.status = 0;
+        self.moved += piece;
+        self.rest() == 0
+    }
+
     /// Ends one the kernel doesn't have, as if it had been taken back from there.
     fn give_up(&mut self) {
-        // SAFETY: As in `submit_piece`.
-        unsafe { (*self.urb).status = -libc::ENOENT };
+        self.urb.urb_mut().status = -libc::ENOENT;
     }
 
     /// What the kernel holds for it.
@@ -211,13 +397,11 @@ impl Transfer {
 
     /// How it ended. Only for one the kernel doesn't have.
     fn status(&self) -> c_int {
-        // SAFETY: As in `reaped`.
-        unsafe { (*self.urb).status }
+        self.urb.urb().status
     }
 
     fn head(&self) -> usize {
-        // SAFETY: The URB is live, and the kernel never changes its kind.
-        if unsafe { (*self.urb).kind } == TYPE_CONTROL { SETUP_BYTES } else { 0 }
+        if self.kind == Kind::Control { SETUP_BYTES } else { 0 }
     }
 
     fn rest(&self) -> usize {
@@ -324,10 +508,13 @@ impl Urbs {
         loop {
             match io.reap() {
                 Ok(urb) => {
-                    let endpoint =
-                        self.running.iter().find(|(_, t)| std::ptr::eq(t.urb, urb)).map(|(ep, _)| *ep);
+                    let endpoint = self
+                        .running
+                        .iter()
+                        .find(|(_, t)| std::ptr::eq(t.urb.as_urb_ptr(), urb))
+                        .map(|(ep, _)| *ep);
                     let Some(endpoint) = endpoint else {
-                        self.orphans.retain(|t| !std::ptr::eq(t.urb, urb));
+                        self.orphans.retain(|t| !std::ptr::eq(t.urb.as_urb_ptr(), urb));
                         continue;
                     };
                     if self.running.get_mut(&endpoint).is_some_and(Transfer::reaped) {
@@ -369,7 +556,7 @@ impl Urbs {
         let Some(transfer) = self.running.get(&endpoint) else { return };
         if transfer.piece.is_some() {
             // This fails for one that has just ended, which is reaped all the same.
-            let _ = io.discard(transfer.urb);
+            let _ = io.discard(transfer.urb.as_urb_ptr());
             self.collect(io);
         }
         let Some(mut transfer) = self.running.remove(&endpoint) else { return };
