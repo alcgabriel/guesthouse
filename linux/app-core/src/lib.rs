@@ -113,6 +113,7 @@ pub mod render_cards;
 pub mod report;
 pub mod run_files;
 pub mod scan_exclusions;
+pub mod scope;
 pub mod screen;
 pub mod screen_gpu;
 pub mod settings;

@@ -9,6 +9,7 @@ use crate::jailing::Offer;
 use crate::monitor::{Monitor, QmpMonitor};
 use crate::parking::{ControlSocket, Parking};
 use crate::paths::Paths;
+use crate::scope::{SystemdScope, TaskScope};
 use crate::vm_args::VmPlan;
 use guesthouse_daemon::slot::Slot;
 use guesthouse_jail::Support;
@@ -105,6 +106,8 @@ pub struct Context {
     /// A shell in an Ubuntu guest, over its forwarded SSH port.
     pub shell: Arc<dyn GuestShell>,
     pub clock: Arc<dyn Clock>,
+    /// Places each machine's task in its transient systemd scope. Tests use a stand-in.
+    pub scope: Arc<dyn TaskScope>,
     /// Replaces the room an install needs, for a test on a small disk.
     pub install_room: Option<u64>,
     /// A recording of an Intel card that stands in for one, for a lab run on a PC without it. Only
@@ -153,6 +156,7 @@ impl Context {
             agent: Arc::new(TcpAgent),
             shell: Arc::new(SshShell::default()),
             clock: Arc::new(RealClock::default()),
+            scope: Arc::new(SystemdScope),
             install_room: None,
             recorded_intel_card: None,
             app_windows: crate::app_windows::LinkSettings::default(),

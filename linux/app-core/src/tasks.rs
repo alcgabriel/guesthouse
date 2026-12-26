@@ -374,6 +374,7 @@ pub fn launch(
     .stdout(log.try_clone()?)
     .stderr(log)
     .spawn()?;
+    crate::scope::place_task(context, action, process.id(), &machine.id);
     let record = TaskRecord {
         action: action.to_owned(),
         machine: machine.id.clone(),
@@ -820,5 +821,24 @@ mod tests {
         write_task(&context, None, &record("sample", 79, "")).unwrap();
         let error = launch(&context, "start", &machine(), &[], Some(slots::first())).unwrap_err();
         assert_eq!(error.0, STILL_BUSY);
+    }
+
+    #[test]
+    fn launch_places_start_in_scope_and_keeps_stop_and_force_out() {
+        let scratch = Scratch::new();
+        let mut context = with_real_tasks(&scratch, "#!/bin/sh\nexit 0\n");
+        let scope = std::sync::Arc::new(crate::scope::stand_in::RecordingScope::default());
+        context.scope = scope.clone();
+
+        let mut start = launch(&context, "start", &machine(), &[], None).unwrap();
+        let start_pid = start.id();
+        start.wait().unwrap();
+        assert_eq!(scope.placed(), vec![(start_pid, "sample".to_owned())]);
+
+        let mut stop = launch(&context, "stop", &machine(), &[], None).unwrap();
+        stop.wait().unwrap();
+        let mut force = launch(&context, "force", &machine(), &[], None).unwrap();
+        force.wait().unwrap();
+        assert_eq!(scope.placed(), Vec::new());
     }
 }

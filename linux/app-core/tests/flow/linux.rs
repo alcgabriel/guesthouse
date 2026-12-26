@@ -332,6 +332,7 @@ fn make_machine(context: &Context, id: &str, kind: Kind) -> Machine {
 
 fn inner() {
     let mut context = Context::from_process().unwrap();
+    context.scope = std::sync::Arc::new(guesthouse_app_core::scope::NoScope);
     context.paths.binaries = env::var_os("FLOW_BINARIES").unwrap().into();
     context.pci_devices = env::var_os(PCI_VARIABLE).unwrap().into();
     let plain = make_machine(&context, "plain", Kind::Plain);
