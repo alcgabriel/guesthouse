@@ -208,6 +208,7 @@ pub(super) const TRB_NORMAL: u32 = 1;
 pub(super) const TRB_SETUP_STAGE: u32 = 2;
 pub(super) const TRB_DATA_STAGE: u32 = 3;
 pub(super) const TRB_STATUS_STAGE: u32 = 4;
+pub(super) const TRB_ISOCH: u32 = 5;
 pub(super) const TRB_LINK: u32 = 6;
 pub(super) const TRB_EVENT_DATA: u32 = 7;
 pub(super) const TRB_NOOP: u32 = 8;
@@ -226,6 +227,7 @@ pub(super) const TRB_CMD_COMPLETION: u32 = 33;
 pub(super) const TRB_PORT_STATUS_CHANGE: u32 = 34;
 
 pub(super) const CC_SUCCESS: u32 = 1;
+pub(super) const CC_USB_TRANSACTION_ERROR: u32 = 4;
 pub(super) const CC_TRB_ERROR: u32 = 5;
 pub(super) const CC_STALL_ERROR: u32 = 6;
 pub(super) const CC_NO_SLOTS_AVAILABLE: u32 = 9;
@@ -233,6 +235,10 @@ pub(super) const CC_SLOT_NOT_ENABLED: u32 = 11;
 pub(super) const CC_SHORT_PACKET: u32 = 13;
 pub(super) const CC_PARAMETER_ERROR: u32 = 17;
 pub(super) const CC_CONTEXT_STATE_ERROR: u32 = 19;
+
+// Endpoint Context EP Type values (xHCI 1.1 Table 6-9).
+pub(super) const EP_TYPE_ISOCH_OUT: u8 = 1;
+pub(super) const EP_TYPE_ISOCH_IN: u8 = 5;
 
 // Endpoint Context states.
 pub(super) const EP_STATE_DISABLED: u32 = 0;

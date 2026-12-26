@@ -333,3 +333,38 @@ fn command_ring_stop_and_abort_report_the_live_cursor_and_hide_pointer_bits() {
         assert!(!st.cmd_cursor.cycle);
     }
 }
+
+#[test]
+fn isoch_trb_is_accepted_on_isoch_endpoints_and_never_halts_on_error() {
+    let (mut h, _) = Harness::new(None);
+    let slot = h.setup_slot(1);
+    h.configure_eps(slot, (1 << 3) | (1 << 4), true, true);
+    // Interrupt IN (default in configure_eps) must still reject TRB_ISOCH with CC_TRB_ERROR.
+    Trb { param: DATA_BUF, status: 8, control: (TRB_ISOCH << 10) | (1 << 5) | 1 }.write(&h.mem, EP1_IN_RING);
+    h.xhci.bar_write(0, DBOFF + 4, 4, 3);
+    let ev = h.next_evt().unwrap();
+    assert_eq!((ev.param, ev.status >> 24), (EP1_IN_RING, CC_TRB_ERROR));
+
+    // Reconfigure DCI 4 as Isoch OUT and verify TRB_ISOCH + chained TRB_NORMAL executes and
+    // reports CC_USB_TRANSACTION_ERROR without halting when the device fails the transfer.
+    {
+        let mut st = h.xhci.core.state.lock().unwrap();
+        st.slots[usize::from(slot) - 1].eps[4].ep_type = EP_TYPE_ISOCH_OUT;
+    }
+    Trb { param: DATA_BUF, status: 4, control: (TRB_ISOCH << 10) | (1 << 4) | 1 }.write(&h.mem, EP2_OUT_RING);
+    Trb { param: DATA_BUF + 4, status: 4, control: (TRB_NORMAL << 10) | (1 << 5) | 1 }
+        .write(&h.mem, EP2_OUT_RING + 16);
+    h.xhci.bar_write(0, DBOFF + 4, 4, 4);
+    let ev = h.next_evt().unwrap();
+    assert_eq!((ev.param, ev.status >> 24), (EP2_OUT_RING + 16, CC_USB_TRANSACTION_ERROR));
+    assert_eq!(h.xhci.core.state.lock().unwrap().slots[usize::from(slot) - 1].eps[4].state, EP_STATE_RUNNING);
+
+    // A second TRB_ISOCH chained inside the same TD is rejected with CC_TRB_ERROR.
+    Trb { param: DATA_BUF, status: 4, control: (TRB_ISOCH << 10) | (1 << 4) | 1 }
+        .write(&h.mem, EP2_OUT_RING + 32);
+    Trb { param: DATA_BUF + 4, status: 4, control: (TRB_ISOCH << 10) | (1 << 5) | 1 }
+        .write(&h.mem, EP2_OUT_RING + 48);
+    h.xhci.bar_write(0, DBOFF + 4, 4, 4);
+    let ev = h.next_evt().unwrap();
+    assert_eq!((ev.param, ev.status >> 24), (EP2_OUT_RING + 48, CC_TRB_ERROR));
+}

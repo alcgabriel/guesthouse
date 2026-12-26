@@ -256,41 +256,84 @@ fn the_largest_read_fits_the_event_that_tells_of_it() {
 }
 
 #[test]
-fn endpoints_are_asked_as_their_descriptors_say_and_isochronous_ones_not_at_all() {
+fn endpoints_are_asked_as_their_descriptors_say_including_isochronous_and_superspeed() {
     let endpoints = parse_endpoints(&[
         9, 4, 0, 0, 3, 0xff, 0, 0, 0, // Interface 0, and its endpoints
         7, 5, 0x81, 3, 8, 0, 1, // interrupt
         7, 5, 0x82, 2, 0, 2, 0, // bulk
-        7, 5, 0x83, 5, 0, 2, 1, // isochronous, asynchronous
+        9, 5, 0x83, 5, 0, 2, 1, 0, 0, // UAC1 9-byte isochronous, asynchronous
     ]);
     for (addr, kind, packet) in
-        [(0x81, Some(Kind::Interrupt), 8), (0x82, Some(Kind::Bulk), 512), (0x83, None, 512)]
+        [(0x81, Kind::Interrupt, 8), (0x82, Kind::Bulk, 512), (0x83, Kind::Isochronous, 512)]
     {
         let endpoint = endpoints.get(addr).unwrap();
         assert_eq!((endpoint.kind(), endpoint.packet()), (kind, packet));
     }
-    // Three of 1024 bytes at a time.
-    let fast = parse_endpoints(&[9, 4, 0, 0, 1, 0xff, 0, 0, 0, 7, 5, 0x81, 3, 0, 0x14, 1]);
+    // High-speed periodic mult bits 12:11: 2x512, 3x1024, and reserved 3 clamped to 3x.
+    let fast = parse_endpoints(&[
+        9, 4, 0, 0, 4, 0xff, 0, 0, 0, // Interface 0
+        7, 5, 0x81, 3, 0, 0x14, 1, // interrupt 3x1024 = 3072
+        7, 5, 0x82, 5, 0, 0x0a, 1, // isochronous 2x512 = 1024
+        7, 5, 0x83, 5, 0, 0x1c, 1, // isochronous reserved bits 12:11 = 3 -> clamped to 3x1024 = 3072
+        7, 5, 0x04, 2, 0, 0x0a, 0, // bulk ignores bits 12:11 -> 512
+    ]);
     assert_eq!(fast.get(0x81).unwrap().packet(), 3072);
+    assert_eq!(fast.get(0x82).unwrap().packet(), 1024);
+    assert_eq!(fast.get(0x83).unwrap().packet(), 3072);
+    assert_eq!(fast.get(0x04).unwrap().packet(), 512);
+
+    // SuperSpeed (0x30) and SuperSpeedPlus (0x31) companion descriptors override bytes per interval.
+    let ss = parse_endpoints(&[
+        9, 4, 0, 0, 2, 0x01, 0x02, 0, 0, // Audio streaming interface
+        7, 5, 0x81, 5, 0, 4, 1, // ISO IN wMaxPacketSize = 1024
+        6, 0x30, 5, 0, 0, 0x18, // SS companion: wBytesPerInterval = 6144
+        7, 5, 0x02, 5, 0, 4, 1, // ISO OUT wMaxPacketSize = 1024
+        6, 0x30, 15, 0x80, 0, 0, // SS companion with SSP ISO companion flag
+        8, 0x31, 0, 0, 0x00, 0x80, 0x01, 0x00, // SSP ISO companion: dwBytesPerInterval = 98304
+    ]);
+    assert_eq!(ss.get(0x81).unwrap().kind(), Kind::Isochronous);
+    assert_eq!(ss.get(0x81).unwrap().packet(), 6144);
+    assert_eq!(ss.get(0x02).unwrap().kind(), Kind::Isochronous);
+    assert_eq!(ss.get(0x02).unwrap().packet(), 98304);
 }
 
 #[test]
-fn only_devices_that_stream_sound_or_video_are_refused() {
-    let device = |class, attributes| {
-        [
-            &[9, 4, 0, 0, 1, 3, 1, 1, 0][..], // A keyboard beside it.
-            &[7, 5, 0x81, 3, 8, 0, 1],
-            &[9, 4, 1, 1, 1, class, 2, 0, 0],
-            &[7, 5, 0x82, attributes, 0, 1, 1],
-        ]
-        .concat()
-    };
-    assert!(streams(&device(0x01, 0x05)), "a headset");
-    assert!(streams(&device(0x0e, 0x01)), "a camera");
-    assert!(!streams(&device(0x0e, 0x02)), "a camera that sends its picture as bulk data");
-    assert!(!streams(&device(0xe0, 0x01)), "a Bluetooth adapter");
-    assert!(!streams(&device(0x0b, 0x02)), "a smart card reader");
-    assert!(!streams(&[9, 4, 0, 0]) && !streams(&[2, 5, 9, 4]) && !streams(&[0, 0]), "a broken one");
+fn audio_altsettings_activate_and_switch_isochronous_endpoints() {
+    let mut endpoints = parse_endpoints(&[
+        9, 4, 0, 0, 0, 0x01, 0x01, 0, 0, // Interface 0: Audio Control
+        9, 4, 1, 0, 0, 0x01, 0x02, 0, 0, // Interface 1 alt 0: zero-bandwidth (no endpoints)
+        9, 4, 1, 1, 1, 0x01, 0x02, 0, 0, // Interface 1 alt 1: 48 kHz 16-bit stereo
+        9, 5, 0x01, 0x09, 192, 0, 1, 0, 0, // ISO OUT 192B
+        9, 4, 1, 2, 1, 0x01, 0x02, 0, 0, // Interface 1 alt 2: 96 kHz 24-bit stereo
+        9, 5, 0x01, 0x09, 0x40, 0x02, 1, 0, 0, // ISO OUT 576B
+    ]);
+    assert_eq!(endpoints.interfaces(), vec![0, 1]);
+    assert!(endpoints.get(0x01).is_err());
+
+    endpoints.set_altsetting(1, 1);
+    let ep = endpoints.get(0x01).unwrap();
+    assert_eq!((ep.interface, ep.kind(), ep.packet()), (1, Kind::Isochronous, 192));
+
+    endpoints.set_altsetting(1, 2);
+    let ep = endpoints.get(0x01).unwrap();
+    assert_eq!((ep.interface, ep.kind(), ep.packet()), (1, Kind::Isochronous, 576));
+
+    endpoints.set_altsetting(1, 0);
+    assert!(endpoints.get(0x01).is_err());
+}
+
+#[test]
+fn zero_bandwidth_isochronous_endpoint_rejects_non_empty_transfers_before_ioctl() {
+    let backend = UsbFsBackend::new();
+    let mut device = test_device(File::open("/dev/null").unwrap());
+    device.endpoints = parse_endpoints(&[
+        9, 4, 1, 0, 1, 0x01, 0x02, 0, 0, // Interface 1 alt 0 with 0-byte ISO endpoint
+        7, 5, 0x81, 0x05, 0, 0, 1,
+    ]);
+    let handle = backend.insert(device).unwrap();
+    let error = backend.transfer(handle, 0x81, &[], 64).unwrap_err();
+    assert!(error.contains("zero max packet size"), "{error}");
+    assert!(backend.devices()[&handle].claimed.is_empty());
 }
 
 #[test]

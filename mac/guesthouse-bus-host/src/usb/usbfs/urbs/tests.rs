@@ -92,6 +92,82 @@ impl FakeUsbfs {
         std::mem::take(&mut self.0.borrow_mut().given)
     }
 
+    /// Inspect the submitted `Urb` and its trailing `IsoPacketDesc` array for `endpoint`.
+    fn inspect_iso(&self, endpoint: u8) -> (u8, c_uint, c_int, Vec<IsoPacketDesc>) {
+        let kernel = self.0.borrow();
+        // SAFETY: `Urbs` keeps every submitted URB live until reaped, with `number_of_packets`
+        // trailing `IsoPacketDesc` entries allocated immediately after `Urb`.
+        unsafe {
+            let urb_ptr =
+                kernel.running.iter().copied().find(|&u| (*u).endpoint == endpoint).expect("no transfer");
+            let urb = &*urb_ptr;
+            let n = usize::try_from(urb.number_of_packets).unwrap_or(0);
+            let pkts = std::slice::from_raw_parts(
+                urb_ptr.cast::<u8>().add(size_of::<Urb>()).cast::<IsoPacketDesc>(),
+                n,
+            );
+            (urb.kind, urb.flags, urb.buffer_length, pkts.to_vec())
+        }
+    }
+
+    /// Complete an in-flight isochronous URB, writing sparse per-packet IN payloads into their
+    /// packet slots (or reading OUT bytes) and filling per-packet `actual_length` and `status`.
+    fn complete_iso(
+        &self,
+        endpoint: u8,
+        urb_status: c_int,
+        frames: &[(&[u8], c_uint, c_int)],
+        set_urb_actual: bool,
+    ) -> Vec<u8> {
+        let mut kernel = self.0.borrow_mut();
+        let mut out_bytes = Vec::new();
+        // SAFETY: `Urbs` keeps every submitted ISO URB and its buffer live until reaped.
+        unsafe {
+            let at = kernel.running.iter().position(|urb| (**urb).endpoint == endpoint).expect("no transfer");
+            let urb_ptr = kernel.running.remove(at);
+            let urb = &mut *urb_ptr;
+            assert_eq!(urb.kind, TYPE_ISO);
+            assert_eq!(urb.flags, USBDEVFS_URB_ISO_ASAP);
+            let n = usize::try_from(urb.number_of_packets).unwrap();
+            assert_eq!(n, frames.len());
+            let pkts = std::slice::from_raw_parts_mut(
+                urb_ptr.cast::<u8>().add(size_of::<Urb>()).cast::<IsoPacketDesc>(),
+                n,
+            );
+            let is_in = endpoint & 0x80 != 0;
+            let mut offset = 0usize;
+            let mut total_actual = 0usize;
+            for (desc, &(payload, reported_actual, pkt_status)) in pkts.iter_mut().zip(frames) {
+                let slot_len = desc.length as usize;
+                assert!(offset + slot_len <= urb.buffer_length as usize);
+                if is_in {
+                    assert!(payload.len() <= slot_len);
+                    if !payload.is_empty() {
+                        std::ptr::copy_nonoverlapping(
+                            payload.as_ptr(),
+                            urb.buffer.cast::<u8>().add(offset),
+                            payload.len(),
+                        );
+                    }
+                } else if slot_len > 0 {
+                    out_bytes.extend_from_slice(std::slice::from_raw_parts(
+                        urb.buffer.cast::<u8>().add(offset),
+                        slot_len,
+                    ));
+                }
+                desc.actual_length = reported_actual;
+                desc.status = pkt_status as c_uint;
+                total_actual += reported_actual as usize;
+                offset += slot_len;
+            }
+            assert_eq!(offset, urb.buffer_length as usize);
+            urb.actual_length = if set_urb_actual { total_actual as c_int } else { 0 };
+            urb.status = urb_status;
+            kernel.ended.push_back(urb_ptr);
+        }
+        out_bytes
+    }
+
     fn unplug(&self) {
         let mut kernel = self.0.borrow_mut();
         kernel.unplugged = true;
@@ -128,6 +204,15 @@ fn a_urb_is_laid_out_as_the_kernel_reads_it() {
         offset_of!(Urb, usercontext),
     ];
     assert_eq!(offsets, [1, 4, 8, 16, 24, 28, 32, 36, 40, 44, 48]);
+    assert_eq!(size_of::<IsoPacketDesc>(), 12);
+    assert_eq!(align_of::<IsoPacketDesc>(), 4);
+    assert_eq!(offset_of!(IsoPacketDesc, length), 0);
+    assert_eq!(offset_of!(IsoPacketDesc, actual_length), 4);
+    assert_eq!(offset_of!(IsoPacketDesc, status), 8);
+    let (layout, tail_offset) = UrbBox::layout(4).unwrap();
+    assert_eq!(tail_offset, 56);
+    assert_eq!(layout.align(), align_of::<Urb>());
+    assert_eq!(layout.size(), 56 + 4 * 12);
     assert_eq!(USBDEVFS_SUBMITURB as u32, 0x8038_550a);
     assert_eq!(USBDEVFS_DISCARDURB as u32, 0x0000_550b);
     assert_eq!(USBDEVFS_REAPURBNDELAY as u32, 0x4008_550d);
@@ -534,4 +619,176 @@ fn a_transfer_the_kernel_has_no_room_for_waits_and_does_not_fail() {
     usbfs.unplug();
     assert_eq!(next(&mut urbs), None);
     assert!(urbs.unplugged() && !urbs.waits_for_room());
+}
+
+#[test]
+fn iso_packet_count_and_urb_box_packing_handle_boundaries() {
+    assert_eq!(iso_packet_count(0, 192), 1);
+    assert_eq!(iso_packet_count(192, 192), 1);
+    assert_eq!(iso_packet_count(193, 192), 2);
+    assert_eq!(iso_packet_count(500, 192), 3);
+    assert_eq!(iso_packet_count(1024 * 512, 1024), MAX_ISO_PACKETS);
+
+    // Odd packet count pads deallocation layout to `align_of::<Urb>()` cleanly.
+    let (layout, offset) = UrbBox::layout(3).unwrap();
+    assert_eq!(offset, size_of::<Urb>());
+    assert!(layout.size().is_multiple_of(align_of::<Urb>()));
+    let mut urb_box = UrbBox::new(
+        Urb {
+            kind: TYPE_ISO,
+            endpoint: 0x83,
+            status: 0,
+            flags: USBDEVFS_URB_ISO_ASAP,
+            buffer: std::ptr::null_mut(),
+            buffer_length: 0,
+            actual_length: 0,
+            start_frame: 0,
+            number_of_packets: 3,
+            error_count: 0,
+            signr: 0,
+            usercontext: std::ptr::null_mut(),
+        },
+        3,
+    );
+    {
+        let (urb, pkts) = urb_box.urb_and_packets_mut();
+        assert_eq!(urb.kind, TYPE_ISO);
+        assert_eq!(pkts.len(), 3);
+        pkts[0].length = 192;
+        pkts[1].length = 192;
+        pkts[2].length = 64;
+    }
+    assert_eq!(urb_box.urb().number_of_packets, 3);
+}
+
+#[test]
+fn isochronous_in_compacts_sparse_packets_and_maps_errors() {
+    let (mut urbs, usbfs) = (Urbs::default(), FakeUsbfs::default());
+
+    // Sparse IN: 3 packets (192, 192, 64) with short data, silence, and a partial -EXDEV frame.
+    assert_eq!(
+        urbs.start(&usbfs, 0x83, Kind::Isochronous, 192, vec![0; 448], MAX_KERNEL_BYTES).unwrap(),
+        UsbTransferReply::Pending
+    );
+    let (kind, flags, buf_len, pkts) = usbfs.inspect_iso(0x83);
+    assert_eq!((kind, flags, buf_len), (TYPE_ISO, USBDEVFS_URB_ISO_ASAP, 448));
+    assert_eq!(pkts.iter().map(|p| p.length).collect::<Vec<_>>(), vec![192, 192, 64]);
+
+    usbfs.complete_iso(
+        0x83,
+        -libc::EXDEV,
+        &[
+            (b"abc".as_slice(), 3, 0),
+            (b"".as_slice(), 0, -libc::EPROTO),
+            (b"defgh".as_slice(), 5, -libc::EREMOTEIO),
+        ],
+        true,
+    );
+    assert_eq!(urbs.next(&usbfs, MAX_KERNEL_BYTES), Some((0x83, data(b"abcdefgh"))));
+    assert_eq!(urbs.bytes(), 0);
+
+    // Kernel returning an oversized per-packet actual_length is clamped to the packet's slot length.
+    urbs.start(&usbfs, 0x83, Kind::Isochronous, 4, vec![0; 8], MAX_KERNEL_BYTES).unwrap();
+    usbfs.complete_iso(0x83, 0, &[(b"1234".as_slice(), 999, 0), (b"56".as_slice(), 2, 0)], false);
+    assert_eq!(urbs.next(&usbfs, MAX_KERNEL_BYTES), Some((0x83, data(b"123456"))));
+
+    // Missed microframe (-EXDEV) on all packets yields empty Data (not a stream-halting Stall).
+    urbs.start(&usbfs, 0x83, Kind::Isochronous, 64, vec![0; 64], MAX_KERNEL_BYTES).unwrap();
+    usbfs.complete_iso(0x83, -libc::EXDEV, &[(b"".as_slice(), 0, -libc::EXDEV)], false);
+    assert_eq!(urbs.next(&usbfs, MAX_KERNEL_BYTES), Some((0x83, data(&[]))));
+
+    // Hard error on every packet maps to Stall.
+    urbs.start(&usbfs, 0x83, Kind::Isochronous, 64, vec![0; 128], MAX_KERNEL_BYTES).unwrap();
+    usbfs.complete_iso(
+        0x83,
+        0,
+        &[(b"".as_slice(), 0, -libc::EPROTO), (b"".as_slice(), 0, -libc::EILSEQ)],
+        false,
+    );
+    assert_eq!(urbs.next(&usbfs, MAX_KERNEL_BYTES), Some((0x83, UsbTransferReply::Stall)));
+
+    // Hard URB-level error maps to Stall.
+    urbs.start(&usbfs, 0x83, Kind::Isochronous, 64, vec![0; 64], MAX_KERNEL_BYTES).unwrap();
+    usbfs.complete_iso(0x83, -libc::EPIPE, &[(b"".as_slice(), 0, -libc::EPIPE)], false);
+    assert_eq!(urbs.next(&usbfs, MAX_KERNEL_BYTES), Some((0x83, UsbTransferReply::Stall)));
+
+    // Zero-length isochronous IN sends 1 zero-length packet and completes cleanly.
+    urbs.start(&usbfs, 0x83, Kind::Isochronous, 192, Vec::new(), MAX_KERNEL_BYTES).unwrap();
+    let (_, _, buf_len, pkts) = usbfs.inspect_iso(0x83);
+    assert_eq!((buf_len, pkts.len(), pkts[0].length), (0, 1, 0));
+    usbfs.complete_iso(0x83, 0, &[(b"".as_slice(), 0, 0)], true);
+    assert_eq!(urbs.next(&usbfs, MAX_KERNEL_BYTES), Some((0x83, data(&[]))));
+}
+
+#[test]
+fn isochronous_out_handles_multipiece_hcd_zero_actual_and_enomem_retry() {
+    let (mut urbs, usbfs) = (Urbs::default(), FakeUsbfs::default());
+
+    // 130 packets of 16 bytes exceeds MAX_ISO_PACKETS (128), so it splits into 128 + 2 packets.
+    let payload: Vec<u8> = (0..(130 * 16)).map(|i| (i % 251) as u8).collect();
+    assert_eq!(
+        urbs.start(&usbfs, 0x04, Kind::Isochronous, 16, payload.clone(), MAX_KERNEL_BYTES).unwrap(),
+        UsbTransferReply::Pending
+    );
+    let mut sent = Vec::new();
+    let (_, _, len1, pkts1) = usbfs.inspect_iso(0x04);
+    assert_eq!((len1 as usize, pkts1.len()), (MAX_ISO_PACKETS * 16, MAX_ISO_PACKETS));
+    let ok128 = vec![(&[][..], 0u32, 0); MAX_ISO_PACKETS];
+    // Simulate an HCD that leaves urb.actual_length = 0 on ISO OUT.
+    sent.extend(usbfs.complete_iso(0x04, 0, &ok128, false));
+    assert_eq!(urbs.next(&usbfs, MAX_KERNEL_BYTES), None);
+
+    let (_, _, len2, pkts2) = usbfs.inspect_iso(0x04);
+    assert_eq!((len2 as usize, pkts2.len()), (2 * 16, 2));
+    sent.extend(usbfs.complete_iso(0x04, -libc::EXDEV, &[(&[], 16, 0), (&[], 0, -libc::EXDEV)], true));
+    assert_eq!(urbs.next(&usbfs, MAX_KERNEL_BYTES), Some((0x04, data(&[]))));
+    assert_eq!(sent, payload);
+
+    // ENOMEM forces halving the ISO piece to a packet multiple.
+    usbfs.0.borrow_mut().room = Some(400);
+    urbs.start(&usbfs, 0x04, Kind::Isochronous, 192, vec![0xaa; 768], MAX_KERNEL_BYTES).unwrap();
+    let (_, _, len, pkts) = usbfs.inspect_iso(0x04);
+    assert_eq!((len, pkts.len()), (384, 2));
+    usbfs.0.borrow_mut().room = None;
+    usbfs.complete_iso(0x04, 0, &[(&[], 192, 0), (&[], 192, 0)], true);
+    assert_eq!(urbs.next(&usbfs, MAX_KERNEL_BYTES), None);
+    usbfs.complete_iso(0x04, 0, &[(&[], 192, 0), (&[], 192, 0)], true);
+    assert_eq!(urbs.next(&usbfs, MAX_KERNEL_BYTES), Some((0x04, data(&[]))));
+
+    // Hard error on every OUT packet maps to Stall.
+    urbs.start(&usbfs, 0x04, Kind::Isochronous, 64, vec![1; 64], MAX_KERNEL_BYTES).unwrap();
+    usbfs.complete_iso(0x04, 0, &[(&[], 0, -libc::EPROTO)], false);
+    assert_eq!(urbs.next(&usbfs, MAX_KERNEL_BYTES), Some((0x04, UsbTransferReply::Stall)));
+}
+
+#[test]
+fn isochronous_cancel_orphan_and_interface_switch_cleanup() {
+    let (mut urbs, usbfs) = (Urbs::default(), FakeUsbfs::default());
+
+    // Normal discard reaps and frees cleanly.
+    urbs.start(&usbfs, 0x83, Kind::Isochronous, 192, vec![0; 384], MAX_KERNEL_BYTES).unwrap();
+    urbs.cancel(&usbfs, 0x83, false);
+    assert_eq!(urbs.next(&usbfs, MAX_KERNEL_BYTES), None);
+    assert_eq!(urbs.bytes(), 0);
+
+    // Orphaned ISO URB stays allocated until the kernel later returns it on reap.
+    usbfs.0.borrow_mut().keeps_discarded = true;
+    urbs.start(&usbfs, 0x83, Kind::Isochronous, 192, vec![0; 384], MAX_KERNEL_BYTES).unwrap();
+    urbs.cancel(&usbfs, 0x83, false);
+    assert_eq!(urbs.bytes(), 384);
+    usbfs.complete_iso(
+        0x83,
+        -libc::ENOENT,
+        &[(b"".as_slice(), 0, -libc::ENOENT), (b"".as_slice(), 0, -libc::ENOENT)],
+        false,
+    );
+    assert_eq!(urbs.next(&usbfs, MAX_KERNEL_BYTES), None);
+    assert_eq!(urbs.bytes(), 0);
+
+    // SET_INTERFACE / release_all cancels in-flight ISO transfers via end_where.
+    usbfs.0.borrow_mut().keeps_discarded = false;
+    urbs.start(&usbfs, 0x83, Kind::Isochronous, 192, vec![0; 384], MAX_KERNEL_BYTES).unwrap();
+    urbs.end_where(&usbfs, |ep| ep == 0x83);
+    assert_eq!(urbs.next(&usbfs, MAX_KERNEL_BYTES), Some((0x83, UsbTransferReply::Stall)));
+    assert_eq!(urbs.bytes(), 0);
 }
