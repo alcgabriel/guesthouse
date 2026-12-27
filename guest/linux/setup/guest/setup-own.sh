@@ -184,6 +184,7 @@ build_now() {
         tail -n 20 "$log" >&2
         refuse "the build failed. The whole log is in $log."
     fi
+    sync -f "$target" # or a reset soon after leaves an empty module that counts as built
     echo "$image_id $kernel" > "$target/built-for"
 }
 
