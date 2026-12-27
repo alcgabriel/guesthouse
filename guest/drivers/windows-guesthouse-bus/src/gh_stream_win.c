@@ -37,6 +37,7 @@ typedef struct _GH_STREAM_SPEC {
 	uint32_t MsixVec;
 	uint32_t TxDbQueue;
 	uint32_t RxDbQueue;
+	BOOLEAN  ForSessions; /* programs of whoever is signed in open it */
 } GH_STREAM_SPEC;
 
 static const GH_STREAM_SPEC GhStreamSpecs[GH_STREAM_CH_COUNT] = {
@@ -55,7 +56,8 @@ static const GH_STREAM_SPEC GhStreamSpecs[GH_STREAM_CH_COUNT] = {
 		GH_STREAM_AGENT_RX_DATA_SIZE,
 		GH_BUS_MSIX_STREAM_AGENT,
 		GH_STREAM_CH_AGENT * 2u,
-		GH_STREAM_CH_AGENT * 2u + 1u
+		GH_STREAM_CH_AGENT * 2u + 1u,
+		FALSE
 	},
 	[GH_STREAM_CH_CLIPBOARD] = {
 		"clipboard",
@@ -72,7 +74,8 @@ static const GH_STREAM_SPEC GhStreamSpecs[GH_STREAM_CH_COUNT] = {
 		GH_STREAM_CLIPBOARD_RX_DATA_SIZE,
 		GH_BUS_MSIX_STREAM_CLIPBOARD,
 		GH_STREAM_CH_CLIPBOARD * 2u,
-		GH_STREAM_CH_CLIPBOARD * 2u + 1u
+		GH_STREAM_CH_CLIPBOARD * 2u + 1u,
+		TRUE
 	},
 	[GH_STREAM_CH_DROP] = {
 		"drop",
@@ -89,7 +92,8 @@ static const GH_STREAM_SPEC GhStreamSpecs[GH_STREAM_CH_COUNT] = {
 		GH_STREAM_DROP_RX_DATA_SIZE,
 		GH_BUS_MSIX_STREAM_DROP,
 		GH_STREAM_CH_DROP * 2u,
-		GH_STREAM_CH_DROP * 2u + 1u
+		GH_STREAM_CH_DROP * 2u + 1u,
+		FALSE
 	},
 	[GH_STREAM_CH_VDEC] = {
 		"vdec",
@@ -106,7 +110,8 @@ static const GH_STREAM_SPEC GhStreamSpecs[GH_STREAM_CH_COUNT] = {
 		GH_STREAM_VDEC_RX_DATA_SIZE,
 		GH_BUS_MSIX_STREAM_VDEC,
 		GH_STREAM_CH_VDEC * 2u,
-		GH_STREAM_CH_VDEC * 2u + 1u
+		GH_STREAM_CH_VDEC * 2u + 1u,
+		TRUE
 	},
 	[GH_STREAM_CH_APPS] = {
 		"apps",
@@ -123,7 +128,8 @@ static const GH_STREAM_SPEC GhStreamSpecs[GH_STREAM_CH_COUNT] = {
 		GH_STREAM_APPS_RX_DATA_SIZE,
 		GH_BUS_MSIX_STREAM_APPS,
 		GH_STREAM_CH_APPS * 2u,
-		GH_STREAM_CH_APPS * 2u + 1u
+		GH_STREAM_CH_APPS * 2u + 1u,
+		TRUE
 	},
 	[GH_STREAM_CH_SHARE] = {
 		"share",
@@ -140,7 +146,8 @@ static const GH_STREAM_SPEC GhStreamSpecs[GH_STREAM_CH_COUNT] = {
 		GH_STREAM_SHARE_RX_DATA_SIZE,
 		GH_BUS_MSIX_STREAM_SHARE,
 		GH_STREAM_CH_SHARE * 2u,
-		GH_STREAM_CH_SHARE * 2u + 1u
+		GH_STREAM_CH_SHARE * 2u + 1u,
+		FALSE
 	},
 };
 
@@ -180,8 +187,15 @@ typedef struct _GH_STREAM_CHANNEL {
 	volatile LONG Epoch;
 } GH_STREAM_CHANNEL, *PGH_STREAM_CHANNEL;
 
+/*
+ * A control device whose handle a program still has open outlives the STREAM
+ * device it was made for, whose context holds the channel. Teardown takes the
+ * channel away under Lock, and the file callbacks, which can come later still,
+ * hold Lock for as long as they use it.
+ */
 typedef struct _GH_STREAM_CTRL_CONTEXT {
-	PGH_STREAM_CHANNEL Channel;
+	KSPIN_LOCK           Lock;
+	PGH_STREAM_CHANNEL Channel; /* NULL once torn down */
 } GH_STREAM_CTRL_CONTEXT, *PGH_STREAM_CTRL_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(GH_STREAM_CTRL_CONTEXT, GhStreamGetCtrlContext)
@@ -318,6 +332,52 @@ static VOID GhStreamRingDoorbell(PGH_STREAM_CHANNEL Ch, uint32_t QueueId)
 #include "gh_stream_win_io.h"
 
 /* ------------------------------------------------------------------------
+ * Opens Against a Control Device That Goes
+ * ------------------------------------------------------------------------ */
+
+/*
+ * Windows may let an open through, then the device it is for is deleted, and
+ * only then does the open reach the driver. The framework finds its own device
+ * through DeviceExtension, which it has cleared by then, and does not look
+ * whether it has. So each open comes here first: a delete waits while the
+ * framework has one, and one that comes after the delete ends here. A handle
+ * that is open needs none of this: the framework keeps the device until it
+ * closes, and Windows lets no second open through meanwhile.
+ */
+static EX_PUSH_LOCK     GhStreamOpenLock;
+static PDRIVER_DISPATCH GhStreamFrameworkCreate;
+
+static NTSTATUS NTAPI GhStreamDispatchCreate(
+	_In_ PDEVICE_OBJECT DeviceObject,
+	_Inout_ PIRP Irp)
+{
+	NTSTATUS status;
+
+	KeEnterCriticalRegion();
+	ExAcquirePushLockShared(&GhStreamOpenLock);
+	if (DeviceObject->DeviceExtension) {
+		status = GhStreamFrameworkCreate(DeviceObject, Irp);
+	} else {
+		status = STATUS_NO_SUCH_DEVICE;
+		Irp->IoStatus.Status = status;
+		Irp->IoStatus.Information = 0;
+		IoCompleteRequest(Irp, IO_NO_INCREMENT);
+	}
+	ExReleasePushLockShared(&GhStreamOpenLock);
+	KeLeaveCriticalRegion();
+	return status;
+}
+
+static VOID GhStreamDeleteControlDevice(WDFDEVICE CtrlDev)
+{
+	KeEnterCriticalRegion();
+	ExAcquirePushLockExclusive(&GhStreamOpenLock);
+	WdfObjectDelete(CtrlDev);
+	ExReleasePushLockExclusive(&GhStreamOpenLock);
+	KeLeaveCriticalRegion();
+}
+
+/* ------------------------------------------------------------------------
  * Channel Control Device Creation & Teardown
  * ------------------------------------------------------------------------ */
 
@@ -326,16 +386,23 @@ static NTSTATUS GhStreamCreateChannelDevice(PGH_STREAM_DEVICE_CONTEXT DevCtx,
 {
 	WDFDRIVER driver = WdfDeviceGetDriver(DevCtx->Device);
 	PWDFDEVICE_INIT devInit;
+	UNICODE_STRING sessionSddl;
 	UNICODE_STRING devName;
 	UNICODE_STRING symLink;
 	WDF_FILEOBJECT_CONFIG fileCfg;
 	WDF_OBJECT_ATTRIBUTES attrs;
 	WDF_IO_QUEUE_CONFIG queueCfg;
 	WDFDEVICE ctrlDev = NULL;
+	BOOLEAN symLinkCreated = FALSE;
 	NTSTATUS status;
 
+	/*
+	 * The host's scripts and the machine's token travel on the agent's
+	 * channel, so whoever has it open can read them and answer in its place.
+	 */
+	RtlInitUnicodeString(&sessionSddl, GH_STREAM_SDDL_SESSION);
 	devInit = WdfControlDeviceInitAllocate(
-		driver, &SDDL_DEVOBJ_SYS_ALL_ADM_RWX_WORLD_RW_RES_R);
+		driver, Ch->Spec->ForSessions ? &sessionSddl : &SDDL_DEVOBJ_SYS_ALL_ADM_ALL);
 	if (!devInit)
 		return STATUS_INSUFFICIENT_RESOURCES;
 
@@ -361,6 +428,7 @@ static NTSTATUS GhStreamCreateChannelDevice(PGH_STREAM_DEVICE_CONTEXT DevCtx,
 	if (!NT_SUCCESS(status))
 		return status;
 
+	KeInitializeSpinLock(&GhStreamGetCtrlContext(ctrlDev)->Lock);
 	GhStreamGetCtrlContext(ctrlDev)->Channel = Ch;
 	Ch->ControlDevice = ctrlDev;
 
@@ -397,9 +465,14 @@ static NTSTATUS GhStreamCreateChannelDevice(PGH_STREAM_DEVICE_CONTEXT DevCtx,
 		goto err_delete;
 
 	RtlInitUnicodeString(&symLink, Ch->Spec->SymLinkName);
-	status = WdfDeviceCreateSymbolicLink(ctrlDev, &symLink);
+	/*
+	 * Not the framework's own call: it takes a control device's link away by
+	 * name when the last handle closes, by when the link may be the next one's.
+	 */
+	status = IoCreateSymbolicLink(&symLink, &devName);
 	if (!NT_SUCCESS(status))
 		goto err_delete;
+	symLinkCreated = TRUE;
 
 	if (Ch->Spec->CompatSymLinkName) {
 		UNICODE_STRING compatLink;
@@ -464,6 +537,8 @@ static NTSTATUS GhStreamCreateChannelDevice(PGH_STREAM_DEVICE_CONTEXT DevCtx,
 	return STATUS_SUCCESS;
 
 err_delete:
+	if (symLinkCreated)
+		(void)IoDeleteSymbolicLink(&symLink);
 	if (Ch->LegacyDevSymLinkCreated && Ch->Spec->LegacyDevSymLinkName) {
 		UNICODE_STRING legacyDevLink;
 
@@ -490,7 +565,7 @@ err_delete:
 	Ch->PendingWriteQueue = NULL;
 	Ch->IoLock = NULL;
 	Ch->ControlDevice = NULL;
-	WdfObjectDelete(ctrlDev);
+	GhStreamDeleteControlDevice(ctrlDev);
 	return status;
 }
 
@@ -523,22 +598,24 @@ static VOID GhStreamTeardownChannels(PGH_STREAM_DEVICE_CONTEXT DevCtx)
 
 	for (i = 0; i < GH_STREAM_CH_COUNT; i++) {
 		PGH_STREAM_CHANNEL ch = &DevCtx->Channels[i];
-		WDFQUEUE defQ = ch->DefaultQueue;
-		WDFQUEUE readQ = ch->PendingReadQueue;
-		WDFQUEUE writeQ = ch->PendingWriteQueue;
 		WDFDEVICE ctrlDev = ch->ControlDevice;
+
+		/*
+		 * A read or write that was past its look at Disconnected may still
+		 * park its request, so the queues it parks them in stay until the
+		 * default queue has none running.
+		 */
+		if (ch->DefaultQueue)
+			WdfIoQueuePurgeSynchronously(ch->DefaultQueue);
+		if (ch->PendingReadQueue)
+			WdfIoQueuePurgeSynchronously(ch->PendingReadQueue);
+		if (ch->PendingWriteQueue)
+			WdfIoQueuePurgeSynchronously(ch->PendingWriteQueue);
 
 		ch->DefaultQueue = NULL;
 		ch->PendingReadQueue = NULL;
 		ch->PendingWriteQueue = NULL;
 		ch->ControlDevice = NULL;
-
-		if (defQ)
-			WdfIoQueuePurgeSynchronously(defQ);
-		if (readQ)
-			WdfIoQueuePurgeSynchronously(readQ);
-		if (writeQ)
-			WdfIoQueuePurgeSynchronously(writeQ);
 
 		if (ch->LegacyDevSymLinkCreated && ch->Spec && ch->Spec->LegacyDevSymLinkName) {
 			UNICODE_STRING legacyDevLink;
@@ -554,6 +631,16 @@ static VOID GhStreamTeardownChannels(PGH_STREAM_DEVICE_CONTEXT DevCtx)
 			RtlInitUnicodeString(&legacyLink, ch->Spec->LegacySymLinkName);
 			(void)IoDeleteSymbolicLink(&legacyLink);
 			ch->LegacySymLinkCreated = FALSE;
+		}
+
+		/* The queues' callbacks are done. A close may still come, or be running. */
+		if (ctrlDev) {
+			PGH_STREAM_CTRL_CONTEXT ctrl = GhStreamGetCtrlContext(ctrlDev);
+			KIRQL irql;
+
+			KeAcquireSpinLock(&ctrl->Lock, &irql);
+			ctrl->Channel = NULL;
+			KeReleaseSpinLock(&ctrl->Lock, irql);
 		}
 
 		if (ch->CompatSymLinkCreated && ch->Spec && ch->Spec->CompatSymLinkName) {
@@ -573,7 +660,7 @@ static VOID GhStreamTeardownChannels(PGH_STREAM_DEVICE_CONTEXT DevCtx)
 				RtlInitUnicodeString(&primLink, ch->Spec->SymLinkName);
 				(void)IoDeleteSymbolicLink(&primLink);
 			}
-			WdfObjectDelete(ctrlDev);
+			GhStreamDeleteControlDevice(ctrlDev);
 		}
 
 		ch->TxHdr = NULL;
@@ -614,13 +701,6 @@ static NTSTATUS NTAPI GhStreamEvtDevicePrepareHardware(
 					      GH_BUS_SVC_STREAM, &devCtx->SvcDesc);
 	if (!NT_SUCCESS(status))
 		return status;
-
-	status = devCtx->BusIf.RegisterEpochCallback(
-		devCtx->BusIf.InterfaceHeader.Context,
-		GH_BUS_SVC_STREAM, GhStreamOnEpoch, devCtx);
-	if (!NT_SUCCESS(status))
-		return status;
-	devCtx->EpochRegistered = TRUE;
 
 	for (i = 0; i < GH_STREAM_CH_COUNT; i++) {
 		PGH_STREAM_CHANNEL ch = &devCtx->Channels[i];
@@ -680,16 +760,18 @@ static NTSTATUS NTAPI GhStreamEvtDevicePrepareHardware(
 			 (unsigned int)spec->RxDbQueue);
 	}
 
+	/* It goes through every channel's queues, so it waits until all are there. */
+	status = devCtx->BusIf.RegisterEpochCallback(
+		devCtx->BusIf.InterfaceHeader.Context,
+		GH_BUS_SVC_STREAM, GhStreamOnEpoch, devCtx);
+	if (!NT_SUCCESS(status))
+		goto err_teardown;
+	devCtx->EpochRegistered = TRUE;
+
 	return STATUS_SUCCESS;
 
 err_teardown:
 	GhStreamTeardownChannels(devCtx);
-	if (devCtx->EpochRegistered) {
-		devCtx->BusIf.UnregisterEpochCallback(
-			devCtx->BusIf.InterfaceHeader.Context,
-			GH_BUS_SVC_STREAM);
-		devCtx->EpochRegistered = FALSE;
-	}
 	return status;
 }
 
@@ -766,13 +848,22 @@ NTSTATUS NTAPI DriverEntry(
 	_In_ PUNICODE_STRING RegistryPath)
 {
 	WDF_DRIVER_CONFIG config;
+	NTSTATUS status;
 
 	WDF_DRIVER_CONFIG_INIT(&config, GhStreamEvtDeviceAdd);
 	config.DriverPoolTag = GHBUS_POOL_TAG_STREAM;
 
-	return WdfDriverCreate(DriverObject,
-			       RegistryPath,
-			       WDF_NO_OBJECT_ATTRIBUTES,
-			       &config,
-			       WDF_NO_HANDLE);
+	status = WdfDriverCreate(DriverObject,
+				 RegistryPath,
+				 WDF_NO_OBJECT_ATTRIBUTES,
+				 &config,
+				 WDF_NO_HANDLE);
+	if (!NT_SUCCESS(status))
+		return status;
+
+	/* The framework has filled in the dispatch table; no device is there yet. */
+	ExInitializePushLock(&GhStreamOpenLock);
+	GhStreamFrameworkCreate = DriverObject->MajorFunction[IRP_MJ_CREATE];
+	DriverObject->MajorFunction[IRP_MJ_CREATE] = GhStreamDispatchCreate;
+	return STATUS_SUCCESS;
 }

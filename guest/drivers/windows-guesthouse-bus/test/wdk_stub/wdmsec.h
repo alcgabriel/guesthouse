@@ -10,6 +10,6 @@
 
 #include <ntddk.h>
 
-extern const UNICODE_STRING SDDL_DEVOBJ_SYS_ALL_ADM_RWX_WORLD_RW_RES_R;
+extern const UNICODE_STRING SDDL_DEVOBJ_SYS_ALL_ADM_ALL;
 
 #endif /* GHBUS_WDK_STUB_WDMSEC_H */

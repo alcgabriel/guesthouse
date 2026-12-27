@@ -294,15 +294,16 @@ static VOID NTAPI GhNetOnEpoch(_In_ PVOID Context, _In_ ULONG NewEpoch)
 	GhNetPublishLinkState(adapter);
 
 	for (q = 0; q < adapter->NumQueues; q++) {
-		if (adapter->TxQueues[q].NetQueue) {
-			NetTxQueueNotifyMoreCompletedPacketsAvailable(
-				adapter->TxQueues[q].NetQueue);
-		}
-		if (adapter->RxQueues[q].NetQueue && adapter->RxQueues[q].Hdr) {
+		/* Read once each: GhNetQueueCleanup may be clearing them. */
+		NETPACKETQUEUE tx = *(NETPACKETQUEUE volatile *)&adapter->TxQueues[q].NetQueue;
+		NETPACKETQUEUE rx = *(NETPACKETQUEUE volatile *)&adapter->RxQueues[q].NetQueue;
+
+		if (tx)
+			NetTxQueueNotifyMoreCompletedPacketsAvailable(tx);
+		if (rx && adapter->RxQueues[q].Hdr) {
 			GhStoreRelease32(&adapter->RxQueues[q].Hdr->irq_state,
 					   GH_IRQ_FIRED);
-			NetRxQueueNotifyMoreReceivedPacketsAvailable(
-				adapter->RxQueues[q].NetQueue);
+			NetRxQueueNotifyMoreReceivedPacketsAvailable(rx);
 		}
 	}
 }

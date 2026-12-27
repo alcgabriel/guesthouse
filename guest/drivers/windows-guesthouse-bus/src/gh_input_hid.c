@@ -275,18 +275,22 @@ static NTSTATUS NTAPI GhInputEvtDevicePrepareHardware(
 	ctx->MsixVector = (ctx->SvcDesc.msix_count > 0u) ?
 			  (ULONG)ctx->SvcDesc.msix_base : GH_BUS_MSIX_INPUT_BASE;
 
+	/*
+	 * The framework calls ReleaseHardware for a start that fails too, which
+	 * waits for the callbacks before it deletes what they use.
+	 */
 	status = ctx->BusIf.RegisterEpochCallback(ctx->BusIf.InterfaceHeader.Context,
 						  GH_BUS_SVC_INPUT,
 						  GhInputOnEpoch, ctx);
 	if (!NT_SUCCESS(status))
-		goto err_vhf;
+		return status;
 	ctx->EpochRegistered = TRUE;
 
 	status = ctx->BusIf.RegisterMsixHandler(ctx->BusIf.InterfaceHeader.Context,
 						ctx->MsixVector,
 						NULL, GhInputMsixDpc, ctx);
 	if (!NT_SUCCESS(status))
-		goto err_epoch;
+		return status;
 	ctx->MsixRegistered = TRUE;
 
 	/* Advertise active keyboard/mouse/tablet capabilities */
@@ -302,16 +306,6 @@ static NTSTATUS NTAPI GhInputEvtDevicePrepareHardware(
 	DbgPrint("ghinput: ready (cap=%u, msix=%u)\n",
 		 (unsigned int)cap, (unsigned int)ctx->MsixVector);
 	return STATUS_SUCCESS;
-
-err_epoch:
-	ctx->BusIf.UnregisterEpochCallback(ctx->BusIf.InterfaceHeader.Context,
-					   GH_BUS_SVC_INPUT);
-	ctx->EpochRegistered = FALSE;
-err_vhf:
-	VhfDelete(ctx->VhfHandle, TRUE);
-	ctx->VhfHandle = NULL;
-	ctx->VhfStarted = FALSE;
-	return status;
 }
 
 static NTSTATUS NTAPI GhInputEvtDeviceReleaseHardware(

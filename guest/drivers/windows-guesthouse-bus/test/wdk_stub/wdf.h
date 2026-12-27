@@ -496,6 +496,8 @@ extern NTSTATUS NTAPI WdfIoQueueRetrieveNextRequest(WDFQUEUE Queue,
 extern VOID NTAPI WdfIoQueuePurgeSynchronously(WDFQUEUE Queue);
 extern NTSTATUS NTAPI WdfRequestForwardToIoQueue(WDFREQUEST Request,
 						 WDFQUEUE DestinationQueue);
+extern WDFQUEUE NTAPI WdfRequestGetIoQueue(WDFREQUEST Request);
+extern NTSTATUS NTAPI WdfRequestRequeue(WDFREQUEST Request);
 extern VOID NTAPI WdfRequestComplete(WDFREQUEST Request, NTSTATUS Status);
 extern VOID NTAPI WdfRequestCompleteWithInformation(WDFREQUEST Request,
 						    NTSTATUS Status,
@@ -523,6 +525,6 @@ extern BOOLEAN NTAPI WdfTimerStop(WDFTIMER Timer, BOOLEAN Wait);
 extern WDFOBJECT NTAPI WdfTimerGetParentObject(WDFTIMER Timer);
 
 /* Standard SDDL string for device objects */
-extern const UNICODE_STRING SDDL_DEVOBJ_SYS_ALL_ADM_RWX_WORLD_RW_RES_R;
+extern const UNICODE_STRING SDDL_DEVOBJ_SYS_ALL_ADM_ALL;
 
 #endif /* GHBUS_WDK_STUB_WDF_H */

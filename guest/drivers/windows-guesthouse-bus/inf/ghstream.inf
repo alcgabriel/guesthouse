@@ -10,7 +10,7 @@ Class       = System
 ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %ruxn%
 CatalogFile = ghbus.cat
-DriverVer   = 12/25/2026,1.1.0.0
+DriverVer   = 12/26/2026,1.1.1.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -33,6 +33,14 @@ CopyFiles = GhStream_CopyFiles
 
 [GhStream_CopyFiles]
 ghstream.sys
+
+; For the device itself, which no program opens. The channels' own devices get
+; theirs from the driver.
+[GhStream_Install.NT.HW]
+AddReg = GhStream_Security
+
+[GhStream_Security]
+HKR,, Security,, "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 
 [GhStream_Install.NT.Services]
 AddService = ghstream, 0x00000002, GhStream_Service
