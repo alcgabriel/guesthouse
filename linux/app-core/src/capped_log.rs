@@ -4,6 +4,10 @@
 //! outlives the app as QEMU does, and ends when QEMU closes its end. Past the size, the file keeps
 //! its start and goes on from there with the newest lines, saying where the middle was left out, so
 //! a guest that writes without end can't fill the run folder, which is in memory.
+//!
+//! The end of a login session sends SIGTERM and SIGHUP to the machine and to this process alike. The
+//! machine still has its last saves ahead of it then, and says whether they worked, so this process
+//! reads on until the pipe is closed.
 
 use crate::context::Context;
 use crate::daemon::detached;
@@ -49,8 +53,25 @@ fn open_plain(options: &mut OpenOptions, file: &Path) -> io::Result<std::fs::Fil
 }
 
 /// Reads `input` to its end into `file`, which never holds more than `most` bytes: when the next
-/// bytes wouldn't fit, the file goes back to its first half, says so, and carries on.
+/// bytes wouldn't fit, the file goes back to its first half, says so, and carries on. Where the file can't be
+/// written, as on a full disk, the rest is still read: a VM whose log nobody reads any more ends or stands still.
 pub fn keep(mut input: impl Read, file: &Path, most: u64) -> io::Result<()> {
+    let kept = keep_while_written(&mut input, file, most);
+    if kept.is_err() {
+        io::copy(&mut input, &mut io::sink())?;
+    }
+    kept
+}
+
+/// [`keep`] for the task program: signals that ask it to end don't, as whoever writes the log isn't done.
+pub fn keep_through_logout(input: impl Read, file: &Path, most: u64) -> io::Result<()> {
+    if let Err(error) = guesthouse_relay::signal::watch_for_logout() {
+        eprintln!("the log {} will miss what is said after a logout: {error}", file.display());
+    }
+    keep(input, file, most)
+}
+
+fn keep_while_written(input: &mut impl Read, file: &Path, most: u64) -> io::Result<()> {
     let mut out = open_plain(OpenOptions::new().create(true).append(true), file)?;
     let start = most / 2;
     let mut size = out.metadata()?.len();
@@ -168,6 +189,14 @@ mod tests {
         settled(&file);
         assert!(fs::symlink_metadata(&file).unwrap().is_file());
         assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "the user's");
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_written_is_still_read_to_its_end() {
+        let scratch = Scratch::new();
+        let mut said = &vec![b'z'; 5 * CHUNK][..];
+        assert!(keep(&mut said, &scratch.path("no such folder/out"), 1024).is_err());
+        assert!(said.is_empty(), "{} bytes left unread", said.len());
     }
 
     #[test]

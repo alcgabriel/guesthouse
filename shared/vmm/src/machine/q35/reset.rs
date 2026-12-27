@@ -80,3 +80,30 @@ pub(crate) fn log_exit(reason: &ExitReason) {
     };
     eprintln!("guesthouse-vmm: VM stopped ({why})");
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    const CHILD: &str = "GUESTHOUSE_TEST_LOG_WITHOUT_READER";
+
+    #[test]
+    fn child_says_that_the_machine_restarted_and_stopped() {
+        if std::env::var_os(CHILD).is_some() {
+            crate::os::ignore_sigpipe();
+            log_reset(1, &"test", Duration::ZERO);
+            log_exit(&ExitReason::PowerOff);
+        }
+    }
+
+    #[test]
+    fn a_log_that_nobody_reads_does_not_end_the_machine_before_its_last_saves() {
+        let (reads, writes) = std::io::pipe().unwrap();
+        drop(reads);
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args(["machine::q35::reset::tests::child_says", "--nocapture"]).env(CHILD, "1");
+        let ended = child.stdout(std::process::Stdio::null()).stderr(writes).status().unwrap();
+        assert!(ended.success(), "{ended}");
+    }
+}

@@ -67,7 +67,7 @@ fn keep_log(file: &str, most: &str) -> ExitCode {
         eprintln!("usage: guesthouse-task keep-log FILE MOST_BYTES");
         return ExitCode::from(2);
     };
-    match capped_log::keep(std::io::stdin().lock(), std::path::Path::new(file), most) {
+    match capped_log::keep_through_logout(std::io::stdin().lock(), std::path::Path::new(file), most) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{file}: {error}");
