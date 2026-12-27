@@ -280,9 +280,10 @@ doesn't keep the order of ordered views everywhere.
 
 ## Checking typed resource access in shaders
 
-After building airconv for the Mac, this translates six small shaders and looks
-at the result. They read and write typed buffers whose elements are narrower or
-wider than the shader's own type.
+After building airconv for the Mac, this translates eight small shaders and looks
+at the result. Six read and write typed buffers whose elements are narrower or
+wider than the shader's own type. Two sample a colour texture and a shadow map
+from the same range of descriptors.
 
     python3 dxmt-win/tests/check-typed.py ROOT OUT
 

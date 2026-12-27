@@ -1,0 +1,112 @@
+diff --git a/src/airconv/dxbc_binding_rootsig.cpp b/src/airconv/dxbc_binding_rootsig.cpp
+index e406223..2fc7e1c 100644
+--- a/src/airconv/dxbc_binding_rootsig.cpp
++++ b/src/airconv/dxbc_binding_rootsig.cpp
+@@ -214,7 +214,7 @@ public:
+   }
+
+   virtual llvm::Optional<TextureDescirptor>
+-  GetSRVTexture(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) {
++  GetSRVTexture(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index, llvm::Optional<bool> Compare) {
+     if (~RootSignatureArgumentIndex == 0)
+       return {};
+     auto Iter = SRVs.find(Range);
+@@ -227,14 +227,18 @@ public:
+     auto HeapPointer = GetArgument(Builder, RootSignatureArgumentIndex, SRV.arg_index);
+     if (DescriptorOffset == ~0u)
+       return {}; // root descriptor can only be a buffer
+-    auto ResourceKindLogical = air::to_air_resource_type(SRV.resource_type, SRV.compared);
++    // A DXIL descriptor range can contain both colour and shadow maps.
++    // Only the comparison instruction needs a depth handle. DXBC retains
++    // the type inferred from its resource declaration and uses.
++    const bool Depth = Compare.value_or(SRV.compared);
++    auto ResourceKindLogical = air::to_air_resource_type(SRV.resource_type, Depth);
+     auto ResourceKind = air::lowering_texture_1d_to_2d(ResourceKindLogical);
+     // a compared 1D texture is a 2D depth texture of height 1 (Metal has no 1D depth textures)
+-    if (SRV.compared && ResourceKind == Texture::texture2d)
++    if (Depth && ResourceKind == Texture::texture2d)
+       ResourceKind = Texture::depth2d;
+-    else if (SRV.compared && ResourceKind == Texture::texture2d_array)
++    else if (Depth && ResourceKind == Texture::texture2d_array)
+       ResourceKind = Texture::depth2d_array;
+-    auto SampleType = air::to_air_sample_type(SRV.scaler_type, SRV.compared);
++    auto SampleType = air::to_air_sample_type(SRV.scaler_type, Depth);
+     auto MemoryAccess = SRV.sampled ? Texture::MemoryAccess::access_sample : Texture::MemoryAccess::access_read;
+
+     auto [Handle, Metadata] =
+diff --git a/src/airconv/dxbc_binding_sm50.cpp b/src/airconv/dxbc_binding_sm50.cpp
+index b0dc1ba..44590c5 100644
+--- a/src/airconv/dxbc_binding_sm50.cpp
++++ b/src/airconv/dxbc_binding_sm50.cpp
+@@ -46,7 +46,7 @@ public:
+   }
+
+   virtual llvm::Optional<TextureDescirptor>
+-  GetSRVTexture(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) {
++  GetSRVTexture(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index, llvm::Optional<bool>) {
+     if (~BindingTableIndex == 0)
+       return {};
+     auto Iter = SRVs.find(Range);
+diff --git a/src/airconv/nt/dxbc_binding_map.hpp b/src/airconv/nt/dxbc_binding_map.hpp
+index 151c74e..5895f8b 100644
+--- a/src/airconv/nt/dxbc_binding_map.hpp
++++ b/src/airconv/nt/dxbc_binding_map.hpp
+@@ -49,7 +49,9 @@ public:
+   virtual llvm::Optional<SamplerDescriptor>
+   GetSampler(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) = 0;
+   virtual llvm::Optional<TextureDescirptor>
+-  GetSRVTexture(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) = 0;
++  GetSRVTexture(
++      llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index, llvm::Optional<bool> Compare = {}
++  ) = 0;
+   virtual llvm::Optional<TextureDescirptor>
+   GetUAVTexture(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) = 0;
+   virtual llvm::Optional<BufferDescriptor>
+diff --git a/src/airconv/nt/dxil_converter_base.cpp b/src/airconv/nt/dxil_converter_base.cpp
+index 9dfb020..6e808c1 100644
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -720,8 +720,8 @@ Converter::ResolveHandleOperand(llvm::Value *Operand) {
+ }
+
+ llvm::Optional<dxmt::dxbc::TextureDescirptor>
+-Converter::GetTextureDescriptor(const HandleInfo &Handle) {
+-  return Handle.resource_class == ResourceClass::SRV ? ctx.binding.GetSRVTexture(air, Handle.range_id, Handle.index)
++Converter::GetTextureDescriptor(const HandleInfo &Handle, bool Compare) {
++  return Handle.resource_class == ResourceClass::SRV ? ctx.binding.GetSRVTexture(air, Handle.range_id, Handle.index, Compare)
+                                                      : ctx.binding.GetUAVTexture(air, Handle.range_id, Handle.index);
+ }
+
+@@ -2017,7 +2017,9 @@ Converter::EmitSample(const CallInst &Call, uint32_t OpId) {
+   auto TextureHandle = ResolveHandleOperand(Call.getArgOperand(1));
+   if (!TextureHandle)
+     return TextureHandle.takeError();
+-  auto TextureDescriptor = GetTextureDescriptor(*TextureHandle);
++  auto TextureDescriptor = GetTextureDescriptor(
++      *TextureHandle, OpId == kOpSampleCmp || OpId == kOpSampleCmpLevelZero || OpId == kOpSampleCmpLevel
++  );
+   if (!TextureDescriptor)
+     return unsupported("dxil: no texture descriptor for resource");
+   auto SamplerHandle = ResolveHandleOperand(Call.getArgOperand(2));
+@@ -2220,7 +2222,7 @@ Converter::EmitGather(const CallInst &Call, uint32_t OpId) {
+   auto TextureHandle = ResolveHandleOperand(Call.getArgOperand(1));
+   if (!TextureHandle)
+     return TextureHandle.takeError();
+-  auto TextureDescriptor = GetTextureDescriptor(*TextureHandle);
++  auto TextureDescriptor = GetTextureDescriptor(*TextureHandle, OpId == kOpTextureGatherCmp);
+   if (!TextureDescriptor)
+     return unsupported("dxil: no texture descriptor for resource");
+   auto SamplerHandle = ResolveHandleOperand(Call.getArgOperand(2));
+diff --git a/src/airconv/nt/dxil_converter_base.hpp b/src/airconv/nt/dxil_converter_base.hpp
+index ff9ed9f..e6a276c 100644
+--- a/src/airconv/nt/dxil_converter_base.hpp
++++ b/src/airconv/nt/dxil_converter_base.hpp
+@@ -61,7 +61,7 @@ private:
+   llvm::Expected<llvm::GlobalVariable *> MapGlobal(llvm::GlobalVariable *Constant);
+   llvm::Expected<llvm::Value *> Get(llvm::Value *Value);
+   llvm::Expected<HandleInfo> ResolveHandleOperand(llvm::Value *Operand);
+-  llvm::Optional<dxmt::dxbc::TextureDescirptor> GetTextureDescriptor(const HandleInfo &Handle);
++  llvm::Optional<dxmt::dxbc::TextureDescirptor> GetTextureDescriptor(const HandleInfo &Handle, bool Compare = false);
+   llvm::Optional<dxmt::dxbc::BufferDescriptor> GetBufferDescriptor(const HandleInfo &Handle);
+   llvm::Expected<dxmt::dxbc::SamplerDescriptor> GetSamplerDescriptor(const HandleInfo &Handle);
+   bool SupportsMemoryCoherency() const;
