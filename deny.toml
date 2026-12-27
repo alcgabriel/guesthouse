@@ -8,11 +8,17 @@ yanked = "deny"
 # Three pieces of zbus 5, which have moved inside zbus 6 and get no releases of their own any
 # more. That is all these say: nothing is known to be wrong with the code. They come with ksni,
 # the tray's library, which is still on zbus 5, and go from this list when it moves on.
-ignore = ["RUSTSEC-2026-0370", "RUSTSEC-2026-0371", "RUSTSEC-2026-0372"]
+#
+# RUSTSEC-2026-0724 is a real flaw: one message with an unknown header field ends a program's
+# connection to D-Bus. zbus 6.9 has the cure, and Cargo.lock has it where zbus 6 is used. zbus 5
+# gets none, and GPUI, ksni and our own D-Bus code are still on it. Others on the PC can use it on
+# the system bus only, where the app listens for sleep: it would no longer pause machines before
+# the PC sleeps. It goes from this list when nothing here needs zbus 5 any more.
+ignore = ["RUSTSEC-2026-0370", "RUSTSEC-2026-0371", "RUSTSEC-2026-0372", "RUSTSEC-2026-0724"]
 
 [licenses]
 version = 2
-# The Linux app's GPUI brought 393 crates of its own (THIRD-PARTY.md lists them by licence), all
+# The Linux app's GPUI brought 395 crates of its own (THIRD-PARTY.md lists them by licence), all
 # within this list; MPL-2.0 is the only file-level copyleft among them, used unchanged.
 allow = [
     "MIT",
