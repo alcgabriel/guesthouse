@@ -12,6 +12,8 @@
 #    UMD_NOTE records the caller's own process id.
 #
 # 4. Shared heaps respect alignment, retirement, pressure and pool limits.
+#    Of the placed buffers at one address, the one that holds the whole range
+#    is found.
 #
 # 5. A Direct3D 12 command allocator's GPU heap grows, and running out of
 #    memory fails the list without writing over recorded commands.
@@ -74,7 +76,7 @@ cc -std=c17 -Wall -Wextra -Werror -I "$work" "$root/tests/windows-pvg/shared-hea
 sources=$(find "$drv/ruxnwddm" "$drv/dxmt-win" -name '*.c' -o -name '*.cpp' | sort)
 
 mkdir "$work/stubs"
-headers=$(find "$drv/ruxnwddm" "$drv/dxmt-win" -name '*.h' | sort)
+headers=$(find "$drv/ruxnwddm" "$drv/dxmt-win" -name '*.h' -o -name '*.hpp' | sort)
 # shellcheck disable=SC2086
 grep -h '^[[:space:]]*#[[:space:]]*include' $sources $headers |
 	sed 's/^[^<"]*[<"]\([^>"]*\)[>"].*/\1/' | sort -u | while read -r header; do
@@ -147,6 +149,9 @@ mkdir -p "$work/dxmt"
 c++ -std=c++20 -g -O1 -fsanitize=address,undefined -Wall -Wextra -Werror -I "$work/dxmt/src/d3d12" \
 	"$root/tests/windows-pvg/gpu-heap.cpp" -o "$work/gpu-heap"
 "$work/gpu-heap"
+
+c++ -std=c++17 -Wall -Wextra -Werror "$drv/dxmt-win/tests/buffer_ranges_test.cpp" -o "$work/buffer-ranges"
+"$work/buffer-ranges"
 
 [ "$fail" = 0 ] && echo "ok"
 exit "$fail"
