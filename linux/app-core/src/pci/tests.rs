@@ -338,11 +338,37 @@ fn setup_command_binds_group_grants_owner_only_and_raises_memlock() {
     assert!(cmd.contains("/sys/bus/pci/devices/0000:31:00.3/driver_override"), "{cmd}");
     assert!(cmd.contains("/sys/bus/pci/devices/0000:31:00.4/driver_override"), "{cmd}");
     assert!(cmd.contains(&format!("OWNER=\"{uid}\", MODE=\"0600\"")), "{cmd}");
-    assert!(cmd.contains("SUBSYSTEM==\"iommu\", KERNEL==\"iommu\""), "{cmd}");
+    assert!(cmd.contains("SUBSYSTEM==\"misc\", KERNEL==\"iommu\""), "{cmd}");
     assert!(cmd.contains("SUBSYSTEM==\"vfio-dev\", KERNELS==\"0000:31:00.3\""), "{cmd}");
-    assert!(cmd.contains("/etc/udev/rules.d/70-guesthouse-vfio-0000-31-00-3.rules"), "{cmd}");
+    assert!(
+        cmd.contains("ACTION==\"add\", SUBSYSTEM==\"pci\", KERNEL==\"0000:31:00.3\", DRIVER!=\"vfio-pci\""),
+        "{cmd}"
+    );
+    assert!(
+        cmd.contains("ACTION==\"add\", SUBSYSTEM==\"pci\", KERNEL==\"0000:31:00.4\", DRIVER!=\"vfio-pci\""),
+        "{cmd}"
+    );
+    assert!(
+        cmd.contains("cat <<'EOF' | sudo tee /etc/udev/rules.d/70-guesthouse-vfio-0000-31-00-3.rules"),
+        "{cmd}"
+    );
+    assert!(cmd.contains("sudo udevadm trigger --subsystem-match=misc --sysname-match=iommu"), "{cmd}");
+    assert!(cmd.contains("sudo udevadm trigger --subsystem-match=vfio-dev"), "{cmd}");
+    assert!(cmd.contains("/etc/modules-load.d/70-guesthouse-vfio.conf"), "{cmd}");
     assert!(cmd.contains("70-guesthouse-memlock.conf"), "{cmd}");
     assert!(cmd.contains("memlock unlimited"), "{cmd}");
+
+    let mut child = Command::new("sh")
+        .arg("-n")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child.stdin.take().unwrap().write_all(cmd.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "sh -n failed: {}\n{cmd}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[test]

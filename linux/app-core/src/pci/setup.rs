@@ -5,6 +5,7 @@ use crate::context::Context;
 use crate::usb::owner_only;
 
 const UDEV_RULE_PREFIX: &str = "/etc/udev/rules.d/70-guesthouse-vfio";
+const MODULES_LOAD_FILE: &str = "/etc/modules-load.d/70-guesthouse-vfio.conf";
 const MEMLOCK_LIMIT_FILE: &str = "/etc/security/limits.d/70-guesthouse-memlock.conf";
 
 fn udev_rule_file(bdf: &str) -> String {
@@ -42,14 +43,27 @@ pub fn access_command(info: &PciGroupInfo) -> String {
         lines.push(format!("echo '{bdf}' | sudo tee /sys/bus/pci/drivers_probe > /dev/null"));
     }
 
-    let mut rules = vec![format!("SUBSYSTEM==\"iommu\", KERNEL==\"iommu\", {owner}")];
+    lines
+        .push(format!("printf '%s\\n' '{VFIO_DRIVER}' 'iommufd' | sudo tee {MODULES_LOAD_FILE} > /dev/null"));
+
+    let mut rules = vec![format!("SUBSYSTEM==\"misc\", KERNEL==\"iommu\", {owner}")];
+    for bdf in &bdfs {
+        rules.push(format!(
+            "ACTION==\"add\", SUBSYSTEM==\"pci\", KERNEL==\"{bdf}\", DRIVER!=\"{VFIO_DRIVER}\", \
+             RUN+=\"/bin/sh -c 'if [ -e /sys/bus/pci/devices/%k/driver/unbind ]; then \
+             echo %k > /sys/bus/pci/devices/%k/driver/unbind; fi; \
+             echo {VFIO_DRIVER} > /sys/bus/pci/devices/%k/driver_override; \
+             echo %k > /sys/bus/pci/drivers_probe'\""
+        ));
+    }
     for bdf in &bdfs {
         rules.push(format!("SUBSYSTEM==\"vfio-dev\", KERNELS==\"{bdf}\", {owner}"));
     }
     let rules_body = rules.join("\n");
-    lines.push(format!("printf '%s\\n' '{rules_body}' | sudo tee {rule_file} > /dev/null"));
+    lines.push(format!("cat <<'EOF' | sudo tee {rule_file} > /dev/null\n{rules_body}\nEOF"));
     lines.push("sudo udevadm control --reload".to_owned());
-    lines.push("sudo udevadm trigger --subsystem-match=iommu --subsystem-match=vfio-dev".to_owned());
+    lines.push("sudo udevadm trigger --subsystem-match=misc --sysname-match=iommu".to_owned());
+    lines.push("sudo udevadm trigger --subsystem-match=vfio-dev".to_owned());
     lines.push(format!(
         "printf '%s soft memlock unlimited\\n%s hard memlock unlimited\\n' \"$(id -un)\" \"$(id -un)\" \
          | sudo tee {MEMLOCK_LIMIT_FILE} > /dev/null"
