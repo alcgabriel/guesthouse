@@ -68,15 +68,22 @@ fn is_unit_exists(error: &zbus::Error) -> bool {
     matches!(error, zbus::Error::MethodError(name, _, _) if name.as_str() == UNIT_EXISTS)
 }
 
-pub(super) fn transient_scope_properties(pid: u32) -> Vec<(&'static str, Value<'static>)> {
+pub(super) fn transient_scope_properties(
+    pid: u32,
+    before: Option<&str>,
+) -> Vec<(&'static str, Value<'static>)> {
     // Leave `Slice` unset so systemd uses the user manager's default slice (app.slice on current
     // systemd, -.slice on older versions) instead of creating a nested user.slice. `Delegate=true`
     // is required by systemd for `AttachProcessesToUnit` to move later tasks into the scope.
-    vec![
+    let mut properties = vec![
         ("PIDs", Value::from(vec![pid])),
         ("Delegate", Value::from(true)),
         ("TimeoutStopUSec", Value::from(STOP_USEC)),
-    ]
+    ];
+    // Units stop in the reverse of the order they start in, so the starter's `ExecStop=` is done
+    // before systemd ends the VM.
+    properties.extend(before.map(|unit| ("Before", Value::from(vec![unit.to_owned()]))));
+    properties
 }
 
 impl SystemdBackend for SessionSystemd {
@@ -97,8 +104,8 @@ impl SystemdBackend for SessionSystemd {
         Ok(UnitState::Present { path, active_state })
     }
 
-    fn start_transient_scope(&self, unit: &str, pid: u32) -> Result<(), StartError> {
-        let properties = transient_scope_properties(pid);
+    fn start_transient_scope(&self, unit: &str, pid: u32, before: Option<&str>) -> Result<(), StartError> {
+        let properties = transient_scope_properties(pid, before);
         let aux: Vec<(&str, Vec<(&str, Value<'_>)>)> = Vec::new();
         let manager = self.manager().map_err(StartError::Other)?;
         match manager.call_method("StartTransientUnit", &(unit, "fail", properties, aux)) {

@@ -3,6 +3,11 @@
 //! [`crate::tasks::launch`]. The task waits for its record before starting the daemon, QEMU and
 //! helpers, so those children inherit the scope and stay in it after the task ends. Without systemd
 //! on the session bus, launch proceeds as usual.
+//!
+//! systemd stops every unit at once when the PC shuts down, and a scope's stop ends its VM on the
+//! spot. A service that starts a machine and shuts it down in its `ExecStop=` has to be done first, so
+//! the scope is ordered before it. What a system service starts stays in that service, as no unit of
+//! the user's can be ordered against it.
 
 mod dbus;
 
@@ -96,7 +101,8 @@ pub(super) enum StartError {
 
 pub(super) trait SystemdBackend {
     fn unit_state(&self, unit: &str) -> Result<UnitState, String>;
-    fn start_transient_scope(&self, unit: &str, pid: u32) -> Result<(), StartError>;
+    /// `before` is the unit that is to be stopped before this one.
+    fn start_transient_scope(&self, unit: &str, pid: u32, before: Option<&str>) -> Result<(), StartError>;
     fn attach_process(&self, unit: &str, pid: u32) -> Result<(), AttachError>;
     fn control_group(&self, unit_path: &str) -> Result<String, String>;
     fn reset_failed(&self, unit: &str);
@@ -107,7 +113,17 @@ struct Placement<'a> {
     backend: &'a dyn SystemdBackend,
     cgroup_roots: &'a [&'a Path],
     unit: String,
+    starter: Option<String>,
     child: Seen,
+}
+
+/// Where a task was started, before it's moved.
+#[derive(Debug, PartialEq, Eq)]
+enum StartedIn {
+    SystemService,
+    /// A service or scope of the user's own systemd.
+    UserUnit(String),
+    Elsewhere,
 }
 
 enum TeardownResult {
@@ -125,7 +141,42 @@ fn place_with(
     machine_id: &str,
 ) -> Result<(), String> {
     let Some(child) = Seen::now(context, pid) else { return Ok(()) };
-    Placement { context, backend, cgroup_roots, unit: unit_name(machine_id), child }.run()
+    let starter = match started_in(context, pid) {
+        StartedIn::SystemService => return Ok(()),
+        StartedIn::UserUnit(unit) => Some(unit),
+        StartedIn::Elsewhere => None,
+    };
+    Placement { context, backend, cgroup_roots, unit: unit_name(machine_id), starter, child }.run()
+}
+
+fn started_in(context: &Context, pid: u32) -> StartedIn {
+    let path = context.processes.join(pid.to_string()).join("cgroup");
+    let Ok(text) = fs::read_to_string(path) else { return StartedIn::Elsewhere };
+    text.lines()
+        .filter_map(|line| line.splitn(3, ':').nth(2))
+        .map(unit_of_group)
+        .find(|found| *found != StartedIn::Elsewhere)
+        .unwrap_or(StartedIn::Elsewhere)
+}
+
+fn unit_of_group(group: &str) -> StartedIn {
+    let mut parts = group.split('/').filter(|part| !part.is_empty());
+    if group.starts_with("/system.slice/") {
+        let service = parts.any(|part| part.ends_with(".service"));
+        return if service { StartedIn::SystemService } else { StartedIn::Elsewhere };
+    }
+    if !parts.any(|part| part.starts_with("user@") && part.ends_with(".service")) {
+        return StartedIn::Elsewhere;
+    }
+    // systemd puts a `_` before a name the kernel could take for a file of its own.
+    match parts.find(|part| part.ends_with(".service") || part.ends_with(".scope")) {
+        // A machine's own scope, or another's: two of them ordered both ways would be a cycle.
+        Some(unit) if unit.starts_with("guesthouse-") && unit.ends_with(".scope") => StartedIn::Elsewhere,
+        // The user's systemd itself.
+        Some("init.scope") => StartedIn::Elsewhere,
+        Some(unit) => StartedIn::UserUnit(unit.strip_prefix('_').unwrap_or(unit).to_owned()),
+        None => StartedIn::Elsewhere,
+    }
 }
 
 impl Placement<'_> {
@@ -191,7 +242,7 @@ impl Placement<'_> {
     }
 
     fn start_and_wait(&self, allow_retry: bool) -> Result<(), String> {
-        match self.backend.start_transient_scope(&self.unit, self.child.pid) {
+        match self.backend.start_transient_scope(&self.unit, self.child.pid, self.starter.as_deref()) {
             Ok(()) => self.wait_inside(),
             Err(StartError::UnitExists) if allow_retry => {
                 if !self.alive() {
