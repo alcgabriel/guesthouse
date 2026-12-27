@@ -74,6 +74,9 @@ fi
 	}
 )
 
+# The limits its 24-texture-limits.diff checks.
+cp "$src/pvg_texture_limits.hpp" "$out/src/src/d3d12/"
+
 # Source overlays for the native Windows sharing path in the patched DXMT.
 cp "$src"/pvg_shared_*.hpp "$src/../ruxnwddm/ruxnwddm_umd.h" "$out/src/src/d3d11/"
 

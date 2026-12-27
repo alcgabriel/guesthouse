@@ -1,0 +1,104 @@
+diff --git a/src/d3d12/d3d12_buffer.cpp b/src/d3d12/d3d12_buffer.cpp
+index a9646db..d5078a4 100644
+--- a/src/d3d12/d3d12_buffer.cpp
++++ b/src/d3d12/d3d12_buffer.cpp
+@@ -20,6 +20,7 @@
+ #include "d3d12_pageable.hpp"
+ #include "com/com_pointer.hpp"
+ #include "dxmt_format.hpp"
++#include "pvg_texture_limits.hpp"
+
+ namespace dxmt {
+
+@@ -54,9 +55,12 @@ public:
+     if (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+       return E_INVALIDARG;
+
++    if (!BufferInLimits(desc_.Width))
++      return E_INVALIDARG;
++
+     if (pHeap) {
+       auto size_and_align = device_->GetMTLDevice().heapBufferSizeAndAlign(desc_.Width, {});
+-      if (size_and_align.size + Offset > pHeap->GetDesc().SizeInBytes)
++      if (!FitsHeap(size_and_align.size, Offset, pHeap->GetDesc().SizeInBytes))
+         return E_INVALIDARG;
+     }
+
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index d24f92f..6c8265d 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -24,6 +24,7 @@
+ #include "dxgi_interfaces.h"
+ #include "dxmt_format.hpp"
+ #include "log/log.hpp"
++#include "pvg_texture_limits.hpp"
+ #include <map>
+ #include "d3d10_1.h"
+ #include "d3d11_4.h"
+@@ -1287,6 +1288,8 @@ public:
+           DEBUG("GetResourceAllocationInfo: invalid alignment ", desc->Alignment, " for buffer resource.\n");
+           goto invalid;
+         }
++        if (!BufferInLimits(desc->Width))
++          goto invalid;
+         resource_info.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+         auto size_and_align = GetMTLDevice().heapBufferSizeAndAlign(desc->Width, {});
+         resource_info.SizeInBytes = size_and_align.size;
+@@ -1297,6 +1300,8 @@ public:
+           goto invalid;
+         }
+         auto size_and_align = GetMTLDevice().heapTextureSizeAndAlign(texture_info);
++        if (size_and_align.size == ~(uint64_t)0)
++          goto invalid;
+         resource_info.SizeInBytes = size_and_align.size;
+         resource_info.Alignment = size_and_align.align;
+         auto requested_alignment = desc->Alignment              ? desc->Alignment
+diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
+index bce88b9..510da38 100644
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -20,6 +20,7 @@
+ #include "d3d12_pageable.hpp"
+ #include "dxmt_format.hpp"
+ #include "com/com_pointer.hpp"
++#include "pvg_texture_limits.hpp"
+
+ namespace dxmt {
+
+@@ -32,6 +33,10 @@ PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_
+
+   InfoOut.pixel_format = Format.PixelFormat;
+
++  if (!TextureInLimits(Desc.Dimension - D3D12_RESOURCE_DIMENSION_BUFFER, Desc.Width, Desc.Height, Desc.DepthOrArraySize,
++                       Desc.SampleDesc.Count))
++    return E_INVALIDARG;
++
+   if (Desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+     switch (Format.PixelFormat) {
+     case WMTPixelFormatR32Uint:
+@@ -213,7 +218,7 @@ public:
+
+     if (pHeap) {
+       auto size_and_align = device_->GetMTLDevice().heapTextureSizeAndAlign(texture_info);
+-      if (size_and_align.size + HeapOffset > pHeap->GetDesc().SizeInBytes)
++      if (!FitsHeap(size_and_align.size, HeapOffset, pHeap->GetDesc().SizeInBytes))
+         return E_INVALIDARG;
+     }
+
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 244c06c..651889c 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -2188,9 +2188,9 @@ STATIC_ASSERT(sizeof(WMTHeapInfo) == 24);
+ WINEMETAL_API obj_handle_t MTLDevice_newHeap(obj_handle_t device, const struct WMTHeapInfo *info);
+
+ struct WMTSizeAndAlign {
+-  // 32-bit is sufficient
+-  uint32_t size;
++  uint64_t size; // all ones: no such texture
+   uint32_t align;
++  uint32_t reserved;
+ };
+
+ WINEMETAL_API struct WMTSizeAndAlign

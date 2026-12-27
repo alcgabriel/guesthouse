@@ -311,16 +311,16 @@ static bool alloc_private_aligned(uint64_t size, uint64_t align, uint32_t *heap_
 struct WMTSizeAndAlign wm_kosm_heap_buf_size_align(uint64_t length, enum WMTResourceOptions options)
 {
 	struct WMTSizeAndAlign sa;
-	uint64_t aligned = align_up(length ? length : 256, 256);
 
-	sa.size = aligned > 0xffffffffULL ? 0xffffffffu : (uint32_t)aligned;
+	sa.size = length > WM_MOST_BYTES ? WM_TEX_NONE : align_up(length ? length : 256, 256);
 	sa.align = (options & WMTResourceRuxnGpuAddress64K) ? 65536u : 4096u;
+	sa.reserved = 0;
 	return sa;
 }
 
 struct WMTSizeAndAlign wm_kosm_heap_tex_size_align(struct WMTTextureInfo *info)
 {
-	struct WMTSizeAndAlign sa = { 65536u, 65536u };
+	struct WMTSizeAndAlign sa = { .size = 65536u, .align = 65536u };
 
 	if (!info)
 		return sa;
@@ -344,9 +344,7 @@ struct WMTSizeAndAlign wm_kosm_heap_tex_size_align(struct WMTTextureInfo *info)
 	// and 64 KiB to spare, as the rule is measured on the M6 only.
 	uint64_t bytes = wm_tex_bytes(&shape, true);
 
-	uint64_t total = bytes == WM_TEX_NONE ? bytes : align_up(bytes + 65536u, 65536u);
-
-	sa.size = total > 0xffffffffULL ? 0xffffffffu : (uint32_t)total;
+	sa.size = bytes == WM_TEX_NONE ? bytes : align_up(bytes + 65536u, 65536u);
 	return sa;
 }
 
@@ -359,6 +357,8 @@ obj_handle_t wm_kosm_new_heap(const struct WMTHeapInfo *info)
 	obj_handle_t h;
 	struct wm_kosm_obj *k;
 
+	if (size > WM_MOST_BYTES)
+		return 0;
 	if (is_priv) {
 		uint64_t req_align = size >= (4ull << 20) ? (4ull << 20) : (64ull << 10);
 		uint32_t hid = 0;
