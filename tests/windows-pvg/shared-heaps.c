@@ -228,6 +228,10 @@ static void check_lifetime(void)
 	assert(b.gpu_address == K(h).gpu_address + offset);
 	assert(!wm_kosm_heap_new_buffer(h, &b, offset + 1));
 	assert(!wm_kosm_heap_new_buffer(h, &b, UINT64_MAX));
+	// A place in a heap is 32 bits wide: nothing may end beyond 4 GiB.
+	K(h).size = 5ull << 30;
+	assert(!wm_kosm_heap_new_buffer(h, &b, 1ull << 32) && !wm_kosm_heap_new_buffer(h, &b, (1ull << 32) - b.length + 256));
+	K(h).size = 8 * M;
 	struct kosm_ref ref;
 	uint64_t gpu, remaining;
 	assert(wm_kosm_buf_info(child, 512, &ref, &gpu, &remaining, NULL));

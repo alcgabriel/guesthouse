@@ -25,6 +25,9 @@
 # 8. Decoder jobs come back in order, and one that fails takes the pictures
 #    after it along.
 #
+# 9. A texture in a heap is reported as large as Metal makes it, and one that
+#    cannot be has no size.
+#
 # Usage: check-driver-sources.sh
 set -eu
 
@@ -46,6 +49,10 @@ cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/video-queue.c" -o "$w
 "$work/video-queue"
 cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/video-colorspace.c" -lm -o "$work/video-colorspace"
 "$work/video-colorspace"
+cc -std=c11 -Wall -Wextra -Werror "$drv/dxmt-win/tests/tex_size_test.c" -o "$work/tex-size"
+"$work/tex-size" "$drv/dxmt-win/tests/tex_sizes_m6.txt"
+c++ -std=c++17 -Wall -Wextra -Werror "$drv/dxmt-win/tests/texture_limits_test.cpp" -o "$work/texture-limits"
+"$work/texture-limits"
 
 # Exercise the driver's actual allocator, object lifetime and buffer offsets.
 # Omit Windows-only dependencies and supply the platform calls in shared-heaps.c.
@@ -59,7 +66,7 @@ sed -n '/^enum wm_kosm_subkind {/,/^};/p; /^struct wm_kosm_slab;$/p; /^struct wm
 		/^uint64_t wm_kosm_last_commit(/,/^uint32_t wm_kosm_vs_table(/ { /^uint32_t wm_kosm_vs_table(/!p; }' "$wm/wm_kosm.c"
 	cat "$wm/wm_kosm_slabs.inc"
 	cat "$wm/wm_kosm_placed.inc"
-	sed -n '/^static ULONG64 align_up(/,/^}/p' "$wm/wm_kosm_res.c"
+	sed -n '/^#define WM_MOST_BYTES/p; /^static ULONG64 align_up(/,/^}/p' "$wm/wm_kosm_res.c"
 	sed -n '/^obj_handle_t wm_kosm_new_heap(/,/^}/p
 		/^obj_handle_t wm_kosm_heap_new_buffer(/,/^}/p' "$wm/wm_kosm_heaps.inc"
 	sed -n '/^obj_handle_t wm_kosm_destroy_object(/,/^}/p' "$wm/wm_kosm_state.c"
@@ -74,7 +81,7 @@ cc -std=c17 -Wall -Wextra -Werror -I "$work" "$root/tests/windows-pvg/shared-hea
 sources=$(find "$drv/ruxnwddm" "$drv/dxmt-win" -name '*.c' -o -name '*.cpp' | sort)
 
 mkdir "$work/stubs"
-headers=$(find "$drv/ruxnwddm" "$drv/dxmt-win" -name '*.h' | sort)
+headers=$(find "$drv/ruxnwddm" "$drv/dxmt-win" -name '*.h' -o -name '*.hpp' | sort)
 # shellcheck disable=SC2086
 grep -h '^[[:space:]]*#[[:space:]]*include' $sources $headers |
 	sed 's/^[^<"]*[<"]\([^>"]*\)[>"].*/\1/' | sort -u | while read -r header; do
