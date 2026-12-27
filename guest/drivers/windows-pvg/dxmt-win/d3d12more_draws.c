@@ -19,6 +19,10 @@
 //                 after its quad: in column block p rows 0..p-1 red, 96
 //   gsbig         gssprite with 60000 points (about 5 MiB of scratch, more
 //                 than the 4 MiB GPU heap): still the quarter, 64
+//   indexalias    two placed buffers that begin at one address, 1 MiB and
+//                 64 KiB: draws with indices from one of them, with the
+//                 other alive and after it is released, and with a view
+//                 longer than both: 256 pixels red
 
 #include "d3d12more.h"
 #include "sm6/sm6_draws.h"
@@ -524,6 +528,124 @@ static int test_gs_compute(struct ctx *c, ID3D12RootSignature *rs, int rows, UIN
 	return inside != want || outside;
 }
 
+#define LARGE_BUFFER (1024 * 1024)
+#define SMALL_BUFFER (64 * 1024)
+
+// Draws both halves of the target with six indices near the end of buf[used].
+static int draw_alias(struct ctx *c, ID3D12RootSignature *rs, ID3D12PipelineState *pso, ID3D12Resource *buf[2],
+		      const UINT size[2], UINT used, UINT view_bytes, BOOL release, UINT *red)
+{
+	static const UINT16 indices[6] = { 0, 1, 2, 3, 4, 5 };
+	const D3D12_RESOURCE_BARRIER activate = { .Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+						  .Aliasing.pResourceAfter = buf[used] };
+	const D3D12_INDEX_BUFFER_VIEW view = { ID3D12Resource_GetGPUVirtualAddress(buf[used]), view_bytes,
+					       DXGI_FORMAT_R16_UINT };
+	const UINT at = size[used] - 256;
+	D3D12_DESCRIPTOR_HEAP_DESC hd = { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, 0, 0 };
+	const float black[4] = { 0, 0, 0, 1 };
+	ID3D12DescriptorHeap *heap;
+	ID3D12Resource *rt, *rb, *src;
+	ID3D12CommandAllocator *alloc[2];
+	ID3D12GraphicsCommandList *cl[2];
+	D3D12_CPU_DESCRIPTOR_HANDLE rtv;
+	BYTE pixels[SLICE_PITCH];
+
+	CHECK("RTV heap", ID3D12Device_CreateDescriptorHeap(c->dev, &hd, &IID_ID3D12DescriptorHeap, (void **)&heap));
+	if (texture(c, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1, DXGI_FORMAT_R8G8B8A8_UNORM,
+		    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, &rt) ||
+	    util_buffer(c, &util_readback_heap, SLICE_PITCH, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
+			&rb) ||
+	    upload(c, indices, sizeof(indices), &src) ||
+	    util_list(c, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc[0], &cl[0]) ||
+	    util_list(c, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc[1], &cl[1]))
+		return 1;
+	ID3D12GraphicsCommandList_ResourceBarrier(cl[0], 1, &activate);
+	ID3D12GraphicsCommandList_CopyBufferRegion(cl[0], buf[used], at, src, 0, sizeof(indices));
+	if (util_run(c, cl[0]))
+		return 1;
+	// The GPU is done with both, and the heap keeps the memory.
+	if (release) {
+		ID3D12Resource_Release(buf[!used]);
+		buf[!used] = NULL;
+	}
+
+	rtv = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(heap);
+	ID3D12Device_CreateRenderTargetView(c->dev, rt, NULL, rtv);
+	ID3D12GraphicsCommandList_SetPipelineState(cl[1], pso);
+	ID3D12GraphicsCommandList_SetGraphicsRootSignature(cl[1], rs);
+	ID3D12GraphicsCommandList_RSSetViewports(cl[1], 1, &whole_vp);
+	ID3D12GraphicsCommandList_RSSetScissorRects(cl[1], 1, &whole_sc);
+	ID3D12GraphicsCommandList_OMSetRenderTargets(cl[1], 1, &rtv, FALSE, NULL);
+	ID3D12GraphicsCommandList_ClearRenderTargetView(cl[1], rtv, black, 0, NULL);
+	ID3D12GraphicsCommandList_IASetPrimitiveTopology(cl[1], D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ID3D12GraphicsCommandList_IASetIndexBuffer(cl[1], &view);
+	ID3D12GraphicsCommandList_DrawIndexedInstanced(cl[1], 6, 2, at / sizeof(indices[0]), 0, 0);
+	util_transition(cl[1], rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+	copy_out(cl[1], rt, 0, rb, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+	if (util_run(c, cl[1]) || map_read(rb, pixels, sizeof(pixels)))
+		return 1;
+	*red = count_pixels(pixels, 0xff0000ffu);
+	for (UINT i = 0; i < 2; i++) {
+		ID3D12GraphicsCommandList_Release(cl[i]);
+		ID3D12CommandAllocator_Release(alloc[i]);
+	}
+	ID3D12Resource_Release(src);
+	ID3D12Resource_Release(rb);
+	ID3D12Resource_Release(rt);
+	ID3D12DescriptorHeap_Release(heap);
+	return 0;
+}
+
+static int test_index_alias(struct ctx *c, ID3D12RootSignature *rs)
+{
+	static const UINT size[2] = { LARGE_BUFFER, SMALL_BUFFER };
+	static const char *const name[2] = { "1 MiB", "64 KiB" };
+	const D3D12_HEAP_DESC hd = { LARGE_BUFFER, util_default_heap, 0, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS };
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC pd;
+	ID3D12PipelineState *pso;
+	int failed = 0;
+
+	pipeline_base(&pd, rs);
+	pd.VS = (D3D12_SHADER_BYTECODE)CODE(sm6_draws_vs_half);
+	pd.PS = (D3D12_SHADER_BYTECODE)CODE(sm6_draws_ps_red);
+	CHECK("index alias PSO", ID3D12Device_CreateGraphicsPipelineState(c->dev, &pd, &IID_ID3D12PipelineState,
+									  (void **)&pso));
+	for (UINT i = 0; i < 10; i++) {
+		const BOOL longer = i >= 8, release = !longer && i >> 2;
+		const UINT first = i & 1, used = longer ? 0 : i >> 1 & 1;
+		ID3D12Resource *buf[2] = { NULL, NULL };
+		ID3D12Heap *heap;
+		UINT red = 0;
+
+		CHECK("index alias heap", ID3D12Device_CreateHeap(c->dev, &hd, &IID_ID3D12Heap, (void **)&heap));
+		for (UINT k = 0; k < 2; k++) {
+			const UINT n = k ^ first;
+			D3D12_RESOURCE_DESC rd;
+
+			util_buffer_desc(&rd, size[n], D3D12_RESOURCE_FLAG_NONE);
+			CHECK("index alias buffer",
+			      ID3D12Device_CreatePlacedResource(c->dev, heap, 0, &rd, D3D12_RESOURCE_STATE_COMMON, NULL,
+								&IID_ID3D12Resource, (void **)&buf[n]));
+		}
+		if (ID3D12Resource_GetGPUVirtualAddress(buf[0]) != ID3D12Resource_GetGPUVirtualAddress(buf[1])) {
+			printf("index alias: the two buffers do not begin at one address\n");
+			return 1;
+		}
+		if (draw_alias(c, rs, pso, buf, size, used, longer ? 2 * LARGE_BUFFER : size[used], release, &red))
+			return 1;
+		printf("index alias: %s made first, %s %s, indices from %s%s: %u of %u pixels red\n",
+		       name[first], name[!used], release ? "released" : "alive", name[used],
+		       longer ? " by a view of 2 MiB" : "", red, SIDE * SIDE);
+		failed += red != SIDE * SIDE;
+		for (UINT n = 0; n < 2; n++)
+			if (buf[n])
+				ID3D12Resource_Release(buf[n]);
+		ID3D12Heap_Release(heap);
+	}
+	ID3D12PipelineState_Release(pso);
+	return failed != 0;
+}
+
 int test_draws(struct ctx *c, const char *name)
 {
 	ID3D12RootSignature *rs;
@@ -541,6 +663,8 @@ int test_draws(struct ctx *c, const char *name)
 	}
 	if (!strcmp(name, "baseinstance"))
 		return test_base_instance(c, rs);
+	if (!strcmp(name, "indexalias"))
+		return test_index_alias(c, rs);
 	if (!strcmp(name, "gssprite") || !strcmp(name, "gsrows") || !strcmp(name, "gsbig"))
 		return test_gs_compute(c, rs, !strcmp(name, "gsrows"), !strcmp(name, "gsbig") ? 60000 : 1);
 	return test_cube_copy(c, rs);
