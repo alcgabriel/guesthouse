@@ -646,6 +646,14 @@ static BOOL fill_barrier(D3D12_RESOURCE_BARRIER *d, const D3D12DDIARG_RESOURCE_B
 
 		d->Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
 		d->UAV.pResource = r ? r->inner : NULL;
+	} else if (s->Type == D3D12DDI_RESOURCE_BARRIER_TYPE_ALIASING ||
+		   s->Type == D3D12DDI_RESOURCE_BARRIER_TYPE_0022_RANGED) {
+		// Different resources may name the same bytes. Handed on as a
+		// barrier for all of them, it tells DXMT that shaders of this
+		// render pass may have written the arguments of a later
+		// ExecuteIndirect, which then ends the pass first.
+		d->Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+		d->Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
 	} else {
 		return FALSE;
 	}
