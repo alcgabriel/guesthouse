@@ -77,8 +77,9 @@ impl SystemdBackend for FakeSystemd {
         self.states.lock().unwrap().pop_front().unwrap_or_else(|| self.default_state.clone())
     }
 
-    fn start_transient_scope(&self, unit: &str, pid: u32) -> Result<(), StartError> {
-        self.calls.lock().unwrap().push(format!("start:{unit}:{pid}"));
+    fn start_transient_scope(&self, unit: &str, pid: u32, before: Option<&str>) -> Result<(), StartError> {
+        let before = before.map(|starter| format!(":before:{starter}")).unwrap_or_default();
+        self.calls.lock().unwrap().push(format!("start:{unit}:{pid}{before}"));
         let result = self.start_results.lock().unwrap().pop_front().unwrap_or(Ok(()));
         if result.is_ok()
             && let Some(hook) = &self.on_start
@@ -150,13 +151,16 @@ fn unit_name_matches_machine_id() {
 
 #[test]
 fn transient_scope_properties_set_delegate_and_omit_slice() {
-    let props = super::dbus::transient_scope_properties(4242);
+    let props = super::dbus::transient_scope_properties(4242, None);
     let names: Vec<&str> = props.iter().map(|(name, _)| *name).collect();
     assert_eq!(names, vec!["PIDs", "Delegate", "TimeoutStopUSec"]);
     assert!(!names.contains(&"Slice"));
     assert_eq!(props[0].1, zbus::zvariant::Value::from(vec![4242u32]));
     assert_eq!(props[1].1, zbus::zvariant::Value::from(true));
     assert_eq!(props[2].1, zbus::zvariant::Value::from(STOP_USEC));
+
+    let props = super::dbus::transient_scope_properties(4242, Some("win.service"));
+    assert_eq!(props[3], ("Before", zbus::zvariant::Value::from(vec!["win.service".to_owned()])));
 }
 
 #[test]
@@ -210,6 +214,65 @@ fn starts_a_new_scope_when_none_exists() {
     place_with(&context, &backend, &[], 50, "win").unwrap();
     assert_eq!(backend.calls(), vec!["state:guesthouse-win.scope", "start:guesthouse-win.scope:50"]);
     assert_eq!(clock.now(), Duration::ZERO);
+}
+
+/// systemd stops the service first then, so its `ExecStop=` can still ask the guest to shut down.
+#[test]
+fn a_scope_started_from_a_users_service_stops_after_it() {
+    let scratch = Scratch::new();
+    let (context, _clock) = ticking_context(&scratch);
+    live_child(&context, 50);
+    write_cgroup(&context, 50, "0::/user.slice/user-1000.slice/user@1000.service/app.slice/win.service\n");
+
+    let backend = FakeSystemd::new(state("active"))
+        .with_states(vec![UnitState::Missing])
+        .on_start(move_into_scope(&context));
+
+    place_with(&context, &backend, &[], 50, "win").unwrap();
+    assert_eq!(
+        backend.calls(),
+        vec!["state:guesthouse-win.scope", "start:guesthouse-win.scope:50:before:win.service"]
+    );
+}
+
+#[test]
+fn a_task_of_a_system_service_stays_there() {
+    let scratch = Scratch::new();
+    let (context, _clock) = ticking_context(&scratch);
+    live_child(&context, 50);
+    write_cgroup(&context, 50, "0::/system.slice/win.service\n");
+
+    let backend = FakeSystemd::new(UnitState::Missing);
+    place_with(&context, &backend, &[], 50, "win").unwrap();
+    assert_eq!(backend.calls(), Vec::<String>::new());
+}
+
+#[test]
+fn the_starter_is_read_from_the_cgroup() {
+    let user = "/user.slice/user-1000.slice/user@1000.service";
+    let unit = |name: &str| StartedIn::UserUnit(name.to_owned());
+    for (group, expected) in [
+        (format!("{user}/app.slice/app-guesthouse@1f.service"), unit("app-guesthouse@1f.service")),
+        (format!("{user}/app.slice/app-gnome-guesthouse-42.scope"), unit("app-gnome-guesthouse-42.scope")),
+        (format!("{user}/app.slice/win.service/inner"), unit("win.service")),
+        (format!("{user}/app.slice/_cgroup.win.service"), unit("cgroup.win.service")),
+        (format!("{user}/app.slice/guesthouse-win.scope"), StartedIn::Elsewhere),
+        (format!("{user}/init.scope"), StartedIn::Elsewhere),
+        (user.to_owned(), StartedIn::Elsewhere),
+        ("/user.slice/user-1000.slice/session-3.scope".to_owned(), StartedIn::Elsewhere),
+        ("/system.slice/system-guesthouse.slice/guesthouse@win.service".to_owned(), StartedIn::SystemService),
+        ("/system.slice".to_owned(), StartedIn::Elsewhere),
+        ("/".to_owned(), StartedIn::Elsewhere),
+    ] {
+        assert_eq!(unit_of_group(&group), expected, "{group}");
+    }
+
+    // With cgroup v1 beside it, systemd's own line counts, wherever it is.
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    write_cgroup(&context, 50, &format!("3:cpu:/\n1:name=systemd:{user}/app.slice/win.service\n0::/\n"));
+    assert_eq!(started_in(&context, 50), unit("win.service"));
+    assert_eq!(started_in(&context, 51), StartedIn::Elsewhere);
 }
 
 #[test]
@@ -436,7 +499,12 @@ fn child_exiting_during_deactivating_wait_stops_waiting_at_once() {
             }
             Ok(state("deactivating"))
         }
-        fn start_transient_scope(&self, _unit: &str, _pid: u32) -> Result<(), StartError> {
+        fn start_transient_scope(
+            &self,
+            _unit: &str,
+            _pid: u32,
+            _before: Option<&str>,
+        ) -> Result<(), StartError> {
             panic!("should not start after child exited");
         }
         fn attach_process(&self, _unit: &str, _pid: u32) -> Result<(), AttachError> {
