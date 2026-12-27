@@ -278,6 +278,15 @@ rasterizer through the same check. On Windows 11 build 26100 that one doesn't
 pass: it leaves out triangles smaller than a pixel behind a geometry shader and
 doesn't keep the order of ordered views everywhere.
 
+## Checking typed resource access in shaders
+
+After building airconv for the Mac, this translates eight small shaders and looks
+at the result. Six read and write typed buffers whose elements are narrower or
+wider than the shader's own type. Two sample a colour texture and a shadow map
+from the same range of descriptors.
+
+    python3 dxmt-win/tests/check-typed.py ROOT OUT
+
 ## Checking D3D12 logic operations
 
 Build DXMT and winemetal together when changing the pipeline interface.

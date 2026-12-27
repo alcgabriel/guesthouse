@@ -1,0 +1,85 @@
+diff --git a/src/airconv/nt/dxil_converter_base.cpp b/src/airconv/nt/dxil_converter_base.cpp
+index 0d4a3e0..9dfb020 100644
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -765,6 +765,24 @@ Converter::BitcastIfNeeded(Value *Value, Type *Type) {
+   return ir.CreateBitCast(Value, Type);
+ }
+
++// A min-precision resource can have half or short samples even when its
++// DXIL operation uses full-width components. Convert before assembling
++// ResRet or a write vector. Bitcasts cannot change the component width.
++static Value *
++typedComponents(IRBuilder<> &ir, Value *V, Type *Element, Texture::SampleType Sample) {
++  auto *Src = V->getType();
++  if (Src->getScalarType() == Element)
++    return V;
++  Type *Dst = Element;
++  if (auto *Vec = dyn_cast<FixedVectorType>(Src))
++    Dst = FixedVectorType::get(Element, Vec->getNumElements());
++  if (Src->isFPOrFPVectorTy() && Dst->isFPOrFPVectorTy())
++    return ir.CreateFPCast(V, Dst);
++  if (Src->isIntOrIntVectorTy() && Dst->isIntOrIntVectorTy())
++    return ir.CreateIntCast(V, Dst, Sample == Texture::sample_short || Sample == Texture::sample_int);
++  return ir.CreateBitCast(V, Dst);
++}
++
+ Value *
+ Converter::BuildResRet(const CallInst &Call, Value *VecOrScalar, Value *Residency) {
+   auto *TyStruct = cast<StructType>(MapType(Call.getType()));
+@@ -1299,7 +1317,7 @@ Converter::EmitBufferStore(CallInst &Call) {
+       auto component = Get(Call.getArgOperand(4 + i));
+       if (!component)
+         return component.takeError();
+-      Value = ir.CreateInsertElement(Value, BitcastIfNeeded(*component, TyElement), (uint64_t)i);
++      Value = ir.CreateInsertElement(Value, typedComponents(ir, *component, TyElement, Texture->SampleType), (uint64_t)i);
+     }
+     auto *Address = *Index;
+     auto *OOB = ir.CreateICmpUGE(Address, ir.CreateTrunc(ir.CreateLShr(Texture->Metadata, 32uLL), air.getIntTy()));
+@@ -1368,6 +1386,7 @@ Converter::EmitBufferLoad(CallInst &Call) {
+         ir.CreateSelect(OOB, llvm::ConstantInt::getAllOnesValue(Address->getType()), Address), nullptr, nullptr,
+         air.getInt(0), Coherent
+     );
++    Value = typedComponents(ir, Value, MapType(Call.getType())->getStructElementType(0), Texture->SampleType);
+     return BuildResRet(Call, Value, Residency);
+   }
+
+@@ -1439,7 +1458,7 @@ Converter::EmitTextureStore(CallInst &Call) {
+     auto Component = Get(Call.getArgOperand(5 + i));
+     if (!Component)
+       return Component.takeError();
+-    Value = ir.CreateInsertElement(Value, BitcastIfNeeded(*Component, TyElement), (uint64_t)i);
++    Value = ir.CreateInsertElement(Value, typedComponents(ir, *Component, TyElement, Texture.sample_type), (uint64_t)i);
+   }
+
+   bool Coherent = Descriptor->GlobalCoherent && SupportsMemoryCoherency();
+@@ -1485,6 +1504,7 @@ Converter::EmitTextureLoad(CallInst &Call) {
+     air.CreateTextureFence(Texture, Descriptor->ResourceHandle);
+   auto [Value, Residency] =
+       air.CreateRead(Texture, Descriptor->ResourceHandle, Position, Slice, SampleIndex, Level, Coherent);
++  Value = typedComponents(ir, Value, MapType(Call.getType())->getStructElementType(0), Texture.sample_type);
+   return BuildResRet(Call, Value, Residency);
+ }
+
+@@ -2191,9 +2211,7 @@ Converter::EmitSample(const CallInst &Call, uint32_t OpId) {
+   }
+   if (!Value)
+     return unsupported("dxil: sampling operation failed");
+-  // Metal depth texture must use float type, resolve potential type mismatch here
+-  if (Call.getType()->getStructElementType(0)->isHalfTy())
+-    Value = air.CreateConvertToHalf(Value);
++  Value = typedComponents(ir, Value, MapType(Call.getType())->getStructElementType(0), Texture.sample_type);
+   return BuildResRet(Call, Value, Residency);
+ }
+
+@@ -2287,9 +2305,7 @@ Converter::EmitGather(const CallInst &Call, uint32_t OpId) {
+   }
+   if (!Value)
+     return unsupported("dxil: gather operation failed");
+-  // Metal depth texture must use float type, resolve potential type mismatch here
+-  if (Call.getType()->getStructElementType(0)->isHalfTy())
+-    Value = air.CreateConvertToHalf(Value);
++  Value = typedComponents(ir, Value, MapType(Call.getType())->getStructElementType(0), Texture.sample_type);
+   return BuildResRet(Call, Value, Residency);
+ }
+

@@ -36,6 +36,7 @@
 
 #define WIN_EXPORT
 #include "airconv_public.h"
+#include "air_compiler.h"
 #include "winemetal_pvg.h"
 
 void wm_aircache_note_store(const char *dir);
@@ -114,9 +115,9 @@ static volatile LONG cache_hits;
 static volatile LONG cache_misses;
 
 #define AIR_CACHE_MAGIC		0x43415852u	// "RXAC"
-// Raise this and the key schema whenever translation changes. Version 5
-// orders Direct3D 12's rasterizer ordered views.
-#define AIR_CACHE_VERSION	6u
+// Raise this when the key or the file's layout changes. A changed airconv has a
+// fingerprint of its own (helpers/compiler_id.py).
+#define AIR_CACHE_VERSION	7u
 #define AIR_CACHE_MAX_BYTES	(64u * 1024u * 1024u)
 
 static void ensure_cache_dir(void)
@@ -554,7 +555,7 @@ static bool hash_compile_key(const char *tag, const struct wm_shader_wrap *s1,
 			     struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *args,
 			     const char *fn, char key_hex[33])
 {
-	static const char schema[] = "ruxn-air-cache-v6";	// with AIR_CACHE_VERSION
+	static const char schema[] = "ruxn-air-cache-" WM_AIR_COMPILER_ID;
 	struct wm_sha256 ctx;
 	uint8_t digest[32];
 	uint32_t fn_len;
@@ -562,6 +563,7 @@ static bool hash_compile_key(const char *tag, const struct wm_shader_wrap *s1,
 
 	sha256_init(&ctx);
 	sha256_update(&ctx, schema, sizeof(schema));
+	HASH_U32(&ctx, AIR_CACHE_VERSION);
 	sha256_update(&ctx, tag, strlen(tag) + 1);
 	sha256_update(&ctx, s1->dxbc_sha, sizeof(s1->dxbc_sha));
 	HASH_U64(&ctx, s1->dxbc_size);
