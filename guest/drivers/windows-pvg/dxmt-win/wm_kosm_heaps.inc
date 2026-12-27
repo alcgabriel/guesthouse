@@ -326,7 +326,12 @@ struct WMTSizeAndAlign wm_kosm_heap_tex_size_align(struct WMTTextureInfo *info)
 		return sa;
 	uint32_t bc = wm_kosm_bc_bytes(info->pixel_format);
 	uint32_t bpp = wm_kosm_bpp(info->pixel_format);
-	bool stencil = wm_base_format(info->pixel_format) == WMTPixelFormatDepth32Float_Stencil8;
+	uint32_t format = wm_base_format(info->pixel_format);
+	bool stencil = format == WMTPixelFormatDepth32Float_Stencil8;
+	bool depth = stencil || format == WMTPixelFormatDepth32Float || format == WMTPixelFormatDepth16Unorm ||
+		     format == WMTPixelFormatStencil8;
+	// One layer of a plain texture is counted as an array of one: on the M1
+	// and M2 its slice is padded too when it has depth and several levels.
 	uint32_t slices = tex_slices_of(info);
 	struct wm_tex_shape shape = {
 		.width = info->width ? info->width : 1,
@@ -339,6 +344,7 @@ struct WMTSizeAndAlign wm_kosm_heap_tex_size_align(struct WMTTextureInfo *info)
 		.block_bytes = bc ? bc : stencil ? 4 : bpp ? bpp : 16,
 		.block_edge = bc ? 4 : 1,
 		.stencil = stencil,
+		.paged = wm_tex_paged(info->usage, depth),
 	};
 	// Compressed whatever the usage says, as other chips decide otherwise,
 	// and 64 KiB to spare, as the rule is measured on the M6 only.

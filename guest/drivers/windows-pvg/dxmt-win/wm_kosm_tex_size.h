@@ -46,7 +46,18 @@ struct wm_tex_shape {
 	uint32_t levels, samples;
 	uint32_t block_bytes, block_edge;	// edge 1, or 4 for BC formats
 	bool stencil;		// a second plane with one byte a texel
+	bool paged;		// every slice on whole pages, see wm_tex_paged
 };
+
+// Mesa's layout.c has a rule for the M1 and M2 that the M6 does not follow: the
+// slices of a texture that shaders write or that is drawn into begin on whole
+// pages, with a single level too. Whether their Metal counts it is not known.
+// Too much costs memory, too little a neighbour, so the caller asks for it.
+// usage is Metal's: 2 for writes of shaders, 4 for a target.
+static inline bool wm_tex_paged(uint32_t usage, bool depth_stencil)
+{
+	return (usage & (2 | 4)) || depth_stencil;
+}
 
 // Bytes of the levels before `level` in one slice, not compressed. Every level
 // is in tiles of one page, as wide as high or twice as wide, until the smaller
@@ -123,7 +134,7 @@ static inline uint64_t wm_tex_plane(const struct wm_tex_shape *s, uint32_t texel
 		h = (h + 1) / 2;
 	}
 	if (s->depth || s->layers)
-		slice = wm_tex_up(slice, levels > 1 && slice > WM_TEX_PAGE ? WM_TEX_PAGE :
+		slice = wm_tex_up(slice, s->paged || (levels > 1 && slice > WM_TEX_PAGE) ? WM_TEX_PAGE :
 					 compressed ? WM_TEX_PACKED : WM_TEX_LINE);
 	return (slice + packed) * slices;
 }

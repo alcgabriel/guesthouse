@@ -81,7 +81,7 @@ cc -std=c17 -Wall -Wextra -Werror -I "$work" "$root/tests/windows-pvg/shared-hea
 sources=$(find "$drv/ruxnwddm" "$drv/dxmt-win" -name '*.c' -o -name '*.cpp' | sort)
 
 mkdir "$work/stubs"
-headers=$(find "$drv/ruxnwddm" "$drv/dxmt-win" -name '*.h' | sort)
+headers=$(find "$drv/ruxnwddm" "$drv/dxmt-win" -name '*.h' -o -name '*.hpp' | sort)
 # shellcheck disable=SC2086
 grep -h '^[[:space:]]*#[[:space:]]*include' $sources $headers |
 	sed 's/^[^<"]*[<"]\([^>"]*\)[>"].*/\1/' | sort -u | while read -r header; do

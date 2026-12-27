@@ -22,10 +22,11 @@ int main(int argc, char **argv)
 	while (fscanf(f, "%u %u %u %u %u %u %u %u %u %llu", &c.type, &c.format, &c.width, &c.height, &c.depth, &c.layers,
 		      &c.levels, &c.samples, &c.usage, &metal) == 10) {
 		struct wm_tex_shape s = tex_shape(&c);
+		struct wm_tex_shape r = tex_reported(&c);
 		unsigned long long here = wm_tex_bytes(&s, tex_compressed(&c));
 
 		cases++;
-		if (here != metal || wm_tex_bytes(&s, true) < metal) {
+		if (here != metal || wm_tex_bytes(&s, true) < metal || wm_tex_bytes(&r, true) < wm_tex_bytes(&s, true)) {
 			if (wrong++ < 10)
 				printf("type %u format %u %ux%ux%u layers %u levels %u samples %u usage %u: Metal %llu, here %llu\n",
 				       c.type, c.format, c.width, c.height, c.depth, c.layers, c.levels, c.samples, c.usage, metal, here);
@@ -33,6 +34,21 @@ int main(int argc, char **argv)
 	}
 	assert(feof(f) && cases > 900);
 	fclose(f);
+	// Written or drawn into, with one level: whole pages a slice, as on the M1
+	// and M2. The M6 answered less, so the plain rule stays the smaller one.
+	struct tex_case array = {.type = 3, .format = 70, .width = 16, .height = 16, .depth = 1, .layers = 16, .levels = 1,
+				 .samples = 1, .usage = 1};
+	struct wm_tex_shape slices = tex_reported(&array);
+
+	assert(wm_tex_bytes(&slices, true) < 16 * 16384);
+	for (uint32_t usage = 3; usage <= 5; usage += 2) {
+		array.usage = usage;
+		slices = tex_reported(&array);
+		assert(wm_tex_bytes(&slices, true) >= 16 * 16384);
+	}
+	array.type = 7, array.depth = 16, array.layers = 1;
+	slices = tex_reported(&array);
+	assert(wm_tex_bytes(&slices, true) >= 16 * 16384);
 	// The largest texture there is must not wrap.
 	struct wm_tex_shape most = {.width = 16384, .height = 16384, .layers = 2048, .levels = 15, .samples = 1,
 				    .block_bytes = 16, .block_edge = 1};

@@ -2,7 +2,8 @@
 // Asks this Mac how many bytes textures take in a heap and compares
 // wm_kosm_tex_size.h. It makes no queue, no heap and no texture. From dxmt-win:
 //   clang -fobjc-arc -O2 -Wall -Wextra -Werror -framework Foundation -framework Metal tests/tex_sizes.m -o /tmp/tex-sizes
-//   /tmp/tex-sizes check   every case, about two million
+//   /tmp/tex-sizes check   every case, about two million. "not Metal's number"
+//                          may differ on another chip, "larger" must be 0
 //   /tmp/tex-sizes table   the lines of tests/tex_sizes_m6.txt
 //
 // The descriptor is the one the helper creates a placed texture with
@@ -37,7 +38,9 @@ static void ask(id<MTLDevice> dev, struct tex_case c)
 		MTLSizeAndAlign real = [dev heapTextureSizeAndAlignWithDescriptor:d];
 		struct wm_tex_shape s = tex_shape(&c);
 		bool differs = wm_tex_bytes(&s, tex_compressed(&c)) != real.size;
-		bool less = wm_tex_bytes(&s, true) < real.size || real.align > WM_TEX_PAGE;
+		struct wm_tex_shape r = tex_reported(&c);
+		// The driver adds 64 KiB. A Mac that needs them is worth knowing.
+		bool less = wm_tex_bytes(&r, true) < real.size || real.align > WM_TEX_PAGE;
 
 		asked++;
 		other += differs;

@@ -36,6 +36,17 @@ static inline struct wm_tex_shape tex_shape(const struct tex_case *c)
 	};
 }
 
+// As wm_kosm_heap_tex_size_align counts it: never less than Metal.
+static inline struct wm_tex_shape tex_reported(const struct tex_case *c)
+{
+	struct wm_tex_shape s = tex_shape(c);
+
+	if (c->type != 7 && !s.layers)
+		s.layers = 1;
+	s.paged = wm_tex_paged(c->usage, tex_depth(c->format));
+	return s;
+}
+
 // Bit 16 of the usage: views with another format.
 static inline bool tex_compressed(const struct tex_case *c)
 {
