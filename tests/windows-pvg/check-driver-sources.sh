@@ -25,6 +25,8 @@
 # 8. Decoder jobs come back in order, and one that fails takes the pictures
 #    after it along.
 #
+# 9. A texture in a heap is reported as large as Metal makes it.
+#
 # Usage: check-driver-sources.sh
 set -eu
 
@@ -46,6 +48,8 @@ cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/video-queue.c" -o "$w
 "$work/video-queue"
 cc -std=c17 -Wall -Wextra -Werror "$root/tests/windows-pvg/video-colorspace.c" -lm -o "$work/video-colorspace"
 "$work/video-colorspace"
+cc -std=c11 -Wall -Wextra -Werror "$drv/dxmt-win/tests/tex_size_test.c" -o "$work/tex-size"
+"$work/tex-size" "$drv/dxmt-win/tests/tex_sizes_m6.txt"
 
 # Exercise the driver's actual allocator, object lifetime and buffer offsets.
 # Omit Windows-only dependencies and supply the platform calls in shared-heaps.c.

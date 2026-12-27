@@ -321,42 +321,32 @@ struct WMTSizeAndAlign wm_kosm_heap_buf_size_align(uint64_t length, enum WMTReso
 struct WMTSizeAndAlign wm_kosm_heap_tex_size_align(struct WMTTextureInfo *info)
 {
 	struct WMTSizeAndAlign sa = { 65536u, 65536u };
-	uint32_t bpp, bc, levels, slices, d, total = 0;
 
 	if (!info)
 		return sa;
-	bc = wm_kosm_bc_bytes(info->pixel_format);
-	bpp = wm_kosm_bpp(info->pixel_format);
-	if (!bc && !bpp)
-		return sa;
-	levels = info->mipmap_level_count ? info->mipmap_level_count : 1;
-	slices = tex_slices_of(info);
-	d = (info->type == WMTTextureType3D && info->depth) ? info->depth : 1;
-	for (uint32_t l = 0; l < levels; l++) {
-		uint32_t lw = (info->width >> l) ? (info->width >> l) : 1;
-		uint32_t lh = (info->height >> l) ? (info->height >> l) : 1;
-		uint32_t ld = (d >> l) ? (d >> l) : 1;
-		uint64_t lbytes;
+	uint32_t bc = wm_kosm_bc_bytes(info->pixel_format);
+	uint32_t bpp = wm_kosm_bpp(info->pixel_format);
+	bool stencil = wm_base_format(info->pixel_format) == WMTPixelFormatDepth32Float_Stencil8;
+	uint32_t slices = tex_slices_of(info);
+	struct wm_tex_shape shape = {
+		.width = info->width ? info->width : 1,
+		.height = info->height ? info->height : 1,
+		.depth = info->type == WMTTextureType3D ? info->depth ? info->depth : 1 : 0,
+		.layers = info->type == WMTTextureType3D ? 0 : slices,
+		.levels = info->mipmap_level_count,
+		.samples = info->sample_count ? info->sample_count : 1,
+		// A format not known here: the largest texel there is.
+		.block_bytes = bc ? bc : stencil ? 4 : bpp ? bpp : 16,
+		.block_edge = bc ? 4 : 1,
+		.stencil = stencil,
+	};
+	// Compressed whatever the usage says, as other chips decide otherwise,
+	// and 64 KiB to spare, as the rule is measured on the M6 only.
+	uint64_t bytes = wm_tex_bytes(&shape, true);
 
-		if (bc) {
-			uint64_t bx = (lw + 3) / 4;
-			uint64_t by = (lh + 3) / 4;
-			lbytes = bx * by * bc * ld;
-		} else {
-			lbytes = (uint64_t)lw * lh * ld * bpp;
-		}
-		if (info->sample_count > 1)
-			lbytes *= info->sample_count;
-		lbytes = align_up(lbytes, 16384);
-		if (total + lbytes * slices > 0xffffffffULL) {
-			sa.size = 0xffffffffu;
-			return sa;
-		}
-		total += (uint32_t)(lbytes * slices);
-	}
-	total = (uint32_t)align_up(total + 65536u, 65536u);
-	sa.size = total;
-	sa.align = 65536u;
+	uint64_t total = bytes == WM_TEX_NONE ? bytes : align_up(bytes + 65536u, 65536u);
+
+	sa.size = total > 0xffffffffULL ? 0xffffffffu : (uint32_t)total;
 	return sa;
 }
 
