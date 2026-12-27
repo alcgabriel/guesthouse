@@ -470,6 +470,11 @@ obj_handle_t wm_kosm_heap_new_buffer(obj_handle_t heap_h, struct WMTBufferInfo *
 		pvg_log("FAILED: kosm heap newBuffer out of range");
 		return 0;
 	}
+	// The records name a place in a heap with 32 bits.
+	if (hk->heap_shift + offset + info->length > 1ull << 32) {
+		pvg_log("FAILED: kosm heap newBuffer beyond 4 GiB, offset %llu", (unsigned long long)offset);
+		return 0;
+	}
 	if (hk->is_private) {
 		uint32_t bid = 0;
 		uint64_t gpu = 0;
