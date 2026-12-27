@@ -104,12 +104,6 @@ stage() {
 
     # The package manager installs and removes it, and the app's update goes through it.
     rm -f "$tree/install.sh" "$tree/uninstall.sh" "$tree/needs-symbols"
-    program=guesthouse-screen
-    if [ "$format" = deb ]; then
-        mv "$tree/$program" "$tree/$program-hdr"
-    else
-        rm -f "$tree/$program-no-hdr"
-    fi
     mv "$tree/share/$APP_ID.desktop" "$STAGE/usr/share/applications/"
     mv "$tree/share/icons" "$STAGE/usr/share/icons"
     rmdir "$tree/share"
@@ -147,8 +141,6 @@ Description: $SUMMARY
  Guesthouse runs Windows and Linux virtual machines on KVM, with the host's
  GPU shared to the guest through its real driver.
 EOF
-    # dpkg calls the script again when GTK's library changes, so the app with HDR follows an upgrade.
-    say "interest-noawait /usr/lib/x86_64-linux-gnu/libgtk-4.so.1" >"$STAGE/DEBIAN/triggers"
     cat >"$STAGE/DEBIAN/postinst" <<EOF
 #!/bin/sh
 set -e
