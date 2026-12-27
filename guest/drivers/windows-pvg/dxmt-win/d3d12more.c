@@ -32,7 +32,7 @@
 //                occluder (d3d12more_occlusion.c)
 //   layered      slice 2 of a 4-slice array and of a 3D target, the index
 //                from the vertex shader (d3d12more_layered.c)
-//   baseinstance, cubecopy, noattach, depthcopy: d3d12more_draws.c
+//   baseinstance, cubecopy, noattach, depthcopy, indexalias: d3d12more_draws.c
 //   inputmask    dxmt only, explicit: VS and PS input components beyond UsageCompMask
 //   textures     BC1/3/7, a level view, a slice view, a cube: d3d12more_textures.c
 //   fenceorder, fencerefused, fencemany: fences without a drain, d3d12more_fence.c
@@ -758,7 +758,7 @@ static int run_named(struct ctx *c, const char *name)
 	}
 	if (!strcmp(name, "baseinstance") || !strcmp(name, "cubecopy") || !strcmp(name, "noattach") ||
 	    !strcmp(name, "depthcopy") || !strcmp(name, "gssprite") || !strcmp(name, "gsrows") ||
-	    !strcmp(name, "gsbig"))
+	    !strcmp(name, "gsbig") || !strcmp(name, "indexalias"))
 		return test_draws(c, name);
 	if (!strcmp(name, "textures"))
 		return test_textures(c);
@@ -804,7 +804,7 @@ static int run_group(struct ctx *c, const char *name)
 int main(int argc, char **argv)
 {
 	static const char *const all[] = { "indirect", "queries", "immediate", "resolve", "queues", "occlusion", "bigheap", "library", "layered",
-					   "baseinstance", "cubecopy", "noattach", "depthcopy", "textures",
+					   "baseinstance", "cubecopy", "noattach", "depthcopy", "indexalias", "textures",
 					   "placedtex", "bufva", "zerofresh", "gssprite", "gsrows", "gsbig",
 					   "tessquad", "tessedge", "tessinst", "foldindirect", "gsindirect", "tessindirect",
 					   "fenceorder", "fencerefused", "fencemany" };
@@ -812,7 +812,7 @@ int main(int argc, char **argv)
 	int i, failed = 0;
 
 	if (argc < 2 || (strcmp(argv[1], "system") && strcmp(argv[1], "dxmt") && strcmp(argv[1], "warp"))) {
-		printf("usage: d3d12more system|warp|dxmt [indirect queries immediate resolve queues occlusion bigheap library layered baseinstance cubecopy noattach depthcopy textures placedtex bufva zerofresh gssprite gsrows gsbig tessquad tessedge tessinst foldindirect gsindirect tessindirect fenceorder fencerefused fencemany; inputmask (dxmt only), arch, tiletexture, tileremap, copyregions, footprints, frametimes, visibility, multipass, queuedframes, pacing, queueoverflow, listreuse, listgrow, listnomem, placedbuf, placedupload, placedwidth, fnchurn, pipechurn, present10, present8, present16f and tracepresent only when named]\n");
+		printf("usage: d3d12more system|warp|dxmt [indirect queries immediate resolve queues occlusion bigheap library layered baseinstance cubecopy noattach depthcopy indexalias textures placedtex bufva zerofresh gssprite gsrows gsbig tessquad tessedge tessinst foldindirect gsindirect tessindirect fenceorder fencerefused fencemany; inputmask (dxmt only), arch, tiletexture, tileremap, copyregions, footprints, frametimes, visibility, multipass, queuedframes, pacing, queueoverflow, listreuse, listgrow, listnomem, placedbuf, placedupload, placedwidth, fnchurn, pipechurn, present10, present8, present16f and tracepresent only when named]\n");
 		return 2;
 	}
 	for (i = 2; i < argc; i++) {

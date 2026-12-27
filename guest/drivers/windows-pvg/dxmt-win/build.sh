@@ -79,6 +79,8 @@ cp "$src/pvg_texture_limits.hpp" "$out/src/src/d3d12/"
 
 # Source overlays for the native Windows sharing path in the patched DXMT.
 cp "$src"/pvg_shared_*.hpp "$src/../ruxnwddm/ruxnwddm_umd.h" "$out/src/src/d3d11/"
+# The index of buffers its 25-buffer-ranges.diff uses.
+cp "$src/pvg_buffer_ranges.hpp" "$out/src/src/d3d12/"
 
 # The stand-in's two libraries, from the triangle's shaders (standin/):
 # glslang and our airc, nothing of the host vendor's.
