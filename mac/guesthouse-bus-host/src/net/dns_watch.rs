@@ -419,15 +419,51 @@ S dev.corp.example.com 10.9.0.1
     }
 
     #[cfg(unix)]
-    #[test]
-    fn receiver_drains_queued_frames_and_returns_latest_snapshot() {
+    fn cloexec_pipe() -> (OwnedFd, OwnedFd) {
         use std::os::fd::FromRawFd;
         let mut fds = [-1i32; 2];
-        // SAFETY: `fds` is a valid 2-element array.
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        // SAFETY: descriptors were just created by `pipe`.
-        let rd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let wr = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        #[cfg(target_os = "linux")]
+        // SAFETY: `fds` is a valid 2-element array; `O_CLOEXEC` prevents child tests from inheriting `wr`.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        #[cfg(not(target_os = "linux"))]
+        {
+            // SAFETY: `fds` is a valid 2-element array.
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            // Set FD_CLOEXEC immediately so parallel tests spawning child processes cannot inherit `wr`.
+            crate::shm::set_cloexec(fds[0]).unwrap();
+            crate::shm::set_cloexec(fds[1]).unwrap();
+        }
+        // SAFETY: descriptors were just created by `pipe`/`pipe2`.
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    }
+
+    /// Waits briefly for pipe EOF/HUP because sibling tests running `Command::new(...)` can
+    /// briefly hold `O_CLOEXEC` descriptors between `clone`/`fork` and `execve`.
+    #[cfg(unix)]
+    fn wait_for_pipe_eof(fd: RawFd, timeout: std::time::Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as libc::c_int;
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            // SAFETY: `pfd` points to one valid `pollfd` entry.
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLIN)) != 0 {
+                return;
+            }
+            if rc == 0 || std::time::Instant::now() >= deadline {
+                return;
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                return;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receiver_drains_queued_frames_and_returns_latest_snapshot() {
+        let (rd, wr) = cloexec_pipe();
 
         let mut rx = DnsWatchReceiver::from_pipe_fd(rd).unwrap();
         assert!(matches!(rx.drain_latest(), WatchRead::Pending));
@@ -451,22 +487,14 @@ S dev.corp.example.com 10.9.0.1
             _ => panic!("expected updated snapshot"),
         }
         drop(wr);
+        wait_for_pipe_eof(rx.as_raw_fd(), std::time::Duration::from_secs(1));
         assert!(matches!(rx.drain_latest(), WatchRead::Closed));
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_sc_watcher_starts_emits_initial_frame_and_stops_cleanly() {
-        use std::os::fd::FromRawFd;
-        let mut fds = [-1i32; 2];
-        // SAFETY: `fds` is a valid 2-element array.
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        // Set FD_CLOEXEC immediately so parallel tests spawning child processes cannot inherit `wr`.
-        crate::shm::set_cloexec(fds[0]).unwrap();
-        crate::shm::set_cloexec(fds[1]).unwrap();
-        // SAFETY: descriptors were just created by `pipe`.
-        let rd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let wr = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let (rd, wr) = cloexec_pipe();
 
         let mut rx = DnsWatchReceiver::from_pipe_fd(rd).unwrap();
         let sender = DnsWatchSender::start(wr).expect("SCDynamicStore watcher should start");
