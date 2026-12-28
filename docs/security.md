@@ -48,6 +48,10 @@ Turning off or removing an `external` plugin stops new requests. Its program can
 serial port or `mirror.sock` descriptor it already received until the connection closes or the VM stops.
 Stop the VM to end any remaining access.
 
+## MCP-only host agents
+
+See [Running a host agent with MCP tools only](mcp-host-agent.md) for per-VM opt-ins, air-gapped `network off` execution over `agent.sock` v2, throwaway clones, and parallel Linux slots.
+
 ## On a Mac
 
 The Mac app has none of the Linux Landlock/seccomp jails above. What's in place:

@@ -942,6 +942,22 @@ fn every_boot_gives_its_files_by_the_drive_rules() {
 }
 
 #[test]
+fn ubuntu_network_off_uses_restricted_user_networking() {
+    let ubuntu = Machine { kind: Kind::Linux, network_mode: Mode::None, ..windows() };
+    let (_scratch, ubuntu_plan) = plan(&ubuntu, Boot::Ubuntu(UbuntuBoot::NoGpu { reason_file: "/r".into() }));
+    let args = ubuntu_plan.qemu_arguments();
+    let nic = args.windows(2).find(|p| p[0] == "-nic").expect("ubuntu nic")[1].clone();
+    assert!(nic.starts_with("user,restrict=on,model=virtio-net-pci"), "{nic}");
+    nic::assert_user_networks_keep_off_host_loopback(&args);
+
+    let nat = Machine { kind: Kind::Linux, network_mode: Mode::Nat, ..windows() };
+    let (_scratch, nat_plan) = plan(&nat, Boot::Ubuntu(UbuntuBoot::NoGpu { reason_file: "/r".into() }));
+    let nat_args = nat_plan.qemu_arguments();
+    let nat_nic = nat_args.windows(2).find(|p| p[0] == "-nic").expect("ubuntu nat nic")[1].clone();
+    assert!(nat_nic.starts_with("user,host-loopback=off,model=virtio-net-pci"), "{nat_nic}");
+}
+
+#[test]
 fn full_cpu_uses_the_available_threads_and_restores_the_saved_count() {
     let scratch = Scratch::new();
     let mut ctx = scratch_context(&scratch);

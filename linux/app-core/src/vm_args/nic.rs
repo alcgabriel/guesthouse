@@ -248,11 +248,13 @@ impl VmPlan {
         format!("model={}{}", self.first_card(), self.mac_word())
     }
 
-    /// The only NIC of an Ubuntu guest, through QEMU's own NAT whatever the machine's network says,
-    /// with the machine's own address like any other machine's card. `settings` are the network's own.
+    /// The only NIC of an Ubuntu guest, through QEMU's own NAT with the host's loopback blocked
+    /// (or `restrict=on` with no outbound internet when network mode is `Mode::None`), keeping the
+    /// machine's own address like any other machine's card. `settings` are the network's own.
     pub(super) fn ubuntu_nic(&self, settings: &str) -> String {
         let comma = if settings.is_empty() { "" } else { "," };
-        format!("{QEMU_NAT},{NO_HOST_LOOPBACK},model=virtio-net-pci{}{comma}{settings}", self.mac_word())
+        let isolation = if self.network.mode == Mode::None { "restrict=on" } else { NO_HOST_LOOPBACK };
+        format!("{QEMU_NAT},{isolation},model=virtio-net-pci{}{comma}{settings}", self.mac_word())
     }
 
     /// What the first NIC is connected to: QEMU's name for it, and its settings if it has any.

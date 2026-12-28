@@ -15,6 +15,7 @@ use crate::disk_image::backing::check_before_use;
 use crate::disk_image::format::{DiskFormat, RAW_DISK_FILE};
 use crate::disk_image::hold::{HeldDisk, hold};
 use crate::disk_image::names_data_file;
+use crate::disk_image::whole::match_nocow_flag;
 use crate::disk_users::others_in_folder;
 use crate::failure::{Failure, Result};
 use crate::host::{GIB, free_gib};
@@ -26,9 +27,10 @@ use crate::settings::{max_vram_gib_for, write_json};
 use crate::snapshots::{files_of_others, list_snapshots, raw::DISK_SUFFIX, snapshot_file};
 use crate::tasks::{State, status};
 use crate::token_change::{next_token_file_at, plan_token_change_at};
-use rustix::fs::{FlockOperation, flock};
-use std::fs::{self, File};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use rustix::fs::{FlockOperation, flock, ioctl_ficlone};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -324,19 +326,27 @@ pub(crate) fn taken_gib(path: &str) -> f64 {
     fs::metadata(path).map_or(0.0, |found| (found.blocks() * SECTOR_BYTES) as f64 / GIB as f64)
 }
 
-/// Whether a file next to `disk` can be copied into `place` by sharing its blocks. Tried on a small
-/// file of its own, which goes again either way.
+/// Whether a file next to `disk` can be copied into `place` by sharing its blocks. Matches the
+/// source's `+C` (`FS_NOCOW_FL`) flag on both empty probe files before testing `FICLONE` so btrfs
+/// reflinks succeed even when the source and destination folders differ in NOCOW defaults.
 fn shares_blocks(disk: &Path, place: &Path) -> bool {
     let Some(folder) = disk.parent() else { return false };
     let name = format!("{PROBE_PREFIX}{}", random_hex::<PROBE_RANDOM_BYTES>());
     let (probe, copy) = (folder.join(&name), place.join(&name));
-    if fs::write(&probe, vec![0; PROBE_BYTES]).is_err() {
-        return false;
-    }
-    let shared = Command::new("cp").arg("--reflink=always").arg("--").arg(&probe).arg(&copy).output();
+    let cloned = (|| {
+        let mut probe_file = OpenOptions::new().read(true).write(true).create_new(true).open(&probe).ok()?;
+        if let Ok(disk_file) = File::open(disk) {
+            match_nocow_flag(&probe_file, &disk_file);
+        }
+        probe_file.write_all(&vec![0u8; PROBE_BYTES]).ok()?;
+        let copy_file = OpenOptions::new().write(true).create_new(true).open(&copy).ok()?;
+        match_nocow_flag(&copy_file, &probe_file);
+        Some(ioctl_ficlone(&copy_file, &probe_file).is_ok())
+    })()
+    .unwrap_or(false);
     let _ = fs::remove_file(&probe);
     let _ = fs::remove_file(&copy);
-    shared.is_ok_and(|done| done.status.success())
+    cloned
 }
 
 /// The folder the copy's disk goes in.
@@ -538,7 +548,21 @@ fn copy_file(from: &Path, to: &Path) -> Result<()> {
 }
 
 /// A disk goes this way whatever its size, as it may be nearly all holes, which stay holes.
+/// Tries a direct `FICLONE` with matched `+C` (`FS_NOCOW_FL`) first so btrfs reflinks succeed
+/// across mixed COW/NOCOW directories, falling back to `cp --reflink=auto --preserve=mode`.
 fn copy_with_cp(from: &Path, to: &Path) -> Result<()> {
+    let mode = fs::metadata(from)?.mode() & 0o7777;
+    if let Ok(src) = File::open(from)
+        && let Ok(dst) = OpenOptions::new().write(true).create_new(true).mode(mode).open(to)
+    {
+        match_nocow_flag(&dst, &src);
+        if ioctl_ficlone(&dst, &src).is_ok() {
+            fs::set_permissions(to, fs::Permissions::from_mode(mode))?;
+            return Ok(());
+        }
+        drop(dst);
+        let _ = fs::remove_file(to);
+    }
     let done = Command::new("cp")
         .args(["--reflink=auto", "--preserve=mode"])
         .arg("--")

@@ -763,3 +763,14 @@ fn a_raw_machines_copy_has_its_snapshots_and_says_what_they_take() {
     assert_eq!(time_of(&context, &copy).0, 1);
     assert_eq!(time_of(&context, &source), (4, true), "the original goes nowhere");
 }
+
+#[test]
+fn copy_with_cp_preserves_contents_and_mode_with_nocow_match() {
+    let scratch = Scratch::new();
+    let src = scratch.write("src.raw", b"hello-nocow-reflink".to_vec());
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o640)).unwrap();
+    let dst = scratch.path("dst.raw");
+    copy_with_cp(&src, &dst).unwrap();
+    assert_eq!(fs::read(&dst).unwrap(), b"hello-nocow-reflink");
+    assert_eq!(fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o640);
+}

@@ -195,9 +195,9 @@ pub fn set(
             let mut next = machine.network.clone();
             next.mode = match value {
                 "nat" => NetworkMode::Nat,
-                "none" => NetworkMode::None,
+                "none" | "off" => NetworkMode::None,
                 "bridged" => NetworkMode::Bridged,
-                _ => return Err(Problem::Usage("network expects nat, none, or bridged.".into())),
+                _ => return Err(Problem::Usage("network expects nat, none, off, or bridged.".into())),
             };
             network::set_network(machines, id, next).map_err(|errs| fail(errs.join("\n")))?;
         }
