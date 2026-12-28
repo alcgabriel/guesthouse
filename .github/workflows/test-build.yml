@@ -254,6 +254,48 @@ jobs:
           for archive in "$RUNNER_TEMP"/stages/stage-*.tar; do
             tar -xf "$archive" -C "$RUNNER_TEMP/release/stage"
           done
+      - name: Display driver version
+        id: driver-key
+        run: |
+          set -eu
+          constant() { sed -n "s/^$1=\"\(.*\)\"\$/\1/p" install.sh | head -n 1; }
+          ver=$(constant RELEASE_VERSION)
+          sha=$(constant PAYLOAD_SHA256)
+          if [ -n "$ver" ] && printf '%s' "$sha" | grep -Eqx '[0-9a-f]{64}'; then
+            echo "version=$ver" >>"$GITHUB_OUTPUT"
+            echo "sha256=$sha" >>"$GITHUB_OUTPUT"
+          else
+            echo "::warning::install.sh has no release payload hash; packing test build without display driver."
+          fi
+      - name: Restore cached display driver
+        id: driver-cache
+        if: steps.driver-key.outputs.sha256 != ''
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/display-driver
+          key: test-build-display-driver-${{ steps.driver-key.outputs.version }}-${{ steps.driver-key.outputs.sha256 }}
+      - name: Fetch release display driver
+        if: steps.driver-key.outputs.sha256 != '' && steps.driver-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OLD: ${{ steps.driver-key.outputs.version }}
+          WANT: ${{ steps.driver-key.outputs.sha256 }}
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/previous" "$RUNNER_TEMP/display-driver"
+          cd "$RUNNER_TEMP/previous"
+          gh release download "v$OLD" -R "$GITHUB_REPOSITORY" -p "guesthouse-$OLD-x86_64.tar.xz"
+          echo "$WANT  guesthouse-$OLD-x86_64.tar.xz" | sha256sum -c -
+          FROM=guesthouse-$OLD-x86_64/display-driver
+          set -- "$FROM/GuesthouseDisplay.dll" "$FROM/GuesthouseDisplay.inf"
+          tar -tJf "guesthouse-$OLD-x86_64.tar.xz" >files
+          if grep -qxF "$FROM/GuesthouseDisplay.cat" files; then
+            set -- "$@" "$FROM/GuesthouseDisplay.cat"
+          else
+            echo "::warning::v$OLD has no signed catalog for the display driver, so guests sign it themselves."
+          fi
+          tar -xJf "guesthouse-$OLD-x86_64.tar.xz" -C "$RUNNER_TEMP/display-driver" --strip-components=2 "$@"
+          rm -rf "$RUNNER_TEMP/previous"
       - name: Restore cached shaders
         id: shaders-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -301,7 +343,11 @@ jobs:
           XZ_OPT: -T0
         run: |
           set -eu
-          sh packaging/build-in-images.sh --out "$RUNNER_TEMP/release" payload
+          if [ -s "$RUNNER_TEMP/display-driver/GuesthouseDisplay.dll" ]; then
+            sh packaging/build-in-images.sh --out "$RUNNER_TEMP/release" --display-driver "$RUNNER_TEMP/display-driver" payload
+          else
+            sh packaging/build-in-images.sh --out "$RUNNER_TEMP/release" payload
+          fi
           mkdir -p dist
           mv "$RUNNER_TEMP"/release/guesthouse-*-x86_64.tar.xz dist/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
