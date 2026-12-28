@@ -232,6 +232,7 @@ impl CardWork {
     /// Hands a buffer out as a file a viewer on the same card can import. The guest's own pages
     /// are no buffer of the card's, so they can't be.
     pub fn export(&mut self, memory: guesthouse_backend::MemoryId) -> Result<OwnedFd, BackendError> {
+        self.make_shared(memory, "exported")?;
         match self.blocks.get(&memory).map(|block| block.backing) {
             Some(Backing::Buffer { handle, .. }) => self
                 .xe

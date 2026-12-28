@@ -82,6 +82,14 @@ impl Moves {
         };
         Self { copy, ..Self::default() }
     }
+
+    pub(super) fn copy_method(&self) -> Option<MoveCopy> {
+        self.copy.filter(|_| !self.stuck)
+    }
+
+    pub(super) fn mark_stuck(&mut self) {
+        self.stuck = true;
+    }
 }
 
 /// Where a piece of a move is: its offset in both blocks, and its length.
@@ -217,7 +225,7 @@ fn window_mapping(
 }
 
 /// The instructions that copy `length` bytes from the window's source half to its target half.
-fn copy_instructions(
+pub(super) fn copy_instructions(
     copy: MoveCopy,
     (source, target): (u64, u64),
     length: u64,
