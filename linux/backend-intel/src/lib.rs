@@ -484,6 +484,25 @@ fn no_card() -> std::io::Result<Box<dyn Xe + Send>> {
     Err(std::io::Error::other("there is no card"))
 }
 
+impl IntelBackend {
+    fn video_memory_spec(&self, size: u64, kind: MemoryKind) -> (u64, BufferUse) {
+        // Intel's Windows UMD maps GPU virtual addresses in 64 KiB pages even when xe's VRAM
+        // min_page_size is 4 KiB; pad discrete-card allocations so MapGpuAddresses does not reach
+        // past the end after LockForCpu fixes the allocation's guest_address.
+        const VRAM_MAP_PAGE: u64 = 0x1_0000;
+        let size = if self.card.config.has_vram() { size.next_multiple_of(VRAM_MAP_PAGE) } else { size };
+        let compressed = kind.0 & protocol::allocation::COMPRESSED_KIND_BIT != 0 && self.compressed_card();
+        let usage = if compressed {
+            BufferUse::CompressedCard
+        } else if kind.0 & protocol::allocation::SCANOUT_KIND_BIT != 0 {
+            BufferUse::Scanout
+        } else {
+            BufferUse::Card
+        };
+        (size, usage)
+    }
+}
+
 /// The adapter's name, as the guest's programs see it in the adapter's description and the record.
 fn adapter_name(card: &CardFacts) -> String {
     format!("Intel GPU {:#06x}", card.pci.device)
@@ -574,21 +593,22 @@ impl Backend for IntelBackend {
         size: u64,
         kind: MemoryKind,
     ) -> Result<(MemoryId, u64), BackendError> {
-        // Intel's Windows UMD maps GPU virtual addresses in 64 KiB pages even when xe's VRAM
-        // min_page_size is 4 KiB; pad discrete-card allocations so MapGpuAddresses does not reach
-        // past the end after LockForCpu fixes the allocation's guest_address.
-        const VRAM_MAP_PAGE: u64 = 0x1_0000;
-        let size = if self.card.config.has_vram() { size.next_multiple_of(VRAM_MAP_PAGE) } else { size };
-        let compressed = kind.0 & protocol::allocation::COMPRESSED_KIND_BIT != 0 && self.compressed_card();
-        let usage = if compressed {
-            BufferUse::CompressedCard
-        } else if kind.0 & protocol::allocation::SCANOUT_KIND_BIT != 0 {
-            BufferUse::Scanout
-        } else {
-            BufferUse::Card
-        };
+        let (size, usage) = self.video_memory_spec(size, kind);
         match &mut self.work {
             Some(work) => work.allocate(size, usage),
+            None => Ok((self.books.new_memory(), size)),
+        }
+    }
+
+    fn allocate_video_memory_in(
+        &mut self,
+        size: u64,
+        kind: MemoryKind,
+        space: SpaceId,
+    ) -> Result<(MemoryId, u64), BackendError> {
+        let (size, usage) = self.video_memory_spec(size, kind);
+        match &mut self.work {
+            Some(work) => work.allocate_in(size, usage, space),
             None => Ok((self.books.new_memory(), size)),
         }
     }
