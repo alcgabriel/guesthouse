@@ -83,6 +83,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         self.context_processes.retain(|_, owner| *owner != process);
         self.reservations.retain(|&(owner, _), _| owner != process);
         self.described_surfaces.remove(&process);
+        self.opened_surfaces.retain(|&(owner, _), _| owner != process);
         for object in self.sync_objects.close_held_by(process).into_iter().filter(|object| object.fence != 0)
         {
             self.defer(DeferredAction::ReturnFence((object.fence, object.gpu_address)));
@@ -125,6 +126,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         self.resources.clear();
         self.global_shares.clear();
         self.resource_users.clear();
+        self.opened_surfaces.clear();
         self.shared_objects.clear();
         processes.into_iter().for_each(|process| self.end_process(process));
         self.run_deferred();
@@ -286,6 +288,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         if let Ok(device) = first_handle(message) {
             self.present_limits.remove(&device);
             self.devices.remove(&device);
+            self.opened_surfaces.retain(|&(_, entry_device), _| entry_device != device);
         }
         answer_status(Status::SUCCESS, out);
     }

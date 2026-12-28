@@ -14,6 +14,7 @@ mod limits;
 mod mapping;
 mod mirror;
 mod moved_out;
+mod opened;
 mod pause;
 mod recovery;
 mod reserving;
@@ -51,6 +52,7 @@ use guesthouse_backend::{
 use guesthouse_messages::notice::Notice;
 use guesthouse_messages::wire::{Malformed, put_u32};
 use guesthouse_messages::{Command, MessageHeader, Status};
+use opened::OpenedSurface;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
@@ -172,6 +174,8 @@ pub struct Session<B, M> {
     pub(crate) global_shares: HashSet<u32>,
     /// Users of a resource, when more than the process that made it.
     pub(crate) resource_users: HashMap<u32, u32>,
+    /// Allocations opened on each `(process, device)` until the guest kernel maps them.
+    pub(crate) opened_surfaces: HashMap<(u32, u32), OpenedSurface>,
     /// Shared handle to the object behind it.
     pub(crate) shared_objects: HashMap<u32, u32>,
 
@@ -318,6 +322,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             standard_data: VecDeque::new(),
             resources: HashMap::new(),
             resource_users: HashMap::new(),
+            opened_surfaces: HashMap::new(),
             shared_objects: HashMap::new(),
             global_shares: HashSet::new(),
             sync_objects: SyncTable::new(),
@@ -577,9 +582,8 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             Some(C::MapGpuAddresses) => self.map_gpu_addresses(message, out)?,
             Some(C::ReserveGpuAddresses) => self.reserve_gpu_addresses(message, out)?,
             Some(C::UpdateGpuAddresses) => self.update_gpu_addresses(message, out)?,
-            Some(C::MakeResident | C::Evict) => {
-                guesthouse_messages::address::two_values_and_status(0, 0, Status::SUCCESS, out)
-            }
+            Some(C::MakeResident) => self.make_resident(message, out),
+            Some(C::Evict) => guesthouse_messages::address::two_values_and_status(0, 0, Status::SUCCESS, out),
 
             Some(C::CreateSyncObject) => self.create_sync_object(message, out)?,
             Some(C::OpenSyncObject) => self.open_sync_object(message, out)?,
