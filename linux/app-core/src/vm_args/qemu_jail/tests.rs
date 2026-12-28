@@ -294,7 +294,7 @@ fn with_no_sound_the_launcher_opens_every_unix_socket_and_qemu_makes_none() {
     let plan = VmPlan { jail: Some(jail), sound: None, ..plan };
     let command = plan.qemu_command();
     assert!(command.iter().any(|word| word == "--no-new-unix-sockets"));
-    assert_eq!(command.iter().filter(|word| *word == "--unix-listen").count(), 4);
+    assert_eq!(command.iter().filter(|word| *word == "--unix-listen").count(), 5);
     assert_eq!(command.iter().filter(|word| *word == "--unix-connect").count(), 3);
     let arguments = plan.qemu_arguments();
     assert!(
