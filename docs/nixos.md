@@ -16,7 +16,7 @@ Add the flake as an input, and the module to your system.
 ```nix
 {
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     guesthouse.url = "github:ruxnlabs/guesthouse";
     guesthouse.inputs.nixpkgs.follows = "nixpkgs";
   };
@@ -61,7 +61,7 @@ which a machine on an AMD card needs, to whoever is logged in.
 ## NVIDIA
 
 Guesthouse needs NVIDIA's open kernel modules, from a driver branch it has been tested on: 615 or 620.
-NixOS 26.05's own drivers stop at 595, so pin a tested version:
+NixOS 26.11's own drivers stop at 595, so pin a tested version:
 
 ```nix
 { config, ... }:
