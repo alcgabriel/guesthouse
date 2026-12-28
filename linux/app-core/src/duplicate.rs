@@ -331,8 +331,9 @@ pub(crate) fn taken_gib(path: &str) -> f64 {
 /// reflinks succeed even when the source and destination folders differ in NOCOW defaults.
 fn shares_blocks(disk: &Path, place: &Path) -> bool {
     let Some(folder) = disk.parent() else { return false };
-    let name = format!("{PROBE_PREFIX}{}", random_hex::<PROBE_RANDOM_BYTES>());
-    let (probe, copy) = (folder.join(&name), place.join(&name));
+    let hex = random_hex::<PROBE_RANDOM_BYTES>();
+    let (probe, copy) =
+        (folder.join(format!("{PROBE_PREFIX}{hex}")), place.join(format!("{PROBE_PREFIX}{hex}-copy")));
     let cloned = (|| {
         let mut probe_file = OpenOptions::new().read(true).write(true).create_new(true).open(&probe).ok()?;
         if let Ok(disk_file) = File::open(disk) {
