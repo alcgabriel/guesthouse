@@ -367,6 +367,8 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     pub(super) fn present_token(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
         let request = PresentToken::parse(message)?;
         log::debug!("present token {:x?} on context {:#x}", request.token, request.context);
+        self.lens_events
+            .record(|| crate::SessionEvent::PresentToken { context: request.context, token: request.token });
         self.after_queues(std::iter::once(request.context), QueueAction::PresentDone(request.token));
         answer_status(Status::SUCCESS, out);
         Ok(())
@@ -626,6 +628,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// Gives up on a queue the GPU has stopped answering, and frees the guest to carry on.
     fn queue_timed_out(&mut self, handle: u32, fence: u64, value: u64, now: Instant) {
         log::error!("queue {handle:#x} did not reach fence value {value:#x} in time");
+        self.lens_events.record(|| crate::SessionEvent::QueueTimeout { queue: handle, fence_value: value });
         if let Some(queue) = self.queues.get_mut(&handle)
             && !queue.failed
         {
@@ -642,7 +645,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         while let Some(space) = self.backend.take_fault() {
             if Some(space) == self.own_space {
                 log::warn!("a copy for the guest faulted on the card");
-                self.note_fault(now);
+                self.note_fault(None, now);
             } else {
                 log::warn!("work of process {space:?} faulted on the card");
                 self.count_failed_queue(space, now);
@@ -651,8 +654,11 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     }
 
     /// Counts one fault toward the guest's limit.
-    fn note_fault(&mut self, now: Instant) {
-        if self.faults.note(now) {
+    fn note_fault(&mut self, space: Option<u64>, now: Instant) {
+        let just_stopped = self.faults.note(now);
+        let stopped = self.faults.stopped();
+        self.lens_events.record(|| crate::SessionEvent::GpuFault { space, stopped });
+        if just_stopped {
             log::error!(
                 "{MOST_FAULTS} processes faulted within {} seconds, so this guest's GPU work has stopped \
                  until it restarts, and what programs in it submit from now on will fail",
@@ -668,7 +674,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         *failed += 1;
         let failed = *failed;
         if failed == 1 {
-            self.note_fault(now);
+            self.note_fault(Some(space.0), now);
         }
         if failed >= MOST_FAILED_QUEUES {
             log::error!("{failed} queues of process {space:?} have failed, so it comes off the GPU");

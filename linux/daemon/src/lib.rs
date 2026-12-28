@@ -19,6 +19,7 @@ pub mod gpu_note;
 pub mod guest_memory;
 pub mod handover;
 pub mod jail;
+pub mod lens_log;
 /// Which build this is, as the shell has it.
 pub use guesthouse_daemon_shell::BUILD_ID;
 /// The log lines, which moved to `guesthouse-daemon-shell` as they were and are still here by this

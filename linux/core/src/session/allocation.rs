@@ -227,7 +227,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
 
     /// What stops these allocations being made, if anything does. The guest's own pages are at least
     /// one, as a size made up here would be pages that the guest doesn't know of.
-    fn refusal(&self, guest_backed: bool, shapes: &[AllocationShape]) -> Option<Status> {
+    fn refusal(&mut self, guest_backed: bool, shapes: &[AllocationShape]) -> Option<Status> {
         if guest_backed {
             if shapes.iter().any(|shape| shape.exact_size == 0) {
                 return Some(Status::INVALID_PARAMETER);
@@ -248,8 +248,13 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     }
 
     /// Warn only when refusing a guest request. Optional moves can stay in system memory.
-    pub(super) fn refuse_over_video_cap(&self, wanted: u64) -> bool {
+    pub(super) fn refuse_over_video_cap(&mut self, wanted: u64) -> bool {
         let Some((cap, used)) = self.exceeded_video_cap(wanted) else { return false };
+        self.lens_events.record(|| crate::SessionEvent::VramCapExceeded {
+            wanted_bytes: wanted,
+            on_card_bytes: used,
+            cap_bytes: cap,
+        });
         log::warn!("{}", cap_warning(cap, used, wanted));
         true
     }
