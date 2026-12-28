@@ -27,7 +27,11 @@ die() {
 }
 
 find_engine() {
-    ENGINE=$(command -v podman || command -v docker) || die "this needs podman or docker."
+    if [ -n "${CONTAINER_ENGINE:-}" ]; then
+        ENGINE=$(command -v "$CONTAINER_ENGINE") || die "$CONTAINER_ENGINE was not found."
+    else
+        ENGINE=$(command -v podman || command -v docker) || die "this needs podman or docker."
+    fi
     case ${ENGINE##*/} in
         podman) AS_USER=--userns=keep-id ;;
         *) AS_USER=--user=$(id -u):$(id -g) ;;
@@ -55,8 +59,8 @@ find_tree() {
 }
 
 in_image() {
-    image=$1
-    stage=$2
+    run_image=$1
+    run_stage=$2
     set -- run --rm --security-opt label=disable "$AS_USER" -e "HOME=$OUT/home"
     if [ -n "${CARGO_BUILD_JOBS:-${BUILD_JOBS:-}}" ]; then
         set -- "$@" -e "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$BUILD_JOBS}"
@@ -78,9 +82,9 @@ in_image() {
         set -- "$@" -v "$TOOLS:$TOOLS:ro" -e "GUESTHOUSE_TOOLS=$TOOLS"
     fi
     if [ -n "$DISPLAY_DRIVER" ]; then
-        set -- "$@" -w "$TREE" "$image" nice -n 19 sh packaging/build-release.sh --out "$OUT" --display-driver "$DISPLAY_DRIVER" "$stage"
+        set -- "$@" -w "$TREE" "$run_image" nice -n 19 sh packaging/build-release.sh --out "$OUT" --display-driver "$DISPLAY_DRIVER" "$run_stage"
     else
-        set -- "$@" -w "$TREE" "$image" nice -n 19 sh packaging/build-release.sh --out "$OUT" "$stage"
+        set -- "$@" -w "$TREE" "$run_image" nice -n 19 sh packaging/build-release.sh --out "$OUT" "$run_stage"
     fi
     "$ENGINE" "$@"
 }
