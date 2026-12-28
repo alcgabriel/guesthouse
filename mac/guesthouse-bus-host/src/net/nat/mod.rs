@@ -592,6 +592,8 @@ impl NetEngine {
     #[cfg(unix)]
     pub(crate) fn into_prebound(mut self) -> PreboundHostFwds {
         self.shutdown_all_sockets();
+        #[cfg(unix)]
+        self.hand_back_dns_watch();
         PreboundHostFwds {
             tcp: self.hostfwd_tcp,
             udp: self.hostfwd_udp,
@@ -837,6 +839,8 @@ impl NetEngine {
         }
 
         self.shutdown_all_sockets();
+        #[cfg(unix)]
+        self.hand_back_dns_watch();
         PreboundHostFwds {
             tcp: self.hostfwd_tcp,
             udp: self.hostfwd_udp,
@@ -954,15 +958,6 @@ impl NetEngine {
 
         for u in &mut self.hostfwd_udp {
             u.sessions.clear();
-        }
-        #[cfg(unix)]
-        if let Some(rx) = self.dns_watch.take() {
-            self.kq.delete_read(rx.as_raw_fd());
-            if let Some(ref slot) = self.dns_watch_slot
-                && let Ok(mut guard) = slot.lock()
-            {
-                *guard = Some(rx);
-            }
         }
         #[cfg(windows)]
         if let Some(carried) = &mut self.carried {

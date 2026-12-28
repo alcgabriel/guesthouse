@@ -156,6 +156,20 @@ impl NetEngine {
         }
     }
 
+    /// For the engine of the next session. A reset of the guest keeps the watch: the host's servers go on
+    /// changing.
+    #[cfg(unix)]
+    pub(super) fn hand_back_dns_watch(&mut self) {
+        if let Some(rx) = self.dns_watch.take() {
+            self.kq.delete_read(rx.as_raw_fd());
+            if let Some(slot) = &self.dns_watch_slot
+                && let Ok(mut slot) = slot.lock()
+            {
+                *slot = Some(rx);
+            }
+        }
+    }
+
     pub(super) fn servers_for_dns_query(&self, query: &[u8]) -> &[SocketAddr] {
         servers_for_query(query, &self.split_dns, &self.upstream_dns)
     }
