@@ -475,7 +475,7 @@ fn unbind_window(address: u64, length: u64) -> BindOp {
 mod tests {
     use super::*;
     use crate::stage::Stage;
-    use crate::work::testing::{self, map_request};
+    use crate::work::testing::{self, FakeHost, Pages, map_request};
     use crate::xe::fake::Call;
     use std::io::Read;
 
@@ -588,6 +588,31 @@ mod tests {
 
         let (after, _) = work.allocate_in(0x2000, BufferUse::Card, space).unwrap();
         assert_eq!(work.blocks[&after].owner, None);
+    }
+
+    #[test]
+    fn preserve_copies_private_bo_directly_without_allocating_a_shared_copy() {
+        let (mut work, xe) = testing::work(Stage::Everything);
+        let owner = work.create_space(&GPU_RANGES).unwrap();
+        let own_space = work.create_space(&GPU_RANGES).unwrap();
+        let (from, _) = work.allocate_in(0x4000, BufferUse::Card, owner).unwrap();
+        let pattern: Vec<u8> = (0..0x4000u32).map(|i| (i * 5 + 1) as u8).collect();
+        assert!(work.cpu_view(from).unwrap().write(0, &pattern));
+        let pages = Pages::new(0x4000);
+        let to = work.adopt(pages.address(), 0x4000).unwrap();
+        let creates_before = xe.calls_named("create_buffer").len();
+
+        let mut host = FakeHost::default();
+        work.preserve(&mut host, own_space, from, to, 0x4000).unwrap();
+        assert_eq!(pages.bytes(), pattern);
+        let created_sizes: Vec<u64> = xe.calls_named("create_buffer")[creates_before..]
+            .iter()
+            .filter_map(|call| match call {
+                Call::CreateBuffer(buf) => Some(buf.size),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(created_sizes, [PROMOTE_BATCH_BYTES], "only the temporary 4 KiB batch BO");
     }
 
     #[test]
