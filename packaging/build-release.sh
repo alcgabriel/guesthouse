@@ -147,6 +147,7 @@ release_version() {
 # source bundle has no git to ask, and is what it is.
 refuse_uncommitted() {
     [ -e "$REPO/.git" ] || return 0
+    command -v git >/dev/null 2>&1 || return 0
     [ -z "$(git -C "$REPO" status --porcelain)" ] ||
         die "there are uncommitted changes, and a release must be rebuildable from its tag"
 }
