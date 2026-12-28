@@ -7,15 +7,19 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Mutex};
 
-use super::bars::{BarMmapSlice, compute_bar_mmap_slices, parse_region_caps};
-use super::config::{ConfigBacking, VfioConfigSpace, discover_bars, parse_pci_capabilities};
+use super::bars::{
+    BarMmapSlice, PreparedBarMmap, VfioBar, VfioMmapOwner, compute_bar_mmap_slices, parse_region_caps,
+};
+use super::config::{
+    ConfigBacking, VfioConfigSpace, discover_bars, parse_all_pci_capabilities, parse_pci_capabilities,
+};
 use super::ioctl::{
     VFIO_IRQ_SET_ACTION_TRIGGER, VFIO_IRQ_SET_ACTION_UNMASK, VFIO_PCI_INTX_IRQ_INDEX, VFIO_PCI_MSI_IRQ_INDEX,
     VFIO_PCI_MSIX_IRQ_INDEX, VFIO_REGION_INFO_CAP_MSIX_MAPPABLE, VFIO_REGION_INFO_CAP_SPARSE_MMAP,
     VfioInfoCapHeader, VfioRegionInfoCapSparseMmap, VfioRegionSparseMmapArea, create_eventfd,
 };
 use super::iommufd::{DmaRamRegion, IommufdContainer, IommufdOps, select_dma_ram_regions_from_spans};
-use super::irqs::{VfioIrqBackend, VfioIrqCaps, VfioIrqManager, VfioIrqOps};
+use super::irqs::{IrqModeSummary, VfioIrqBackend, VfioIrqCaps, VfioIrqManager, VfioIrqOps};
 use crate::error::VmmError;
 use crate::hypervisor::MsiMessage;
 use crate::mem::GuestRamSpan;
@@ -25,6 +29,7 @@ use crate::pci::bus::{
 };
 use crate::pci::msi::PCI_CAP_ID_MSI;
 use crate::pci::msix::PCI_CAP_ID_MSIX;
+use crate::traits::Stage2Mapper;
 
 const PAGE: u64 = 4096;
 
@@ -516,7 +521,11 @@ fn irq_manager_switches_cleanly_between_intx_msi_msix_and_disable() {
     let msix = msix.as_mut().unwrap();
 
     // 1. Enable INTx with trigger + resamplefd.
-    mgr.sync(false, Some(msi), Some(msix)).unwrap();
+    assert_eq!(
+        mgr.sync(false, Some(msi), Some(msix)).unwrap(),
+        Some((IrqModeSummary::Disabled, IrqModeSummary::Intx))
+    );
+    assert_eq!(mgr.sync(false, Some(msi), Some(msix)).unwrap(), None);
     {
         let st = state.lock().unwrap();
         assert_eq!(st.irqfds.len(), 1);
@@ -540,7 +549,10 @@ fn irq_manager_switches_cleanly_between_intx_msi_msix_and_disable() {
     msi.mme = 1; // 2 vectors
     msi.msg_addr_lo = 0xfee0_0000;
     msi.msg_data = 0x40;
-    mgr.sync(false, Some(msi), Some(msix)).unwrap();
+    assert_eq!(
+        mgr.sync(false, Some(msi), Some(msix)).unwrap(),
+        Some((IrqModeSummary::Intx, IrqModeSummary::Msi(2)))
+    );
     {
         let st = state.lock().unwrap();
         assert_eq!(st.msi_routes.len(), 2);
@@ -553,7 +565,7 @@ fn irq_manager_switches_cleanly_between_intx_msi_msix_and_disable() {
     // 3. Update MSI address in place without tearing down eventfds.
     let calls_before = state.lock().unwrap().vfio_calls.len();
     msi.msg_addr_lo = 0xfee0_2000;
-    mgr.sync(false, Some(msi), Some(msix)).unwrap();
+    assert_eq!(mgr.sync(false, Some(msi), Some(msix)).unwrap(), None);
     assert_eq!(state.lock().unwrap().vfio_calls.len(), calls_before);
     assert!(state.lock().unwrap().msi_routes.values().all(|m| m.address == 0xfee0_2000));
 
@@ -562,7 +574,10 @@ fn irq_manager_switches_cleanly_between_intx_msi_msix_and_disable() {
     msix.entries[1].msg_addr_lo = 0xfee0_3000;
     msix.entries[1].msg_data = 0x77;
     msix.entries[1].vector_ctrl = 0; // unmasked
-    mgr.sync(false, Some(msi), Some(msix)).unwrap();
+    assert_eq!(
+        mgr.sync(false, Some(msi), Some(msix)).unwrap(),
+        Some((IrqModeSummary::Msi(2), IrqModeSummary::Msix(1)))
+    );
     {
         let st = state.lock().unwrap();
         assert_eq!(st.msi_routes.len(), 1);
@@ -580,4 +595,154 @@ fn irq_manager_switches_cleanly_between_intx_msi_msix_and_disable() {
     mgr.disable_all();
     assert!(state.lock().unwrap().msi_routes.is_empty());
     assert!(state.lock().unwrap().irqfds.is_empty());
+}
+
+fn sample_xhci_header_with_pm_and_pcie(hw_pmcsr: u16) -> Vec<u8> {
+    let mut cfg = sample_xhci_config_header();
+    cfg[0x34] = 0x40; // PM at 0x40 -> MSI at 0x50 -> MSI-X at 0x70 -> PCIe at 0x80
+
+    // PM cap at 0x40: version 3, no D1/D2 support, next = 0x50.
+    cfg[0x40] = 0x01;
+    cfg[0x41] = 0x50;
+    cfg[0x42..0x44].copy_from_slice(&0x0003u16.to_le_bytes());
+    cfg[0x44..0x46].copy_from_slice(&hw_pmcsr.to_le_bytes());
+
+    // Chain MSI-X -> PCIe at 0x80.
+    cfg[0x71] = 0x80;
+    cfg[0x80] = 0x10; // PCI_CAP_ID_EXP
+    cfg[0x81] = 0x00;
+    cfg[0x82..0x84].copy_from_slice(&0x0002u16.to_le_bytes()); // v2 endpoint
+    cfg[0x88..0x8a].copy_from_slice(&0x0000u16.to_le_bytes()); // DevCtl
+    cfg
+}
+
+#[test]
+fn pm_capability_virtualizes_d3_and_no_soft_reset_without_touching_hardware() {
+    // Hardware starts in D3hot (3) with NoSoftRst- (bit 3 = 0).
+    let raw = Arc::new(Mutex::new(sample_xhci_header_with_pm_and_pcie(0x0003)));
+    let (cfg, header) = VfioConfigSpace::new(Box::new(MemConfigBacking(Arc::clone(&raw))), true).unwrap();
+
+    // Hardware must be woken to D0 during attach.
+    assert_eq!(read_raw_u16(&raw, 0x44) & 0x3, 0, "physical hardware must wake to D0");
+
+    let parsed = parse_all_pci_capabilities(&header);
+    let pm = parsed.pm.expect("PM capability parsed");
+    assert_eq!(pm.offset, 0x40);
+    assert!(!pm.hw_no_soft_reset);
+    assert_eq!(parsed.pcie_offset, Some(0x80));
+
+    // Guest always sees D0 initially with NoSoftRst+ (bit 3 = 1).
+    assert_eq!(cfg.read(0x44, 2), 0x0008);
+
+    // Guest writes D3hot -> virtual state transitions, physical PMCSR stays in D0.
+    let eff = cfg.write(0x44, 2, 0x0003);
+    assert_eq!(eff.pm_transition, Some((0, 3)));
+    assert_eq!(cfg.read(0x44, 2), 0x000b);
+    assert_eq!(read_raw_u16(&raw, 0x44) & 0x3, 0, "physical PMCSR must remain in D0");
+
+    // Unsupported D1/D2 writes are ignored when PMC does not advertise them.
+    let eff = cfg.write(0x44, 2, 0x0001);
+    assert_eq!(eff.pm_transition, None);
+    assert_eq!(cfg.read(0x44, 2) & 0x3, 3);
+    let eff = cfg.write(0x44, 2, 0x0002);
+    assert_eq!(eff.pm_transition, None);
+    assert_eq!(cfg.read(0x44, 2) & 0x3, 3);
+
+    // Guest transitions D3hot -> D0.
+    let eff = cfg.write(0x44, 2, 0x0000);
+    assert_eq!(eff.pm_transition, Some((3, 0)));
+    assert_eq!(cfg.read(0x44, 2), 0x0008);
+}
+
+#[test]
+fn pcie_flr_write_is_intercepted_and_masked_from_raw_config_write() {
+    let raw = Arc::new(Mutex::new(sample_xhci_header_with_pm_and_pcie(0x0000)));
+    let (cfg, _header) = VfioConfigSpace::new(Box::new(MemConfigBacking(Arc::clone(&raw))), true).unwrap();
+
+    // Write DevCtl (PCIe cap 0x80 + 8 = 0x88) with FLR (bit 15) + MaxPayload/RelaxedOrd bit (0x0020).
+    let eff = cfg.write(0x88, 2, 0x8020);
+    assert!(eff.flr_requested);
+    assert_eq!(read_raw_u16(&raw, 0x88), 0x0020, "FLR bit must be masked from raw config write");
+
+    // Non-FLR DevCtl write passes through without requesting FLR.
+    let eff = cfg.write(0x88, 2, 0x0040);
+    assert!(!eff.flr_requested);
+    assert_eq!(read_raw_u16(&raw, 0x88), 0x0040);
+}
+
+#[derive(Default)]
+struct FailingStage2State {
+    fail_on_map: usize,
+    maps: usize,
+    mapped: Vec<(u64, usize)>,
+    unmapped: Vec<(u64, usize)>,
+}
+
+struct FailingStage2(Mutex<FailingStage2State>);
+
+impl Stage2Mapper for FailingStage2 {
+    fn map(&self, _host_ptr: *mut u8, _ipa: u64, _size: usize, _writable: bool) -> Result<(), VmmError> {
+        Ok(())
+    }
+
+    unsafe fn map_shared_slice(
+        &self,
+        _host_ptr: *mut u8,
+        ipa: u64,
+        size: usize,
+        _writable: bool,
+        _owner: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Result<(), VmmError> {
+        let mut st = self.0.lock().unwrap();
+        st.maps += 1;
+        if st.maps == st.fail_on_map {
+            return Err(VmmError::NoResources);
+        }
+        st.mapped.push((ipa, size));
+        Ok(())
+    }
+
+    fn unmap(&self, ipa: u64, size: usize) -> Result<(), VmmError> {
+        self.0.lock().unwrap().unmapped.push((ipa, size));
+        Ok(())
+    }
+}
+
+#[test]
+fn bar_stage2_map_failure_rolls_back_and_reports_error() {
+    let memfd = unsafe { libc::memfd_create(c"vfio-bar-test".as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(memfd >= 0);
+    // SAFETY: `memfd` is a freshly created anonymous file descriptor owned by this test.
+    let file = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(memfd) };
+    file.set_len(0x4000).unwrap();
+
+    let m0 = Arc::new(VfioMmapOwner::map(file.as_raw_fd(), 0, 0x1000, true).unwrap());
+    let m1 = Arc::new(VfioMmapOwner::map(file.as_raw_fd(), 0x2000, 0x1000, true).unwrap());
+    let mut bar = VfioBar::prepare(
+        file.as_raw_fd(),
+        BarDef { index: 0, size: 0x4000, kind: BarKind::Mem64 { prefetchable: false } },
+        &super::bars::VfioRegionMeta {
+            index: 0,
+            flags: 0,
+            size: 0x4000,
+            offset: 0,
+            sparse_areas: Vec::new(),
+            msix_mappable: false,
+        },
+        &[],
+        PAGE,
+    )
+    .unwrap();
+    bar.mmaps = vec![
+        PreparedBarMmap { slice: BarMmapSlice { offset: 0x0000, size: 0x1000 }, writable: true, owner: m0 },
+        PreparedBarMmap { slice: BarMmapSlice { offset: 0x2000, size: 0x1000 }, writable: true, owner: m1 },
+    ];
+
+    let stage2 = FailingStage2(Mutex::new(FailingStage2State { fail_on_map: 2, ..Default::default() }));
+    let res = bar.map_into_stage2(0x8000_0000, &stage2);
+    assert!(res.is_err());
+
+    let st = stage2.0.lock().unwrap();
+    assert_eq!(st.mapped, vec![(0x8000_0000, 0x1000)]);
+    assert_eq!(st.unmapped, vec![(0x8000_0000, 0x1000)], "partial map must roll back");
 }

@@ -29,7 +29,7 @@ use ioctl::{
 pub use iommufd::{
     DmaRamRegion, IommufdContainer, select_dma_ram_regions, select_dma_ram_regions_from_spans,
 };
-pub use irqs::{VfioIrqBackend, VfioIrqCaps, VfioIrqManager};
+pub use irqs::{IrqModeSummary, VfioIrqBackend, VfioIrqCaps, VfioIrqManager};
 
 use crate::error::VmmError;
 use crate::os::host_page_size;
@@ -117,6 +117,31 @@ impl VfioPciDevice {
 
             let irqs = VfioIrqManager::new(raw_fd, bdf.requester_id(), intx_gsi, irq_caps, irq_backend);
 
+            let bars_summary: Vec<String> = bar_defs
+                .iter()
+                .map(|def| {
+                    let mmaps = bars[usize::from(def.index)].as_ref().map_or(0, |bar| bar.mmaps.len());
+                    format!("{}:0x{:x}({mmaps})", def.index, def.size)
+                })
+                .collect();
+            let pm_summary = config
+                .pm_snapshot()
+                .map(|pm| format!("0x{:x}(hw_no_soft_rst={})", pm.offset, pm.hw_no_soft_reset));
+            let pcie_summary = config.pcie_cap_offset().map(|off| format!("0x{off:x}"));
+            eprintln!(
+                "guesthouse-vmm: vfio {:02x}:{:02x}.{} attached: reset={} bars=[{}] irq_caps=(intx={},msi={},msix={}) pm={} pcie={}",
+                bdf.bus,
+                bdf.dev,
+                bdf.func,
+                supports_reset,
+                bars_summary.join(","),
+                irq_caps.intx_count,
+                irq_caps.msi_count,
+                irq_caps.msix_count,
+                pm_summary.as_deref().unwrap_or("none"),
+                pcie_summary.as_deref().unwrap_or("none"),
+            );
+
             Ok(Self {
                 bdf,
                 dev_fd,
@@ -144,11 +169,20 @@ impl VfioPciDevice {
         let intx_disabled = (cmd & PCI_COMMAND_INTX_DISABLE) != 0 || !self.config.has_intx();
         let msi = self.config.msi_snapshot();
         let msix = self.config.msix_snapshot();
-        if let Err(err) = self.irqs.sync(intx_disabled, msi.as_ref(), msix.as_ref()) {
-            eprintln!(
-                "guesthouse-vmm: vfio {:02x}:{:02x}.{}: irq sync failed: {err}",
-                self.bdf.bus, self.bdf.dev, self.bdf.func
-            );
+        match self.irqs.sync(intx_disabled, msi.as_ref(), msix.as_ref()) {
+            Ok(Some((from, to))) => {
+                eprintln!(
+                    "guesthouse-vmm: vfio {:02x}:{:02x}.{}: irq mode {from:?} -> {to:?}",
+                    self.bdf.bus, self.bdf.dev, self.bdf.func
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!(
+                    "guesthouse-vmm: vfio {:02x}:{:02x}.{}: irq sync failed: {err}",
+                    self.bdf.bus, self.bdf.dev, self.bdf.func
+                );
+            }
         }
     }
 
@@ -176,7 +210,26 @@ impl PciDevice for VfioPciDevice {
 
     fn config_write(&self, offset: u16, size: usize, val: u64) {
         let effect = self.config.write(offset, size, val);
-        if effect.msi_changed || effect.msix_changed {
+        let mut resync = effect.msi_changed || effect.msix_changed;
+        if let Some((old, new)) = effect.pm_transition {
+            eprintln!(
+                "guesthouse-vmm: vfio {:02x}:{:02x}.{}: virtualized PM state D{old} -> D{new}",
+                self.bdf.bus, self.bdf.dev, self.bdf.func
+            );
+            if new == 0 {
+                resync = true;
+            }
+        }
+        if effect.flr_requested {
+            eprintln!(
+                "guesthouse-vmm: vfio {:02x}:{:02x}.{}: guest PCIe FLR",
+                self.bdf.bus, self.bdf.dev, self.bdf.func
+            );
+            self.irqs.disable_all();
+            self.issue_flr();
+            resync = true;
+        }
+        if resync {
             self.config.apply_command(self.config.guest_command());
             self.sync_irqs();
         }
@@ -213,7 +266,14 @@ impl PciDevice for VfioPciDevice {
         let Some(Some(slot)) = self.bars.get(usize::from(bar)) else {
             return true;
         };
-        slot.map_into_stage2(ipa, self.stage2.as_ref())
+        if let Err(err) = slot.map_into_stage2(ipa, self.stage2.as_ref()) {
+            eprintln!(
+                "guesthouse-vmm: vfio {:02x}:{:02x}.{}: BAR {bar} Stage-2 map at 0x{ipa:x} failed ({err}); falling back to trapped MMIO",
+                self.bdf.bus, self.bdf.dev, self.bdf.func
+            );
+        }
+        // Keep the BAR active on PciBus so trapped pread/pwrite serves MMIO if Stage-2 mapping failed.
+        true
     }
 
     fn on_bar_unmapped(&self, bar: u8, old_ipa: u64) -> bool {

@@ -2,9 +2,9 @@
 //! Virtualized PCI configuration space and MSI/MSI-X capability/table state for VFIO PCI devices.
 //!
 //! Reads pass through to `VFIO_PCI_CONFIG_REGION_INDEX` (`pread64`), while Command (`0x04..0x06`),
-//! BARs (`0x10..0x28`), Expansion ROM (`0x30..0x34`), Interrupt Line/Pin (`0x3c..0x3e`), and
-//! MSI (`0x05`) / MSI-X (`0x11`) capabilities are virtualized so guest writes never program raw
-//! guest addresses into physical hardware registers.
+//! BARs (`0x10..0x28`), Expansion ROM (`0x30..0x34`), Interrupt Line/Pin (`0x3c..0x3e`), Power
+//! Management (`0x01`), MSI (`0x05`), MSI-X (`0x11`), and PCIe DevCtl FLR (`0x10`) are virtualized
+//! or intercepted so guest writes never disrupt physical host state or program raw guest addresses.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -25,6 +25,16 @@ const PCI_INT_LINE_OFFSET: u16 = 0x3c;
 const PCI_INT_PIN_OFFSET: u16 = 0x3d;
 const PCI_CAP_MIN_OFFSET: u16 = 0x40;
 const PCI_MAX_CAPS: usize = 48;
+
+const PCI_CAP_ID_PM: u8 = 0x01;
+const PCI_CAP_ID_EXP: u8 = 0x10;
+const PCI_PM_CTRL_STATE_MASK: u16 = 0x0003;
+const PCI_PM_CTRL_NO_SOFT_RESET: u16 = 1 << 3;
+const PCI_PM_CTRL_PME_ENABLE: u16 = 1 << 8;
+const PCI_PM_CAP_D1: u16 = 1 << 9;
+const PCI_PM_CAP_D2: u16 = 1 << 10;
+const PCI_EXP_DEVCTL_OFFSET: u16 = 8;
+const PCI_EXP_DEVCTL_BCR_FLR: u16 = 1 << 15;
 
 const MSI_CTRL_ENABLE: u16 = 1 << 0;
 const MSI_CTRL_MMC_MASK: u16 = 0x7 << 1;
@@ -388,11 +398,87 @@ impl VfioMsixCap {
     }
 }
 
+/// Virtualized PCI Power Management (`PCI_CAP_ID_PM`) capability.
+///
+/// Physical hardware stays in D0 for the lifetime of the VM so `vfio-pci` never zaps active
+/// KVM Stage-2 BAR mappings or triggers a `NoSoftRst-` soft reset that clears `PCI_COMMAND`.
+/// Guest reads always observe `No_Soft_Reset = 1` in `PMCSR`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VfioPmCap {
+    pub offset: u16,
+    pub next_cap: u8,
+    pub pmc: u16,
+    pub hw_no_soft_reset: bool,
+    pub power_state: u8,
+    pub pme_en: bool,
+}
+
+impl VfioPmCap {
+    pub const CAP_SIZE: u16 = 8;
+
+    fn to_bytes(&self) -> [u8; 8] {
+        let mut raw = [0u8; 8];
+        raw[0] = PCI_CAP_ID_PM;
+        raw[1] = self.next_cap;
+        raw[2..4].copy_from_slice(&self.pmc.to_le_bytes());
+        let mut pmcsr =
+            u16::from(self.power_state & PCI_PM_CTRL_STATE_MASK as u8) | PCI_PM_CTRL_NO_SOFT_RESET;
+        if self.pme_en {
+            pmcsr |= PCI_PM_CTRL_PME_ENABLE;
+        }
+        raw[4..6].copy_from_slice(&pmcsr.to_le_bytes());
+        raw
+    }
+
+    pub fn read(&self, rel_off: u16, size: usize) -> u64 {
+        let raw = self.to_bytes();
+        read_le_bytes(&raw, usize::from(rel_off), size)
+    }
+
+    /// Apply a guest write to the PM capability. Returns `Some((old, new))` on a state change.
+    pub fn write(&mut self, rel_off: u16, size: usize, value: u64) -> Option<(u8, u8)> {
+        let mut raw = self.to_bytes();
+        write_le_bytes(&mut raw, usize::from(rel_off), size.min(4), value);
+        let new_pmcsr = u16::from_le_bytes([raw[4], raw[5]]);
+        self.pme_en = (new_pmcsr & PCI_PM_CTRL_PME_ENABLE) != 0;
+        let requested = (new_pmcsr & PCI_PM_CTRL_STATE_MASK) as u8;
+        let supported = match requested {
+            0 | 3 => true,
+            1 => (self.pmc & PCI_PM_CAP_D1) != 0,
+            2 => (self.pmc & PCI_PM_CAP_D2) != 0,
+            _ => false,
+        };
+        let old = self.power_state;
+        if supported && requested != old {
+            self.power_state = requested;
+            Some((old, requested))
+        } else {
+            None
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.power_state = 0;
+        self.pme_en = false;
+    }
+}
+
+/// Discovered PCI capabilities used by VFIO config virtualization.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParsedPciCaps {
+    pub pm: Option<VfioPmCap>,
+    pub pcie_offset: Option<u16>,
+    pub msi: Option<VfioMsiCap>,
+    pub msix: Option<VfioMsixCap>,
+}
+
 /// What changed after a guest config write.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConfigWriteEffect {
     pub msi_changed: bool,
     pub msix_changed: bool,
+    pub pm_transition: Option<(u8, u8)>,
+    pub flr_requested: bool,
 }
 
 /// Discovered PCI BAR definitions from hardware config header + VFIO region sizes.
@@ -427,15 +513,15 @@ pub fn discover_bars(header: &[u8; 256], region_sizes: &[u64; 6]) -> Vec<BarDef>
     defs
 }
 
-/// Walk the 256-byte standard PCI configuration header capability list and parse MSI / MSI-X.
-pub fn parse_pci_capabilities(header: &[u8; 256]) -> (Option<VfioMsiCap>, Option<VfioMsixCap>) {
+/// Walk the 256-byte standard PCI configuration header capability list and parse PM, PCIe,
+/// MSI, and MSI-X capabilities.
+pub fn parse_all_pci_capabilities(header: &[u8; 256]) -> ParsedPciCaps {
     let status = u16::from_le_bytes([header[PCI_STATUS_OFFSET], header[PCI_STATUS_OFFSET + 1]]);
     if (status & PCI_STATUS_CAP_LIST) == 0 {
-        return (None, None);
+        return ParsedPciCaps::default();
     }
 
-    let mut msi = None;
-    let mut msix = None;
+    let mut caps = ParsedPciCaps::default();
     let mut visited = [false; 64];
     let mut ptr = header[PCI_CAP_PTR_OFFSET] & !0x3;
     let mut steps = 0usize;
@@ -456,11 +542,23 @@ pub fn parse_pci_capabilities(header: &[u8; 256]) -> (Option<VfioMsiCap>, Option
         let next_cap = header[off + 1] & !0x3;
         let ctrl = u16::from_le_bytes([header[off + 2], header[off + 3]]);
 
-        if cap_id == PCI_CAP_ID_MSI && msi.is_none() {
+        if cap_id == PCI_CAP_ID_PM && caps.pm.is_none() && off + 8 <= header.len() {
+            let pmcsr = u16::from_le_bytes([header[off + 4], header[off + 5]]);
+            caps.pm = Some(VfioPmCap {
+                offset: u16::from(ptr),
+                next_cap,
+                pmc: ctrl,
+                hw_no_soft_reset: (pmcsr & PCI_PM_CTRL_NO_SOFT_RESET) != 0,
+                power_state: 0,
+                pme_en: false,
+            });
+        } else if cap_id == PCI_CAP_ID_EXP && caps.pcie_offset.is_none() && off + 12 <= header.len() {
+            caps.pcie_offset = Some(u16::from(ptr));
+        } else if cap_id == PCI_CAP_ID_MSI && caps.msi.is_none() {
             let mmc = ((ctrl & MSI_CTRL_MMC_MASK) >> MSI_CTRL_MMC_SHIFT).min(5);
             let is_64bit = (ctrl & MSI_CTRL_64BIT) != 0;
             let has_pvm = (ctrl & MSI_CTRL_PVM) != 0;
-            msi = Some(VfioMsiCap {
+            caps.msi = Some(VfioMsiCap {
                 offset: u16::from(ptr),
                 next_cap,
                 is_64bit,
@@ -473,13 +571,13 @@ pub fn parse_pci_capabilities(header: &[u8; 256]) -> (Option<VfioMsiCap>, Option
                 msg_data: 0,
                 mask_bits: 0,
             });
-        } else if cap_id == PCI_CAP_ID_MSIX && msix.is_none() && off + 12 <= header.len() {
+        } else if cap_id == PCI_CAP_ID_MSIX && caps.msix.is_none() && off + 12 <= header.len() {
             let num_vectors = ((ctrl & MSIX_CTRL_SIZE_MASK) + 1).max(1);
             let table_bir =
                 u32::from_le_bytes([header[off + 4], header[off + 5], header[off + 6], header[off + 7]]);
             let pba_bir =
                 u32::from_le_bytes([header[off + 8], header[off + 9], header[off + 10], header[off + 11]]);
-            msix = Some(VfioMsixCap {
+            caps.msix = Some(VfioMsixCap {
                 offset: u16::from(ptr),
                 next_cap,
                 num_vectors,
@@ -496,13 +594,21 @@ pub fn parse_pci_capabilities(header: &[u8; 256]) -> (Option<VfioMsiCap>, Option
         ptr = next_cap;
     }
 
-    (msi, msix)
+    caps
+}
+
+/// Walk the 256-byte standard PCI configuration header capability list and parse MSI / MSI-X.
+pub fn parse_pci_capabilities(header: &[u8; 256]) -> (Option<VfioMsiCap>, Option<VfioMsixCap>) {
+    let caps = parse_all_pci_capabilities(header);
+    (caps.msi, caps.msix)
 }
 
 struct VirtualConfigState {
     int_line: u8,
     int_pin: u8,
     guest_command: u16,
+    pm: Option<VfioPmCap>,
+    pcie_offset: Option<u16>,
     msi: Option<VfioMsiCap>,
     msix: Option<VfioMsixCap>,
 }
@@ -515,18 +621,42 @@ pub struct VfioConfigSpace {
 
 impl VfioConfigSpace {
     /// Inspect the initial 256-byte PCI header from `backing` and initialize virtualized
-    /// capability state.
+    /// capability state, waking physical hardware from D1-D3 back to D0 if needed.
     pub fn new(backing: Box<dyn ConfigBacking>, has_intx: bool) -> io::Result<(Self, [u8; 256])> {
         let mut header = [0u8; 256];
         backing.read(0, &mut header)?;
-        let (msi, msix) = parse_pci_capabilities(&header);
+        let caps = parse_all_pci_capabilities(&header);
+        if let Some(ref pm) = caps.pm {
+            let pmcsr_off = usize::from(pm.offset) + 4;
+            let hw_pmcsr = u16::from_le_bytes([header[pmcsr_off], header[pmcsr_off + 1]]);
+            if (hw_pmcsr & PCI_PM_CTRL_STATE_MASK) != 0 {
+                let d0_pmcsr = hw_pmcsr & !PCI_PM_CTRL_STATE_MASK;
+                let _ = backing.write(pm.offset + 4, &d0_pmcsr.to_le_bytes());
+            }
+        }
         let hw_pin = header[PCI_INT_PIN_OFFSET as usize];
         let int_pin = if has_intx && hw_pin != 0 { 1 } else { 0 };
         let cfg = Self {
             backing,
-            state: Mutex::new(VirtualConfigState { int_line: 0, int_pin, guest_command: 0, msi, msix }),
+            state: Mutex::new(VirtualConfigState {
+                int_line: 0,
+                int_pin,
+                guest_command: 0,
+                pm: caps.pm,
+                pcie_offset: caps.pcie_offset,
+                msi: caps.msi,
+                msix: caps.msix,
+            }),
         };
         Ok((cfg, header))
+    }
+
+    pub fn pm_snapshot(&self) -> Option<VfioPmCap> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).pm.clone()
+    }
+
+    pub fn pcie_cap_offset(&self) -> Option<u16> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).pcie_offset
     }
 
     pub fn msi_snapshot(&self) -> Option<VfioMsiCap> {
@@ -569,7 +699,12 @@ impl VfioConfigSpace {
                 PCI_INT_LINE_OFFSET => *byte_slot = state.int_line,
                 PCI_INT_PIN_OFFSET => *byte_slot = state.int_pin,
                 _ => {
-                    if let Some(ref msi) = state.msi
+                    if let Some(ref pm) = state.pm
+                        && pos >= pm.offset
+                        && pos < pm.offset + VfioPmCap::CAP_SIZE
+                    {
+                        *byte_slot = pm.read(pos - pm.offset, 1) as u8;
+                    } else if let Some(ref msi) = state.msi
                         && pos >= msi.offset
                         && pos < msi.offset + msi.size()
                     {
@@ -590,14 +725,18 @@ impl VfioConfigSpace {
     pub fn write(&self, offset: u16, size: usize, value: u64) -> ConfigWriteEffect {
         let n = size.clamp(1, 4);
         let val_bytes = value.to_le_bytes();
+        let mut fwd_bytes = val_bytes;
         let mut effect = ConfigWriteEffect::default();
+        let flr_hi_byte = (PCI_EXP_DEVCTL_BCR_FLR >> 8) as u8;
 
         // Intercept virtualized registers and check if any byte should pass through to hardware.
         let mut passthrough_bytes = Vec::with_capacity(n);
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pm_overlap = false;
             let mut msi_overlap = false;
             let mut msix_overlap = false;
+            let flr_byte_off = state.pcie_offset.map(|base| base + PCI_EXP_DEVCTL_OFFSET + 1);
             for (i, &b) in val_bytes.iter().take(n).enumerate() {
                 let pos = offset.saturating_add(i as u16);
                 if matches!(pos, 0x00..=0x05 | 0x08..=0x0f | 0x10..=0x27 | 0x30..=0x34 | PCI_INT_PIN_OFFSET) {
@@ -605,6 +744,13 @@ impl VfioConfigSpace {
                 }
                 if pos == PCI_INT_LINE_OFFSET {
                     state.int_line = b;
+                    continue;
+                }
+                if let Some(ref pm) = state.pm
+                    && pos >= pm.offset
+                    && pos < pm.offset + VfioPmCap::CAP_SIZE
+                {
+                    pm_overlap = true;
                     continue;
                 }
                 if let Some(ref msi) = state.msi
@@ -621,7 +767,20 @@ impl VfioConfigSpace {
                     msix_overlap = true;
                     continue;
                 }
-                passthrough_bytes.push((pos, b));
+                let mut out_b = b;
+                if flr_byte_off == Some(pos) && (out_b & flr_hi_byte) != 0 {
+                    out_b &= !flr_hi_byte;
+                    fwd_bytes[i] = out_b;
+                    effect.flr_requested = true;
+                }
+                passthrough_bytes.push((pos, out_b));
+            }
+            if pm_overlap && let Some(ref mut pm) = state.pm {
+                let start = offset.max(pm.offset);
+                let end = offset.saturating_add(n as u16).min(pm.offset + VfioPmCap::CAP_SIZE);
+                let shift = usize::from(start - offset) * 8;
+                let sub_len = usize::from(end - start);
+                effect.pm_transition = pm.write(start - pm.offset, sub_len, value >> shift);
             }
             if msi_overlap && let Some(ref mut msi) = state.msi {
                 let start = offset.max(msi.offset);
@@ -639,9 +798,9 @@ impl VfioConfigSpace {
             }
         }
 
-        // Forward remaining non-virtualized bytes (e.g. PCIe device control, PM CSR) to hardware.
+        // Forward remaining non-virtualized bytes (e.g. PCIe device control sans FLR) to hardware.
         if passthrough_bytes.len() == n {
-            let _ = self.backing.write(offset, &val_bytes[..n]);
+            let _ = self.backing.write(offset, &fwd_bytes[..n]);
         } else {
             for (pos, b) in passthrough_bytes {
                 let _ = self.backing.write(pos, &[b]);
@@ -701,11 +860,14 @@ impl VfioConfigSpace {
         None
     }
 
-    /// Reset all virtualized config and MSI/MSI-X state to power-on defaults.
+    /// Reset all virtualized config, PM, and MSI/MSI-X state to power-on defaults.
     pub fn reset(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.int_line = 0;
         state.guest_command = 0;
+        if let Some(ref mut pm) = state.pm {
+            pm.reset();
+        }
         if let Some(ref mut msi) = state.msi {
             msi.reset();
         }
