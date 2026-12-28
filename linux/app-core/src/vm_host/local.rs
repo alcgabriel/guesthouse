@@ -470,6 +470,9 @@ impl LocalHost<'_> {
         let mut daemon = start.spawn(&plan.run_folder, &memory)?;
         self.wait_for_daemon(&mut daemon)?;
         let mut qemu = self.spawn_qemu(&plan, Some(&memory), handed)?;
+        if matches!(plan.boot, crate::vm_args::Boot::Gpu) {
+            crate::agent_broker::spawn_if_present(self.context, &plan.run_folder);
+        }
         // Before Windows is up, so it boots where it will run. A monitor that doesn't answer is
         // the agent's wait to say.
         if !plan.vcpu_pins.is_empty() && self.wait_for_monitor(&mut qemu).is_ok() {
@@ -617,6 +620,7 @@ impl VmHost for LocalHost<'_> {
         }
         self.end_passt();
         self.end_bus_helpers();
+        crate::agent_broker::stop(&self.context.run_folder(None));
         crate::remote_view::end(self.context, None);
         crate::remote_view::sweep_clocks(self.context, machine);
         crate::plugins::end(self.context, None);
@@ -633,6 +637,7 @@ impl VmHost for LocalHost<'_> {
         if qemu_pid(self.context, None).is_none() {
             self.end_passt();
             self.end_bus_helpers();
+            crate::agent_broker::stop(&self.context.run_folder(None));
             crate::remote_view::end(self.context, None);
             crate::plugins::end(self.context, None);
         }
