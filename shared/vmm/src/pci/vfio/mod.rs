@@ -9,6 +9,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod bars;
+pub mod caps;
 pub mod config;
 pub mod ioctl;
 pub mod iommufd;
@@ -33,7 +34,7 @@ pub use irqs::{IrqModeSummary, VfioIrqBackend, VfioIrqCaps, VfioIrqManager};
 
 use crate::error::VmmError;
 use crate::os::host_page_size;
-use crate::pci::bus::{BarDef, PCI_COMMAND_INTX_DISABLE, PciBdf, PciDevice};
+use crate::pci::bus::{BarDef, PCI_COMMAND_INTX_DISABLE, PCI_COMMAND_MEMORY, PciBdf, PciDevice};
 use crate::traits::Stage2Mapper;
 
 /// One physical PCI device passed through to the guest via VFIO cdev + `iommufd`.
@@ -84,7 +85,8 @@ impl VfioPciDevice {
 
             let cfg_meta = query_region_info(raw_fd, VFIO_PCI_CONFIG_REGION_INDEX)?;
             let cfg_backing = Box::new(VfioFdConfig::new(raw_fd, cfg_meta.offset, cfg_meta.size));
-            let (config, header) = VfioConfigSpace::new(cfg_backing, irq_caps.intx_count > 0)?;
+            let (config, header) =
+                VfioConfigSpace::new_with_topology(cfg_backing, irq_caps.intx_count > 0, bdf.bus == 0)?;
 
             let mut region_metas = Vec::with_capacity(6);
             let mut region_sizes = [0u64; 6];
@@ -127,7 +129,12 @@ impl VfioPciDevice {
             let pm_summary = config
                 .pm_snapshot()
                 .map(|pm| format!("0x{:x}(hw_no_soft_rst={})", pm.offset, pm.hw_no_soft_reset));
-            let pcie_summary = config.pcie_cap_offset().map(|off| format!("0x{off:x}"));
+            let pcie_summary = config.pcie_snapshot().map(|pcie| {
+                format!(
+                    "0x{:x}(v{},hw=0x{:x}->0x{:x})",
+                    pcie.offset, pcie.version, pcie.hw_type, pcie.virtual_type
+                )
+            });
             eprintln!(
                 "guesthouse-vmm: vfio {:02x}:{:02x}.{} attached: reset={} bars=[{}] irq_caps=(intx={},msi={},msix={}) pm={} pcie={}",
                 bdf.bus,
@@ -266,11 +273,21 @@ impl PciDevice for VfioPciDevice {
         let Some(Some(slot)) = self.bars.get(usize::from(bar)) else {
             return true;
         };
-        if let Err(err) = slot.map_into_stage2(ipa, self.stage2.as_ref()) {
-            eprintln!(
-                "guesthouse-vmm: vfio {:02x}:{:02x}.{}: BAR {bar} Stage-2 map at 0x{ipa:x} failed ({err}); falling back to trapped MMIO",
-                self.bdf.bus, self.bdf.dev, self.bdf.func
-            );
+        let was_mapped = slot.is_mapped_at(ipa);
+        match slot.map_into_stage2(ipa, self.stage2.as_ref()) {
+            Ok(n) if !was_mapped => {
+                eprintln!(
+                    "guesthouse-vmm: vfio {:02x}:{:02x}.{}: BAR {bar} mapped at 0x{ipa:x} (mmaps={n})",
+                    self.bdf.bus, self.bdf.dev, self.bdf.func
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                eprintln!(
+                    "guesthouse-vmm: vfio {:02x}:{:02x}.{}: BAR {bar} Stage-2 map at 0x{ipa:x} failed ({err}); falling back to trapped MMIO",
+                    self.bdf.bus, self.bdf.dev, self.bdf.func
+                );
+            }
         }
         // Keep the BAR active on PciBus so trapped pread/pwrite serves MMIO if Stage-2 mapping failed.
         true
@@ -284,7 +301,25 @@ impl PciDevice for VfioPciDevice {
     }
 
     fn on_command_changed(&self, command: u16) {
+        let prev = self.config.guest_command();
         self.config.apply_command(command);
+        if command != prev {
+            if (command & PCI_COMMAND_MEMORY) != 0
+                && (prev & PCI_COMMAND_MEMORY) == 0
+                && let Some(Some(bar0)) = self.bars.first()
+            {
+                let dword0 = bar0.read_trapped(self.dev_fd.as_raw_fd(), 0, 4) as u32;
+                eprintln!(
+                    "guesthouse-vmm: vfio {:02x}:{:02x}.{}: cmd 0x{prev:04x} -> 0x{command:04x} bar0[0]=0x{dword0:08x}",
+                    self.bdf.bus, self.bdf.dev, self.bdf.func
+                );
+            } else {
+                eprintln!(
+                    "guesthouse-vmm: vfio {:02x}:{:02x}.{}: cmd 0x{prev:04x} -> 0x{command:04x}",
+                    self.bdf.bus, self.bdf.dev, self.bdf.func
+                );
+            }
+        }
         self.sync_irqs();
     }
 

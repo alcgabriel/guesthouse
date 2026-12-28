@@ -355,6 +355,11 @@ impl VfioBar {
         })
     }
 
+    /// Return whether this BAR is currently mapped into Stage-2 at `ipa`.
+    pub fn is_mapped_at(&self, ipa: u64) -> bool {
+        *self.mapped_ipa.lock().unwrap_or_else(|e| e.into_inner()) == Some(ipa)
+    }
+
     /// Map all mappable sub-slices into Stage-2 at `ipa + slice.offset`. Rolls back on error.
     pub fn map_into_stage2(&self, ipa: u64, stage2: &dyn Stage2Mapper) -> Result<usize, VmmError> {
         let mut guard = self.mapped_ipa.lock().unwrap_or_else(|e| e.into_inner());

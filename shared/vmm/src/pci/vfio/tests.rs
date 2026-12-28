@@ -629,7 +629,7 @@ fn pm_capability_virtualizes_d3_and_no_soft_reset_without_touching_hardware() {
     let pm = parsed.pm.expect("PM capability parsed");
     assert_eq!(pm.offset, 0x40);
     assert!(!pm.hw_no_soft_reset);
-    assert_eq!(parsed.pcie_offset, Some(0x80));
+    assert_eq!(parsed.pcie.as_ref().map(|p| p.offset), Some(0x80));
 
     // Guest always sees D0 initially with NoSoftRst+ (bit 3 = 1).
     assert_eq!(cfg.read(0x44, 2), 0x0008);
@@ -655,19 +655,160 @@ fn pm_capability_virtualizes_d3_and_no_soft_reset_without_touching_hardware() {
 }
 
 #[test]
-fn pcie_flr_write_is_intercepted_and_masked_from_raw_config_write() {
+fn pcie_flr_write_is_intercepted_and_not_forwarded_to_hardware() {
     let raw = Arc::new(Mutex::new(sample_xhci_header_with_pm_and_pcie(0x0000)));
     let (cfg, _header) = VfioConfigSpace::new(Box::new(MemConfigBacking(Arc::clone(&raw))), true).unwrap();
 
     // Write DevCtl (PCIe cap 0x80 + 8 = 0x88) with FLR (bit 15) + MaxPayload/RelaxedOrd bit (0x0020).
     let eff = cfg.write(0x88, 2, 0x8020);
     assert!(eff.flr_requested);
-    assert_eq!(read_raw_u16(&raw, 0x88), 0x0020, "FLR bit must be masked from raw config write");
+    assert_eq!(cfg.read(0x88, 2), 0x0020, "DevCtl virtualized without latching FLR bit");
+    assert_eq!(read_raw_u16(&raw, 0x88), 0x0000, "PCIe cap writes must not reach physical hardware");
 
-    // Non-FLR DevCtl write passes through without requesting FLR.
+    // Non-FLR DevCtl write updates virtualized DevCtl without requesting FLR or touching hardware.
     let eff = cfg.write(0x88, 2, 0x0040);
     assert!(!eff.flr_requested);
-    assert_eq!(read_raw_u16(&raw, 0x88), 0x0040);
+    assert_eq!(cfg.read(0x88, 2), 0x0040);
+    assert_eq!(read_raw_u16(&raw, 0x88), 0x0000);
+}
+
+#[test]
+fn pcie_endpoint_on_root_bus_becomes_rciep_and_zeros_link_regs() {
+    // Mirror AMD Matisse 31:00.3 PCIe v2 Endpoint at 0x64 followed by MSI at 0xa0.
+    let mut header = vec![0u8; 4096];
+    header[0x00..0x02].copy_from_slice(&0x1022u16.to_le_bytes());
+    header[0x02..0x04].copy_from_slice(&0x149cu16.to_le_bytes());
+    header[0x06..0x08].copy_from_slice(&0x0010u16.to_le_bytes()); // Cap list
+    header[0x34] = 0x64;
+
+    // PCIe v2 Endpoint (type 0x0) with Slot bit (bit 8) set.
+    header[0x64] = 0x10;
+    header[0x65] = 0xa0;
+    header[0x66..0x68].copy_from_slice(&0x0102u16.to_le_bytes());
+    // DevCap: MPS=256 (1), L0s/L1 latency bits (0x0fc0), RBE (bit 15), FLR (bit 28).
+    header[0x68..0x6c].copy_from_slice(&0x1000_8fc1u32.to_le_bytes());
+    // DevCtl: RelaxedOrd (0x10) + NoSnoop (0x800).
+    header[0x6c..0x6e].copy_from_slice(&0x0810u16.to_le_bytes());
+    // DevSta: error + TransPend bits set -> cleared in virtual view.
+    header[0x6e..0x70].copy_from_slice(&0x002fu16.to_le_bytes());
+    // LnkCap, LnkCtl, LnkSta (16GT/s x16, ASPM L0s/L1).
+    header[0x70..0x74].copy_from_slice(&0x0003_cf04u32.to_le_bytes());
+    header[0x74..0x76].copy_from_slice(&0x0043u16.to_le_bytes());
+    header[0x76..0x78].copy_from_slice(&0x1104u16.to_le_bytes());
+    // DevCap2: completion timeout + LTR/TPH/10-bit tag/OBFF/ExtFmt/EETLPPrefix.
+    header[0x88..0x8c].copy_from_slice(&0x003f_381fu32.to_le_bytes());
+    header[0x8c..0x8e].copy_from_slice(&0x0400u16.to_le_bytes()); // DevCtl2
+    // LnkCap2, LnkCtl2, LnkSta2.
+    header[0x90..0x94].copy_from_slice(&0x0000_001eu32.to_le_bytes());
+    header[0x94..0x96].copy_from_slice(&0x0004u16.to_le_bytes());
+    header[0x96..0x98].copy_from_slice(&0x001fu16.to_le_bytes());
+
+    // MSI at 0xa0 (next = 0).
+    header[0xa0] = PCI_CAP_ID_MSI;
+    header[0xa1] = 0x00;
+    header[0xa2..0xa4].copy_from_slice(&0x0086u16.to_le_bytes());
+
+    let raw = Arc::new(Mutex::new(header));
+    let (cfg, _hdr) = VfioConfigSpace::new(Box::new(MemConfigBacking(Arc::clone(&raw))), true).unwrap();
+
+    // Type rewritten 0x0 -> 0x9 (RC_END), Slot bit cleared, version 2 preserved.
+    assert_eq!(cfg.read(0x66, 2), 0x0092);
+    // L0s/L1 latency cleared; RBE + FLR + MPS preserved.
+    assert_eq!(cfg.read(0x68, 4), 0x1000_8001);
+    assert_eq!(cfg.read(0x6c, 2), 0x0810);
+    assert_eq!(cfg.read(0x6e, 2), 0x0000);
+    // Link/Link2 registers zeroed.
+    assert_eq!(cfg.read(0x70, 4), 0);
+    assert_eq!(cfg.read(0x74, 2), 0);
+    assert_eq!(cfg.read(0x76, 2), 0);
+    assert_eq!(cfg.read(0x90, 4), 0);
+    assert_eq!(cfg.read(0x94, 2), 0);
+    assert_eq!(cfg.read(0x96, 2), 0);
+    // DevCap2 fabric bits cleared; DevCtl2 starts at 0 and is virtualized.
+    assert_eq!(cfg.read(0x88, 4), 0x0000_001f);
+    assert_eq!(cfg.read(0x8c, 2), 0x0000);
+    let eff = cfg.write(0x8c, 2, 0x0010);
+    assert!(!eff.flr_requested);
+    assert_eq!(cfg.read(0x8c, 2), 0x0010);
+    assert_eq!(read_raw_u16(&raw, 0x8c), 0x0400, "DevCtl2 write must not touch hardware");
+
+    // Link writes are ignored and never forwarded to hardware.
+    cfg.write(0x74, 2, 0x00ff);
+    assert_eq!(cfg.read(0x74, 2), 0);
+    assert_eq!(read_raw_u16(&raw, 0x74), 0x0043);
+
+    // DevCtl FLR write triggers flr_requested without latching or forwarding.
+    let eff = cfg.write(0x6c, 2, 0x8810);
+    assert!(eff.flr_requested);
+    assert_eq!(cfg.read(0x6c, 2), 0x0810);
+    assert_eq!(read_raw_u16(&raw, 0x6c), 0x0810);
+
+    // Reset restores initial DevCtl and clears DevCtl2.
+    cfg.write(0x6c, 2, 0x0020);
+    cfg.reset();
+    assert_eq!(cfg.read(0x6c, 2), 0x0810);
+    assert_eq!(cfg.read(0x8c, 2), 0x0000);
+}
+
+#[test]
+fn extended_config_space_hidden_and_writes_blocked() {
+    let mut header = vec![0u8; 4096];
+    header[0x00..0x02].copy_from_slice(&0x1022u16.to_le_bytes());
+    header[0x02..0x04].copy_from_slice(&0x149cu16.to_le_bytes());
+    // VSEC at 0x100, AER at 0x150, ACS at 0x2a0, TPH at 0x370.
+    header[0x100..0x104].copy_from_slice(&0x1501_000bu32.to_le_bytes());
+    header[0x150..0x154].copy_from_slice(&0x2a02_0001u32.to_le_bytes());
+    header[0x2a0..0x2a4].copy_from_slice(&0x3701_000du32.to_le_bytes());
+    header[0x370..0x374].copy_from_slice(&0x0001_0017u32.to_le_bytes());
+
+    let raw = Arc::new(Mutex::new(header));
+    let (cfg, _hdr) = VfioConfigSpace::new(Box::new(MemConfigBacking(Arc::clone(&raw))), true).unwrap();
+
+    for off in [0x100u16, 0x150, 0x2a0, 0x370, 0xffc] {
+        assert_eq!(cfg.read(off, 4), 0, "extended cap at 0x{off:x} must read as 0");
+        cfg.write(off, 4, 0xdead_beef);
+    }
+    // Cross-boundary read/write starting at 0xfe must mask bytes at 0x100+.
+    assert_eq!(cfg.read(0xfe, 4), 0);
+    cfg.write(0xfe, 4, 0xffff_0000);
+
+    let guard = raw.lock().unwrap();
+    assert_eq!(&guard[0x100..0x104], &0x1501_000bu32.to_le_bytes());
+    assert_eq!(&guard[0x150..0x154], &0x2a02_0001u32.to_le_bytes());
+    assert_eq!(&guard[0x2a0..0x2a4], &0x3701_000du32.to_le_bytes());
+    assert_eq!(&guard[0x370..0x374], &0x0001_0017u32.to_le_bytes());
+}
+
+#[test]
+fn pcie_cap_does_not_overlap_following_capability() {
+    let mut header = vec![0u8; 256];
+    header[0x00..0x02].copy_from_slice(&0x1022u16.to_le_bytes());
+    header[0x02..0x04].copy_from_slice(&0x149cu16.to_le_bytes());
+    header[0x06..0x08].copy_from_slice(&0x0010u16.to_le_bytes());
+    header[0x34] = 0x64;
+
+    // Compact PCIe v1 cap at 0x64 (20 bytes -> 0x78).
+    header[0x64] = 0x10;
+    header[0x65] = 0x78;
+    header[0x66..0x68].copy_from_slice(&0x0001u16.to_le_bytes()); // v1 endpoint
+
+    // MSI cap immediately after at 0x78.
+    header[0x78] = PCI_CAP_ID_MSI;
+    header[0x79] = 0x00;
+    header[0x7a..0x7c].copy_from_slice(&0x0086u16.to_le_bytes());
+
+    let raw = Arc::new(Mutex::new(header));
+    let (cfg, hdr) = VfioConfigSpace::new(Box::new(MemConfigBacking(Arc::clone(&raw))), true).unwrap();
+    let parsed = parse_all_pci_capabilities(&hdr);
+    let pcie = parsed.pcie.expect("PCIe cap parsed");
+    assert_eq!(pcie.cap_size, 0x14);
+    assert_eq!(pcie.offset + pcie.cap_size, 0x78);
+
+    // Reads/writes at 0x78 hit MSI, not PCIe.
+    assert_eq!(cfg.read(0x78, 1), u64::from(PCI_CAP_ID_MSI));
+    let eff = cfg.write(0x7a, 2, 0x0087);
+    assert!(eff.msi_changed);
+    assert_eq!(cfg.read(0x7a, 2), 0x0087);
 }
 
 #[derive(Default)]
