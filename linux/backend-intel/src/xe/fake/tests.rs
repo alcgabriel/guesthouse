@@ -26,7 +26,7 @@ fn each_tile_layout_fills_its_tile_once_and_tiles_follow_along_the_pitch() {
 use crate::xe_query::Engine;
 
 fn buffer() -> NewBuffer {
-    NewBuffer { size: 0x1000, placement: 1, flags: 0, cpu_caching: abi::CPU_CACHING_WRITE_BACK }
+    NewBuffer { size: 0x1000, placement: 1, flags: 0, vm_id: 0, cpu_caching: abi::CPU_CACHING_WRITE_BACK }
 }
 
 fn map(buffer: u32, address: u64) -> BindOp {
@@ -344,4 +344,27 @@ fn any_call_can_be_failed_and_everything_made_is_counted() {
     xe.destroy_vm(vm).unwrap();
     assert_eq!(xe.live(), 0);
     assert_eq!(xe.calls_named("create_buffer").len(), 2);
+}
+
+#[test]
+fn a_vm_private_buffer_binds_only_to_its_vm_cannot_export_and_maps_for_cpu() {
+    let mut xe = FakeXe::default();
+    let missing = NewBuffer { vm_id: 99, ..buffer() };
+    assert_eq!(xe.create_buffer(&missing).unwrap_err().raw_os_error(), Some(libc::ENOENT));
+    let owner = xe.create_vm(0).unwrap();
+    let other = xe.create_vm(0).unwrap();
+    let private = xe.create_buffer(&NewBuffer { vm_id: owner, ..buffer() }).unwrap();
+    xe.bind(owner, &map(private, 0x1_0000), None).unwrap();
+    assert_eq!(xe.bind(other, &map(private, 0x2_0000), None).unwrap_err().raw_os_error(), Some(libc::EINVAL));
+    assert_eq!(xe.export_buffer(private).unwrap_err().raw_os_error(), Some(libc::EINVAL));
+    let mut view = xe.map_buffer(private, 0x1000).unwrap();
+    assert!(view.write(0, &[0x11, 0x22, 0x33, 0x44]));
+    let mut read = [0u8; 4];
+    assert!(view.read(0, &mut read));
+    assert_eq!(read, [0x11, 0x22, 0x33, 0x44]);
+    drop(view);
+    xe.close_buffer(private).unwrap();
+    xe.destroy_vm(owner).unwrap();
+    xe.destroy_vm(other).unwrap();
+    assert_eq!(xe.live(), 0);
 }

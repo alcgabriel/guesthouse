@@ -232,6 +232,8 @@ struct State {
     buffers: HashMap<u32, Arc<Bytes>>,
     /// How the CPU caches each buffer, which decides the page-table entries it may be bound with.
     cpu_caching: HashMap<u32, u16>,
+    /// The owning VM of each buffer (`0` for shared/exportable buffers).
+    buffer_vm: HashMap<u32, u32>,
     queues: HashMap<u32, Queue>,
     timelines: HashMap<u32, Timeline>,
     /// Eventfds to add one to when a timeline reaches a point: the timeline, the point, the fd.
@@ -828,10 +830,14 @@ impl Xe for FakeXe {
         if buffer.size == 0 || buffer.placement == 0 || !buffer.size.is_multiple_of(0x1000) {
             return Err(errno(libc::EINVAL));
         }
+        if buffer.vm_id != 0 && !state.vms.contains_key(&buffer.vm_id) {
+            return Err(errno(libc::ENOENT));
+        }
         let bytes = Bytes::new(usize::try_from(buffer.size).map_err(|_| errno(libc::ENOMEM))?)?;
         let id = state.new_id();
         state.buffers.insert(id, Arc::new(bytes));
         state.cpu_caching.insert(id, buffer.cpu_caching);
+        state.buffer_vm.insert(id, buffer.vm_id);
         Ok(id)
     }
 
@@ -840,6 +846,7 @@ impl Xe for FakeXe {
         state.enter(Call::CloseBuffer(handle))?;
         // A map or a binding made earlier keeps its own hold on the bytes, as a real one does.
         state.cpu_caching.remove(&handle);
+        state.buffer_vm.remove(&handle);
         state.buffers.remove(&handle).map(drop).ok_or_else(|| errno(libc::ENOENT))
     }
 
@@ -858,6 +865,9 @@ impl Xe for FakeXe {
     fn export_buffer(&mut self, handle: u32) -> io::Result<OwnedFd> {
         let mut state = self.state();
         state.enter(Call::ExportBuffer(handle))?;
+        if state.buffer_vm.get(&handle).copied().unwrap_or(0) != 0 {
+            return Err(errno(libc::EINVAL));
+        }
         let bytes = state.buffers.get(&handle).ok_or_else(|| errno(libc::ENOENT))?;
         bytes.file.try_clone()
     }
@@ -872,6 +882,10 @@ impl Xe for FakeXe {
         let host = match op.op {
             abi::BIND_MAP => {
                 let bytes = state.buffers.get(&op.buffer).ok_or_else(|| errno(libc::ENOENT))?;
+                let owner_vm = state.buffer_vm.get(&op.buffer).copied().unwrap_or(0);
+                if owner_vm != 0 && owner_vm != vm {
+                    return Err(errno(libc::EINVAL));
+                }
                 let write_back = state.cpu_caching.get(&op.buffer) == Some(&abi::CPU_CACHING_WRITE_BACK);
                 if write_back && !pat::coherent(op.pat_index) {
                     return Err(errno(libc::EINVAL));
