@@ -206,8 +206,8 @@ fn lifecycle_commands_emit_json_and_route_steps_to_stderr() {
     scratch.program("program/guesthouse-task", "#!/bin/sh\nexit 0\n");
     let (starting, _) = json_ok(&context, "start lab --no-wait --json");
     assert_eq!(starting["state"], "starting");
-    assert_eq!(starting["waited"], false);
-    assert_eq!(starting["already_running"], false);
+    assert_eq!((&starting["waited"], &starting["already_running"]), (&false.into(), &false.into()));
+    wait_for_the_task(&context);
 
     // A failing waited start writes task progress to stderr and ONLY JSON error to stdout.
     context.make_run_folder(None).unwrap();
@@ -220,7 +220,7 @@ fn lifecycle_commands_emit_json_and_route_steps_to_stderr() {
     };
     scratch.write("record.json", serde_json::to_string(&record).unwrap());
     let script = format!(
-        "#!/bin/sh\nsleep 0.2\necho '10:00:00 start Starting the VM'\ncat '{}' > '{}'\n",
+        "#!/bin/sh\ni=0\nuntil grep -Eq '\"pid\": ?'$$'[,}}]' '{1}' || [ $i -ge 200 ]; do sleep 0.05; i=$((i + 1)); done\necho '10:00:00 start Starting the VM'\nmv '{0}' '{1}'\n",
         scratch.path("record.json").display(),
         file.display()
     );
@@ -919,8 +919,8 @@ fn macos_install_json_reports_manual_completion_and_remote_access_warns_to_stder
     assert_eq!(mac_nowait["installed"], false);
     assert_eq!(mac_nowait["manual_completion_required"], true);
     assert_eq!(mac_nowait["macos"], true);
-    assert_eq!(mac_nowait["waited"], false);
-    assert_eq!(mac_nowait["state"], "installing");
+    assert_eq!((&mac_nowait["waited"], &mac_nowait["state"]), (&false.into(), &"installing".into()));
+    wait_for_the_task(&context);
 
     context.make_run_folder(None).unwrap();
     let record = crate::tasks::task_path(&context, None);
@@ -929,7 +929,7 @@ fn macos_install_json_reports_manual_completion_and_remote_access_warns_to_stder
     let install_script = format!(
         "#!/bin/sh\ntries=0\nuntil grep -Eq '\"pid\": ?'$$'[,}}]' '{record}' 2>/dev/null || [ $tries -ge 100 ]; do\n  \
          sleep 0.05\n  tries=$((tries + 1))\ndone\ncp '{done}' '{target}'\n\
-         echo '{{\"action\":\"install\",\"machine\":\"mac\"}}' > '{record}'\n",
+         echo '{{\"action\":\"install\",\"machine\":\"mac\"}}' > '{record}.new'\nmv '{record}.new' '{record}'\n",
         record = record.display(),
         done = mac_done_json.display(),
         target = mac_folder.join("machine.json").display(),
