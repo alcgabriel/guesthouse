@@ -53,6 +53,7 @@ libc = "0.2"
 [dev-dependencies]
 guesthouse-backend-standin.workspace = true
 guesthouse-backend-nvidia = { workspace = true, features = ["fake-rm"] }
+serde_json = "1"
 
 [lints]
 workspace = true
