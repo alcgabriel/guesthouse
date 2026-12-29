@@ -61,9 +61,14 @@ fn a_setting_a_kind_of_machine_does_not_have_is_refused() {
         refused(&context, "set work screen 1920x1080"),
         "screen is only for a Windows machine with GPU-PV or a macOS machine."
     );
+    assert_eq!(said(&context, "set desk network none").1, Ok(()));
+    assert_eq!(load(&context, "desk").unwrap().network_mode, Mode::None);
+    assert_eq!(said(&context, "set desk network nat").1, Ok(()));
+    assert_eq!(said(&context, "set desk network off").1, Ok(()));
+    assert_eq!(load(&context, "desk").unwrap().network_mode, Mode::None);
     assert_eq!(
-        refused(&context, "set desk network none"),
-        "An Ubuntu machine's network is fixed, with its SSH port forwarded."
+        refused(&context, "set desk network bridged"),
+        "An Ubuntu machine's network can be nat or none, not bridged."
     );
     assert_eq!(
         refused(&context, "forward desk add tcp 8080 80"),
@@ -86,7 +91,10 @@ fn the_network_the_bridge_and_the_shared_folder_are_set_by_the_pages_calls() {
     assert!(!machine.mac.is_empty(), "a bridged machine gets an address of its own");
     assert_eq!(said(&context, "set work bridge br1").1, Ok(()));
     assert_eq!(load(&context, "work").unwrap().bridge, "br1");
-    assert_eq!(refused(&context, "set work network wifi"), "The network is nat, none or bridged.");
+    assert_eq!(refused(&context, "set work network wifi"), "The network is nat, none (or off) or bridged.");
+    assert_eq!(said(&context, "set work network off").1, Ok(()));
+    assert_eq!(load(&context, "work").unwrap().network_mode, Mode::None);
+    assert_eq!(said(&context, "set work network bridged").1, Ok(()));
     assert_eq!(refused(&context, "set work passt on"), "passt is for the NAT network.");
     let folder = scratch.path("home/shared");
     fs::create_dir_all(&folder).unwrap();

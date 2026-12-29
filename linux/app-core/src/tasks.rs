@@ -413,7 +413,8 @@ mod tests {
     fn tasks_launched_at_the_same_moment_get_a_slot_each() {
         let scratch = Scratch::new();
         let context = with_real_tasks(&scratch, "#!/bin/sh\nwhile :; do sleep 0.1; done\n");
-        let ids: Vec<String> = (0..SLOTS).map(|number| format!("machine-{number}")).collect();
+        let mut ids: Vec<String> = (0..SLOTS).map(|number| format!("machine-{number}")).collect();
+        ids.sort();
         let together = std::sync::Barrier::new(ids.len());
         let start_one = |id: &String| {
             let machine = Machine::new(id, id, "/d", "/v");
@@ -444,7 +445,8 @@ mod tests {
         let scratch = Scratch::new();
         let context = with_real_tasks(&scratch, "#!/bin/sh\nexec sleep 60\n");
         let start = |id: &str| launch(&context, "start", &Machine::new(id, id, "/d", "/v"), &[], None);
-        let ids: Vec<String> = (0..SLOTS).map(|number| format!("machine-{number}")).collect();
+        let mut ids: Vec<String> = (0..SLOTS).map(|number| format!("machine-{number}")).collect();
+        ids.sort();
         let mut started = Vec::new();
         for id in &ids {
             let task = start(id).unwrap();

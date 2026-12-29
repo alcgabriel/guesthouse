@@ -413,11 +413,17 @@ pub(super) fn set(
             }
         }
         "network" => {
-            not_for_ubuntu(&machine)?;
             must_be_off(context, &machine)?;
-            let mode = Mode::ALL.iter().find(|mode| mode.name().eq_ignore_ascii_case(value));
-            let mode = mode.ok_or_else(|| Failure::new("The network is nat, none or bridged."))?;
-            set_network(context, &mut machine, *mode)?;
+            let mode = if value.eq_ignore_ascii_case("off") {
+                Some(Mode::None)
+            } else {
+                Mode::ALL.iter().copied().find(|mode| mode.name().eq_ignore_ascii_case(value))
+            };
+            let mode = mode.ok_or_else(|| Failure::new("The network is nat, none (or off) or bridged."))?;
+            if machine.kind == Kind::Linux && mode == Mode::Bridged {
+                return Err(Failure::new("An Ubuntu machine's network can be nat or none, not bridged."));
+            }
+            set_network(context, &mut machine, mode)?;
             return said(out, key, mode.name());
         }
         "passt" => {

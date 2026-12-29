@@ -12,7 +12,7 @@ use crate::testing::{Scratch, scratch_context};
 use crate::token_change::next_token_file;
 use crate::vm_host::stand_in::RecordingHost;
 use guesthouse_remote_view_core::switch::SWITCH_FILE;
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _};
 use std::process::{Child, Stdio};
 
 fn qemu_io(disk: &str, command: &str) -> bool {
@@ -762,4 +762,109 @@ fn a_raw_machines_copy_has_its_snapshots_and_says_what_they_take() {
     crate::snapshots::go_back(&mut task, &first).unwrap();
     assert_eq!(time_of(&context, &copy).0, 1);
     assert_eq!(time_of(&context, &source), (4, true), "the original goes nowhere");
+}
+
+#[test]
+fn copy_with_cp_preserves_contents_and_mode_with_nocow_match() {
+    let scratch = Scratch::new();
+    let src = scratch.write("src.raw", b"hello-nocow-reflink");
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o640)).unwrap();
+    let dst = scratch.path("dst.raw");
+    copy_with_cp(&src, &dst).unwrap();
+    assert_eq!(fs::read(&dst).unwrap(), b"hello-nocow-reflink");
+    assert_eq!(fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o640);
+}
+
+#[test]
+fn copy_with_cp_and_shares_blocks_handle_mixed_nocow_directories() {
+    use rustix::fs::{IFlags, ioctl_getflags, ioctl_setflags};
+    use std::os::unix::fs::FileExt;
+
+    let scratch = Scratch::new();
+    let cow_dir = scratch.path("cow");
+    let nocow_dir = scratch.path("nocow");
+    fs::create_dir_all(&cow_dir).unwrap();
+    fs::create_dir_all(&nocow_dir).unwrap();
+
+    let set_nocow = |dir: &Path, enabled: bool| -> bool {
+        let Ok(file) = File::open(dir) else { return false };
+        let Ok(mut flags) = ioctl_getflags(&file) else { return false };
+        flags.set(IFlags::NOCOW, enabled);
+        ioctl_setflags(&file, flags).is_ok()
+    };
+    if !set_nocow(&cow_dir, false) || !set_nocow(&nocow_dir, true) {
+        return; // Filesystem does not support FS_IOC_GETFLAGS / FS_NOCOW_FL (e.g. tmpfs).
+    }
+    let has_nocow = |path: &Path| ioctl_getflags(File::open(path).unwrap()).unwrap().contains(IFlags::NOCOW);
+    assert!(!has_nocow(&cow_dir), "cow_dir must not have +C");
+    assert!(has_nocow(&nocow_dir), "nocow_dir must retain +C");
+
+    let payload = vec![0x5Au8; 128 << 10];
+    let cow_src = cow_dir.join("src.raw");
+    let nocow_src = nocow_dir.join("src.raw");
+    for (path, fill_byte, expect_nocow) in [(&cow_src, 0x11u8, false), (&nocow_src, 0x22u8, true)] {
+        let mut data = payload.clone();
+        data[..4096].fill(fill_byte);
+        let file = File::create(path).unwrap();
+        file.write_all_at(&data, 0).unwrap();
+        file.sync_all().unwrap();
+        assert_eq!(has_nocow(path), expect_nocow, "{}", path.display());
+    }
+
+    // Skip if filesystem supports FS_NOCOW_FL but not FICLONE (e.g. ext4).
+    let probe_dst = cow_dir.join("probe.raw");
+    let ficlone_ok = {
+        let src = File::open(&cow_src).unwrap();
+        let dst = OpenOptions::new().write(true).create_new(true).open(&probe_dst).unwrap();
+        ioctl_ficlone(&dst, &src).is_ok()
+    };
+    let _ = fs::remove_file(&probe_dst);
+    if !ficlone_ok {
+        return;
+    }
+
+    // Negative control: raw FICLONE across mismatched COW/NOCOW fails without match_nocow_flag.
+    for (name, src_path, dst_dir) in
+        [("cow_to_nocow", &cow_src, &nocow_dir), ("nocow_to_cow", &nocow_src, &cow_dir)]
+    {
+        let raw_fail = dst_dir.join(format!("unmatched-{name}.raw"));
+        let src = File::open(src_path).unwrap();
+        let dst = OpenOptions::new().write(true).create_new(true).open(&raw_fail).unwrap();
+        let err = ioctl_ficlone(&dst, &src).unwrap_err();
+        drop(dst);
+        let _ = fs::remove_file(&raw_fail);
+        assert_eq!(err, rustix::io::Errno::INVAL, "{name}: {err:?}");
+    }
+
+    // All 4 combinations must succeed via shares_blocks, copy_with_cp, and copy_raw with matched +C.
+    let cases = [
+        ("cow_to_cow", &cow_src, &cow_dir),
+        ("cow_to_nocow", &cow_src, &nocow_dir),
+        ("nocow_to_cow", &nocow_src, &cow_dir),
+        ("nocow_to_nocow", &nocow_src, &nocow_dir),
+    ];
+    for (name, src_path, dst_dir) in cases {
+        let expected_nocow = has_nocow(src_path);
+        let expected_bytes = fs::read(src_path).unwrap();
+        assert!(shares_blocks(src_path, dst_dir), "shares_blocks should be true for {name}");
+
+        let dst_path = dst_dir.join(format!("cp-{name}.raw"));
+        copy_with_cp(src_path, &dst_path).unwrap();
+        assert_eq!(has_nocow(&dst_path), expected_nocow, "NOCOW mismatch for {name}");
+        assert_eq!(fs::read(&dst_path).unwrap(), expected_bytes, "bytes mismatch for {name}");
+
+        let raw_dst = dst_dir.join(format!("raw-{name}.raw"));
+        let src_file = File::open(src_path).unwrap();
+        crate::disk_image::whole::copy_raw(&src_file, &raw_dst, "The copy", &|bytes| {
+            panic!("expected reflink for {name}, got full copy of {bytes} bytes");
+        })
+        .unwrap();
+        assert_eq!(has_nocow(&raw_dst), expected_nocow, "copy_raw NOCOW mismatch for {name}");
+        assert_eq!(fs::read(&raw_dst).unwrap(), expected_bytes, "copy_raw bytes mismatch for {name}");
+
+        // Overwriting dst must leave src unchanged (COW isolation).
+        let overwrite = vec![0xEEu8; 4096];
+        OpenOptions::new().write(true).open(&dst_path).unwrap().write_all_at(&overwrite, 0).unwrap();
+        assert_eq!(fs::read(src_path).unwrap(), expected_bytes, "src mutated after writing {name}");
+    }
 }

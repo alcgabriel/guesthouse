@@ -722,3 +722,28 @@ fn command_enforces_share_restrictions_and_mandatory_confinement() {
     let cmd = run_str(&machines, &["command", "confined-clean"]).unwrap();
     assert!(cmd.contains("--require-sandbox \\\n  1"), "{cmd}");
 }
+
+#[test]
+fn set_network_off_alias_selects_none_mode() {
+    let temp = tempfile::tempdir().unwrap();
+    let machines = temp.path().join("Machines");
+    let vm_dir = machines.join("net-test");
+    fs::create_dir_all(&vm_dir).unwrap();
+    fs::write(vm_dir.join("disk.img"), b"").unwrap();
+    fs::write(vm_dir.join("code.fd"), b"").unwrap();
+    fs::write(vm_dir.join("vars.fd"), b"").unwrap();
+    fs::write(
+        vm_dir.join("machine.json"),
+        serde_json::json!({
+            "name": "NetTest", "kind": "linux", "cores": 2, "memory_mb": 2048,
+            "disk": "disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd",
+            "network": { "mode": "nat" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let _ = run_str(&machines, &["set", "net-test", "network", "off"]).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(vm_dir.join("machine.json")).unwrap()).unwrap();
+    assert_eq!(saved["network"]["mode"], "none");
+}
