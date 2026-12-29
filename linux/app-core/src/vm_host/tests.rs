@@ -445,26 +445,35 @@ fn a_machine_that_cant_be_jailed_doesnt_start_unless_allowed() {
     assert_eq!((read_pid(&daemon), read_pid(&qemu)), (None, None), "nothing ran");
 }
 
+/// A pretend daemon that writes its environment to the file that comes back.
+fn daemon_that_shows_its_environment(scratch: &Scratch, pid: &Path) -> PathBuf {
+    let seen = scratch.path("daemon-environment");
+    let program = format!(
+        "#!/bin/sh\nenv > {}\necho $$ > {}\ntouch \"$1/run/vgpu.sock\" \"$1/run/global.sock\"\nexec sleep {PRETEND_LIFE_SECONDS}\n",
+        seen.display(),
+        pid.display()
+    );
+    scratch.program("bin/guesthouse-daemon", &program);
+    seen
+}
+
 #[test]
 fn a_machine_allowed_to_start_unjailed_tells_the_daemon_and_its_row() {
     let scratch = Scratch::new();
     let mut context = scratch_context(&scratch);
     let (daemon, qemu) = pretend_programs(&scratch, &mut context);
-    let seen = scratch.path("daemon-environment");
-    let daemon_program = format!(
-        "#!/bin/sh\nenv > {}\necho $$ > {}\ntouch \"$1/run/vgpu.sock\" \"$1/run/global.sock\"\nexec sleep {PRETEND_LIFE_SECONDS}\n",
-        seen.display(),
-        daemon.display()
-    );
-    scratch.program("bin/guesthouse-daemon", &daemon_program);
+    let seen = daemon_that_shows_its_environment(&scratch, &daemon);
     context.agent = Arc::new(ScriptedAgent::answering(&["up"]));
     let (machine, plan) = windows_plan(&context);
+    let machine = Machine { name: "Büro \"PC\" 1".into(), ..machine };
     let started = LocalHost::new(&context).start(&plan, &machine);
     left_running(&qemu);
     end_pretend_program(&qemu);
     end_pretend_program(&daemon);
     assert_eq!(started, Ok(()));
-    assert!(fs::read_to_string(&seen).unwrap().contains("GUESTHOUSE_JAIL=off"));
+    let environment = fs::read_to_string(&seen).unwrap();
+    assert!(environment.contains("GUESTHOUSE_JAIL=off"));
+    assert!(environment.lines().any(|line| line == "GUESTHOUSE_VM_NAME=Büro \"PC\" 1"), "{environment}");
     let note = crate::jailing::read_note(&plan.run_folder).unwrap();
     assert!(note.starts_with("Not jailed: "), "{note}");
 }

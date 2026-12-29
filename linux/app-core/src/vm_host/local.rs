@@ -451,7 +451,8 @@ impl LocalHost<'_> {
         let memory = reserve()?;
         jailing::write_note(&plan.run_folder, &plan.jail_note)?;
         plan.note_remote_view_forward()?;
-        let mut start = DaemonStart::new(self.context, plan.slot, &plan.ram, plan.vram.as_deref());
+        let mut start = DaemonStart::new(self.context, plan.slot, &plan.ram, plan.vram.as_deref())
+            .with_vm_name(&machine.name);
         if !choice.daemon_jailed {
             start = start.without_jail();
         }
