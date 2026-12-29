@@ -78,6 +78,7 @@ fn payload(rng: &mut Rng, kind: FrameType) -> Vec<u8> {
             admin: false,
             unprivileged: false,
             desktop: false,
+            stdin: false,
             timeout_ms: Some(rng.next()),
         }))
         .unwrap(),

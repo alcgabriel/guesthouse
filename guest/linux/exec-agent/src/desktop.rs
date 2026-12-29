@@ -448,6 +448,7 @@ impl Asking<'_> {
             admin: false,
             unprivileged: false,
             desktop: false,
+            stdin: false,
             timeout_ms: None,
         };
         let control = self.control.clone();

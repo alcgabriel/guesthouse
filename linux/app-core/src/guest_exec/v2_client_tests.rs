@@ -230,6 +230,7 @@ fn v2_exec_live_and_kept_verify_open_json_binary_output_and_ignore_credit() {
         admin: true,
         unprivileged: false,
         desktop: false,
+        stdin: false,
         timeout_ms: Some(5000),
     };
 
@@ -251,6 +252,7 @@ fn v2_exec_live_and_kept_verify_open_json_binary_output_and_ignore_credit() {
                 admin: true,
                 unprivileged: false,
                 desktop: false,
+                stdin: false,
                 timeout_ms: Some(5000),
             }
         );

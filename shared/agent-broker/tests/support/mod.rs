@@ -5,8 +5,8 @@
 
 use guesthouse_agent_broker::{Broker, BrokerConfig, BrokerHandle};
 use guesthouse_agent_proto::{
-    CLIENT_STREAM_ID, ExecResult, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_UNPRIVILEGED, Frame, FrameType, Hello,
-    OpenRequest, PROTOCOL_VERSION, STREAM_CONTROL, WireError, read_frame, write_frame,
+    CLIENT_STREAM_ID, ExecResult, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_STDIN, FEATURE_EXEC_UNPRIVILEGED, Frame,
+    FrameType, Hello, OpenRequest, PROTOCOL_VERSION, STREAM_CONTROL, WireError, read_frame, write_frame,
 };
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
@@ -35,9 +35,18 @@ pub fn temp_socket(name: &str) -> PathBuf {
 pub const OLD_FEATURES: [&str; 3] = ["exec", "cp_in", "cp_out"];
 /// What a guest from before `exec_desktop` names.
 pub const NO_DESKTOP: [&str; 4] = ["exec", "cp_in", "cp_out", FEATURE_EXEC_UNPRIVILEGED];
+/// What a guest from before `exec_stdin` names.
+pub const NO_STDIN: [&str; 5] = ["exec", "cp_in", "cp_out", FEATURE_EXEC_UNPRIVILEGED, FEATURE_EXEC_DESKTOP];
 /// What a guest of today names, and one thing that no broker knows.
-pub const NEW_FEATURES: [&str; 6] =
-    ["exec", "cp_in", "cp_out", FEATURE_EXEC_UNPRIVILEGED, FEATURE_EXEC_DESKTOP, "made_up"];
+pub const NEW_FEATURES: [&str; 7] = [
+    "exec",
+    "cp_in",
+    "cp_out",
+    FEATURE_EXEC_UNPRIVILEGED,
+    FEATURE_EXEC_DESKTOP,
+    FEATURE_EXEC_STDIN,
+    "made_up",
+];
 
 /// Takes the broker's HELLO, and gives the number of its session.
 pub fn next_hello(guest: &mut UnixStream) -> u64 {
@@ -176,22 +185,33 @@ pub fn exec() -> OpenRequest {
         admin: false,
         unprivileged: false,
         desktop: false,
+        stdin: false,
         timeout_ms: None,
     }
 }
 
 /// One that must not have admin rights.
 pub fn exec_unprivileged() -> OpenRequest {
-    let OpenRequest::Exec { argv, cwd, env, admin, desktop, timeout_ms, .. } = exec() else { unreachable!() };
-    OpenRequest::Exec { argv, cwd, env, admin, unprivileged: true, desktop, timeout_ms }
+    let OpenRequest::Exec { argv, cwd, env, admin, desktop, stdin, timeout_ms, .. } = exec() else {
+        unreachable!()
+    };
+    OpenRequest::Exec { argv, cwd, env, admin, unprivileged: true, desktop, stdin, timeout_ms }
 }
 
 /// One for the desktop session.
 pub fn exec_desktop() -> OpenRequest {
-    let OpenRequest::Exec { argv, cwd, env, admin, unprivileged, timeout_ms, .. } = exec() else {
+    let OpenRequest::Exec { argv, cwd, env, admin, unprivileged, stdin, timeout_ms, .. } = exec() else {
         unreachable!()
     };
-    OpenRequest::Exec { argv, cwd, env, admin, unprivileged, desktop: true, timeout_ms }
+    OpenRequest::Exec { argv, cwd, env, admin, unprivileged, desktop: true, stdin, timeout_ms }
+}
+
+/// One that streams standard input in DATA frames.
+pub fn exec_stdin() -> OpenRequest {
+    let OpenRequest::Exec { argv, cwd, env, admin, unprivileged, desktop, timeout_ms, .. } = exec() else {
+        unreachable!()
+    };
+    OpenRequest::Exec { argv, cwd, env, admin, unprivileged, desktop, stdin: true, timeout_ms }
 }
 
 pub fn cp_in() -> OpenRequest {

@@ -21,6 +21,7 @@ fn open(stream_id: u32) -> Frame {
         admin: false,
         unprivileged: false,
         desktop: false,
+        stdin: false,
         timeout_ms: None,
     };
     frame(Open, stream_id, &encode_open(&OpenKind::Exec(exec)).unwrap())

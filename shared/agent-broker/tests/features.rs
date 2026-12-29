@@ -14,9 +14,13 @@ use std::os::unix::net::UnixStream;
 use std::thread;
 use std::time::{Duration, Instant};
 use support::{
-    End, NEW_FEATURES, NO_DESKTOP, OLD_FEATURES, QUIET, answer_hello, exec, exec_desktop, exec_unprivileged,
-    guest_hello, start, start_with, start_with_guest, temp_socket,
+    End, NEW_FEATURES, NO_DESKTOP, NO_STDIN, OLD_FEATURES, QUIET, WINDOW, answer_hello, exec, exec_desktop,
+    exec_stdin, exec_unprivileged, guest_hello, start, start_with, start_with_guest, temp_socket,
 };
+
+fn known_new_features() -> &'static [&'static str] {
+    &NEW_FEATURES[..NEW_FEATURES.len() - 1]
+}
 
 fn say_hello(client: &mut End) {
     let hello = Hello {
@@ -98,7 +102,7 @@ fn a_guest_that_doesnt_know_desktop_never_hears_of_such_a_command() {
 fn a_client_hears_what_both_the_guest_and_the_broker_know_and_goes_on_to_its_open() {
     let (broker, mut guest) = start_with_guest(BrokerConfig::new(temp_socket("hello")), &NEW_FEATURES);
     let mut client = End::client(&broker);
-    assert_eq!(asked(&mut client), NEW_FEATURES[..5]);
+    assert_eq!(asked(&mut client), known_new_features());
     client.open(&exec_unprivileged());
     run(&mut client, &mut guest);
     broker.shutdown();
@@ -183,7 +187,7 @@ fn what_an_earlier_guest_promised_doesnt_count_for_the_next() {
     let path = temp_socket("next-guest");
     let (first, guest) = start_with_guest(BrokerConfig::new(&path), &NEW_FEATURES);
     let mut waiting = End::client(&first);
-    assert_eq!(asked(&mut waiting), NEW_FEATURES[..5]);
+    assert_eq!(asked(&mut waiting), known_new_features());
     end(first, guest);
 
     let (second, mut guest) = start_with(BrokerConfig::new(&path));
@@ -198,4 +202,176 @@ fn what_an_earlier_guest_promised_doesnt_count_for_the_next() {
     refused(&mut client);
     assert!(guest.until_quiet().is_empty());
     second.shutdown();
+}
+
+#[test]
+fn a_guest_that_doesnt_know_stdin_never_hears_of_such_a_command() {
+    let (broker, mut guest) = start_with_guest(BrokerConfig::new(temp_socket("no-stdin")), &NO_STDIN);
+    let mut client = End::asking(&broker, &exec_stdin());
+    let result = client.result();
+    assert_eq!(result["error"], "start_failed");
+    assert!(result["message"].as_str().unwrap().contains("update Guesthouse Tools"), "{result}");
+    assert!(client.is_over());
+    let open = run(&mut End::asking(&broker, &exec_desktop()), &mut guest);
+    assert!(open.get("stdin").is_none(), "{open}");
+    assert!(guest.until_quiet().is_empty());
+    broker.shutdown();
+
+    let (broker, mut guest) = start_with_guest(BrokerConfig::new(temp_socket("stdin")), &NEW_FEATURES);
+    let open = run(&mut End::asking(&broker, &exec_stdin()), &mut guest);
+    assert_eq!(open["stdin"], true);
+    broker.shutdown();
+}
+
+#[test]
+fn exec_stdin_streams_data_with_credit_alongside_stdout_and_stderr() {
+    let (broker, mut guest) = start_with_guest(BrokerConfig::new(temp_socket("stdin-duplex")), &NEW_FEATURES);
+    let mut client = End::asking(&broker, &exec_stdin());
+    let mut client_reader = End::new(client.0.try_clone().unwrap());
+
+    let sid = guest.next_open();
+    let total = WINDOW + 3 * 65_536;
+    let payload: Vec<u8> = (0..total).map(|i| ((i * 31) % 251) as u8).collect();
+    let expected = payload.clone();
+
+    let writer = thread::spawn(move || {
+        for chunk in payload.chunks(65_536) {
+            client.send(FrameType::Data, CLIENT_STREAM_ID, chunk);
+        }
+        client.write(&Frame::data_eof(CLIENT_STREAM_ID));
+        client
+    });
+
+    let mut received = Vec::new();
+    let mut saw_eof = false;
+    let mut stdout_sent = Vec::new();
+    let mut stderr_sent = Vec::new();
+    let mut credited = 0usize;
+
+    let reader = thread::spawn(move || {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        loop {
+            let frame = client_reader.next();
+            match frame.frame_type {
+                FrameType::Stdout => out.extend_from_slice(&frame.payload),
+                FrameType::Stderr => err.extend_from_slice(&frame.payload),
+                FrameType::Result => {
+                    let result: serde_json::Value = frame.decode_json().unwrap();
+                    return (out, err, result);
+                }
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+    });
+
+    while !saw_eof {
+        let frame = guest.next();
+        assert_eq!(frame.stream_id, sid);
+        match frame.frame_type {
+            FrameType::Data if frame.is_eof() => saw_eof = true,
+            FrameType::Data => {
+                let len = frame.payload.len();
+                received.extend_from_slice(&frame.payload);
+                // Echo chunks back on stdout and stderr concurrently with incoming stdin.
+                let tag = format!("chunk:{len}\n").into_bytes();
+                guest.send(FrameType::Stdout, sid, &tag);
+                stdout_sent.extend_from_slice(&tag);
+                let etag = b"e";
+                guest.send(FrameType::Stderr, sid, etag);
+                stderr_sent.extend_from_slice(etag);
+                credited += len;
+                if credited >= 128 * 1024 {
+                    guest.write(&Frame::credit(sid, credited as u32));
+                    credited = 0;
+                }
+            }
+            FrameType::Credit => {}
+            other => panic!("unexpected guest frame {other:?}"),
+        }
+    }
+    guest.finish(sid);
+
+    let _client = writer.join().unwrap();
+    let (out, err, result) = reader.join().unwrap();
+    assert_eq!(received, expected);
+    assert_eq!(out, stdout_sent);
+    assert_eq!(err, stderr_sent);
+    assert_eq!(result["exit_code"], 0);
+    broker.shutdown();
+}
+
+#[test]
+fn malformed_exec_stdin_field_is_refused_by_broker_for_old_guest() {
+    let (broker, mut guest) =
+        start_with_guest(BrokerConfig::new(temp_socket("malformed-exec-stdin")), &OLD_FEATURES);
+    let mut client = End::client(&broker);
+    let bad_open = br#"{"op":"exec","argv":["id"],"unprivileged":true,"stdin":"yes"}"#;
+    write_frame(&mut client.0, &Frame::new(FrameType::Open, CLIENT_STREAM_ID, bad_open.to_vec())).unwrap();
+    let result = client.result();
+    assert_eq!(result["error"], "start_failed", "{result}");
+    assert!(client.is_over());
+    assert!(guest.until_quiet().is_empty());
+    broker.shutdown();
+}
+
+#[test]
+fn exec_stdin_early_result_without_credit() {
+    let (broker, mut guest) = start_with_guest(BrokerConfig::new(temp_socket("stdin-early")), &NEW_FEATURES);
+
+    let mut client = End::asking(&broker, &exec_stdin());
+    let mut client_reader = End::new(client.0.try_clone().unwrap());
+    let sid = guest.next_open();
+    let writer = thread::spawn(move || {
+        for _ in 0..16 {
+            let frame = Frame::new(FrameType::Data, CLIENT_STREAM_ID, vec![b'A'; 65_536]);
+            if write_frame(&mut client.0, &frame).is_err() {
+                break;
+            }
+        }
+    });
+    // Read one DATA frame, emit stdout, and finish immediately without granting credit.
+    let first = guest.next();
+    assert_eq!((first.frame_type, first.stream_id), (FrameType::Data, sid));
+    guest.send(FrameType::Stdout, sid, b"done");
+    guest.finish(sid);
+    let out = client_reader.next();
+    assert_eq!((out.frame_type, out.payload.as_slice()), (FrameType::Stdout, b"done".as_slice()));
+    assert_eq!(client_reader.result()["exit_code"], 0);
+    writer.join().unwrap();
+    broker.shutdown();
+}
+
+#[test]
+fn exec_stdin_cancel_while_backpressured() {
+    let (broker, mut guest) =
+        start_with_guest(BrokerConfig::new(temp_socket("stdin-cancel-bp")), &NEW_FEATURES);
+
+    let mut client = End::asking(&broker, &exec_stdin());
+    let sid = guest.next_open();
+    let (window_drained_tx, window_drained_rx) = std::sync::mpsc::channel::<()>();
+    let sender = thread::spawn(move || {
+        // Fill past the initial window so upstream blocks on zero credit, then wait for the
+        // guest to confirm it has drained the entire window before sending CANCEL.
+        for _ in 0..6 {
+            let frame = Frame::new(FrameType::Data, CLIENT_STREAM_ID, vec![b'B'; 65_536]);
+            if write_frame(&mut client.0, &frame).is_err() {
+                return;
+            }
+        }
+        window_drained_rx.recv().unwrap();
+        let _ = write_frame(&mut client.0, &Frame::cancel(CLIENT_STREAM_ID));
+        let _ = client.is_over();
+    });
+    let mut got = 0usize;
+    while got < WINDOW {
+        let frame = guest.next();
+        assert_eq!((frame.frame_type, frame.stream_id), (FrameType::Data, sid));
+        got += frame.payload.len();
+    }
+    window_drained_tx.send(()).unwrap();
+    let cancel = guest.next();
+    assert_eq!((cancel.frame_type, cancel.stream_id), (FrameType::Cancel, sid));
+    guest.finish(sid);
+    sender.join().unwrap();
+    broker.shutdown();
 }

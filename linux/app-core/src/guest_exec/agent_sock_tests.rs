@@ -688,6 +688,7 @@ fn live_real_broker_interop() {
         admin: false,
         unprivileged: false,
         desktop: false,
+        stdin: false,
         timeout_ms: Some(10_000),
     };
     let res = run_exec(
@@ -725,6 +726,7 @@ fn live_real_broker_interop() {
         admin: false,
         unprivileged: false,
         desktop: false,
+        stdin: false,
         timeout_ms: Some(500),
     };
     let timeout_res = run_exec(
@@ -748,6 +750,7 @@ fn live_real_broker_interop() {
         admin: false,
         unprivileged: false,
         desktop: false,
+        stdin: false,
         timeout_ms: Some(30_000),
     };
     let c_sock = sock.clone();

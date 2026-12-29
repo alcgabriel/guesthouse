@@ -11,6 +11,7 @@ fn exec() -> ExecOpen {
         admin: true,
         unprivileged: false,
         desktop: false,
+        stdin: false,
         timeout_ms: Some(5000),
     }
 }
@@ -36,6 +37,7 @@ fn every_open_is_read_back() {
         OpenKind::Exec(exec()),
         OpenKind::Exec(ExecOpen { admin: false, unprivileged: true, ..exec() }),
         OpenKind::Exec(ExecOpen { admin: false, desktop: true, ..exec() }),
+        OpenKind::Exec(ExecOpen { admin: false, stdin: true, ..exec() }),
         OpenKind::CpGet(CpOpen { path: r"C:\work\Übung.txt".into() }),
         OpenKind::CpPut(CpPutOpen { path: "/tmp/a".into(), size_hint: Some(u64::MAX), mode: None }),
         OpenKind::CpPut(CpPutOpen { path: "/tmp/a".into(), size_hint: None, mode: Some(0o755) }),
@@ -46,9 +48,9 @@ fn every_open_is_read_back() {
     let OpenKind::Exec(short) = short else { panic!("{short:?}") };
     assert_eq!((short.command.as_str(), short.admin, short.timeout_ms), ("whoami", false, None));
     // Left out where it isn't asked for, so an agent from before it sees no difference.
-    assert!(!short.unprivileged && !short.desktop);
+    assert!(!short.unprivileged && !short.desktop && !short.stdin);
     let json = String::from_utf8(encode_open(&OpenKind::Exec(short)).unwrap()).unwrap();
-    assert!(!json.contains("unpriv") && !json.contains("desktop"), "{json}");
+    assert!(!json.contains("unpriv") && !json.contains("desktop") && !json.contains("stdin"), "{json}");
 }
 
 #[test]
@@ -83,7 +85,7 @@ fn debug_shows_no_text_of_an_open() {
     assert_eq!(
         format!("{exec:?}"),
         "ExecOpen { command: <redacted>, args: <2 redacted>, cwd: Some(<redacted>), env: <2 redacted>, \
-         admin: true, unprivileged: false, desktop: false, timeout_ms: Some(5000) }"
+         admin: true, unprivileged: false, desktop: false, stdin: false, timeout_ms: Some(5000) }"
     );
     let put = CpPutOpen { path: secret(), size_hint: Some(5), mode: Some(0o600) };
     assert_eq!(format!("{put:?}"), "CpPutOpen { path: <redacted>, size_hint: Some(5), mode: Some(384) }");

@@ -82,6 +82,7 @@ fn play(part: &str) -> ExecOpen {
         admin: false,
         unprivileged: false,
         desktop: false,
+        stdin: false,
         timeout_ms: None,
     }
 }

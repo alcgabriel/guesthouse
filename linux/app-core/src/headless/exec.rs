@@ -98,6 +98,7 @@ impl ExecRequest<'_> {
             // The user's own command has the rights that the guest's user has.
             unprivileged: false,
             desktop: self.desktop,
+            stdin: false,
             timeout_ms: self.timeout_ms,
         })
     }

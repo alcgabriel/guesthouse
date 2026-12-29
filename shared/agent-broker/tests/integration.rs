@@ -58,6 +58,7 @@ fn exec_req(argv: &[&str]) -> OpenRequest {
         admin: false,
         unprivileged: false,
         desktop: false,
+        stdin: false,
         timeout_ms: Some(5000),
     }
 }

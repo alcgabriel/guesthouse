@@ -319,6 +319,7 @@ fn a_command_reaches_the_guest_as_it_was_asked_for() {
         admin: false,
         unprivileged: true,
         desktop: false,
+        stdin: false,
         timeout_ms: Some(600_000),
     };
     // The guest has what is left of the time.

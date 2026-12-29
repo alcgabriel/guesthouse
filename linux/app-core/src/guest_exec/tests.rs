@@ -26,6 +26,7 @@ pub fn command(command: &str, args: &[&str]) -> ExecOpen {
         admin: false,
         unprivileged: false,
         desktop: false,
+        stdin: false,
         timeout_ms: None,
     }
 }

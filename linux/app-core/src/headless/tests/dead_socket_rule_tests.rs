@@ -137,6 +137,7 @@ fn plain_open(cmd: &str, desktop: bool) -> ExecOpen {
         admin: false,
         unprivileged: false,
         desktop,
+        stdin: false,
         timeout_ms: Some(10_000),
     }
 }

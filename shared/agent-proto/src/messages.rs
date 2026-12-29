@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 pub const FEATURE_EXEC_UNPRIVILEGED: &str = "exec_unprivileged";
 /// The same for an exec's `desktop`.
 pub const FEATURE_EXEC_DESKTOP: &str = "exec_desktop";
+/// The same for an exec's `stdin`.
+pub const FEATURE_EXEC_STDIN: &str = "exec_stdin";
 
 /// The start of a session, from the host's broker, and the guest's answer. How both come to one is in
 /// `guesthouse-guest-exec`'s `start`.
@@ -44,6 +46,10 @@ pub enum OpenRequest {
         /// [`FEATURE_EXEC_DESKTOP`].
         #[serde(default, skip_serializing_if = "is_false")]
         desktop: bool,
+        /// Standard input is streamed in DATA frames (with 0-byte DATA for EOF) instead of immediate EOF. See
+        /// [`FEATURE_EXEC_STDIN`].
+        #[serde(default, skip_serializing_if = "is_false")]
+        stdin: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
     },
@@ -131,6 +137,12 @@ impl ExecResult {
         let why = "This guest can't run a command in its desktop session yet, so update Guesthouse Tools in the guest.";
         Self { message: Some(why.into()), ..Self::failed(ExecError::StartFailed, 0) }
     }
+
+    /// Nothing was started, as the guest doesn't know how to stream standard input to a command.
+    pub fn knows_no_stdin() -> Self {
+        let why = "This guest can't take standard input for a command yet, so update Guesthouse Tools in the guest.";
+        Self { message: Some(why.into()), ..Self::failed(ExecError::StartFailed, 0) }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,6 +228,7 @@ mod tests {
             admin: true,
             unprivileged: false,
             desktop: false,
+            stdin: false,
             timeout_ms: Some(10_000),
         };
         let raw = serde_json::to_vec(&req).unwrap();
@@ -229,27 +242,34 @@ mod tests {
 
     #[test]
     fn a_promise_is_only_asked_for_where_it_is_needed() {
-        let exec = |unprivileged, desktop| OpenRequest::Exec {
+        let exec = |unprivileged, desktop, stdin| OpenRequest::Exec {
             argv: vec!["id".into()],
             cwd: None,
             env: BTreeMap::new(),
             admin: false,
             unprivileged,
             desktop,
+            stdin,
             timeout_ms: None,
         };
         let plain = r#"{"op":"exec","argv":["id"],"admin":false}"#;
-        assert_eq!(serde_json::to_string(&exec(false, false)).unwrap(), plain);
-        assert_eq!(serde_json::from_str::<OpenRequest>(plain).unwrap(), exec(false, false));
+        assert_eq!(serde_json::to_string(&exec(false, false, false)).unwrap(), plain);
+        assert_eq!(serde_json::from_str::<OpenRequest>(plain).unwrap(), exec(false, false, false));
         let asked = r#"{"op":"exec","argv":["id"],"admin":false,"unprivileged":true}"#;
-        assert_eq!(serde_json::to_string(&exec(true, false)).unwrap(), asked);
-        assert_eq!(serde_json::from_str::<OpenRequest>(asked).unwrap(), exec(true, false));
+        assert_eq!(serde_json::to_string(&exec(true, false, false)).unwrap(), asked);
+        assert_eq!(serde_json::from_str::<OpenRequest>(asked).unwrap(), exec(true, false, false));
         let on_desktop = r#"{"op":"exec","argv":["id"],"admin":false,"desktop":true}"#;
-        assert_eq!(serde_json::to_string(&exec(false, true)).unwrap(), on_desktop);
-        assert_eq!(serde_json::from_str::<OpenRequest>(on_desktop).unwrap(), exec(false, true));
+        assert_eq!(serde_json::to_string(&exec(false, true, false)).unwrap(), on_desktop);
+        assert_eq!(serde_json::from_str::<OpenRequest>(on_desktop).unwrap(), exec(false, true, false));
+        let with_stdin = r#"{"op":"exec","argv":["id"],"admin":false,"stdin":true}"#;
+        assert_eq!(serde_json::to_string(&exec(false, false, true)).unwrap(), with_stdin);
+        assert_eq!(serde_json::from_str::<OpenRequest>(with_stdin).unwrap(), exec(false, false, true));
         let refused = serde_json::to_value(ExecResult::knows_no_desktop()).unwrap();
         assert_eq!(refused["error"], "start_failed");
         assert!(refused["message"].as_str().unwrap().contains("update"));
+        let refused_stdin = serde_json::to_value(ExecResult::knows_no_stdin()).unwrap();
+        assert_eq!(refused_stdin["error"], "start_failed");
+        assert!(refused_stdin["message"].as_str().unwrap().contains("update"));
         let denied = serde_json::to_value(ExecResult::permission_denied()).unwrap();
         assert!(denied.get("message").is_none());
         assert_eq!(
