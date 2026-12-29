@@ -290,6 +290,7 @@ pub struct Session<B, M> {
     pub(crate) reply_first: bool,
     /// Doorbells to ring once the reply is out, as (queue, doorbell, fence, value), in order.
     pub(crate) rings_after_reply: Vec<(u32, u64, u64, u64)>,
+    pub(crate) lens_events: crate::LensEvents,
 }
 
 impl<B: Backend, M: GuestMemory> Session<B, M> {
@@ -380,6 +381,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             window: window_lock::WindowLocks::default(),
             reply_first: false,
             rings_after_reply: Vec::new(),
+            lens_events: crate::LensEvents::new(),
         }
     }
 
@@ -412,6 +414,18 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// Keeps this much video memory free on the card, for what the guest doesn't see.
     pub fn set_card_reserve(&mut self, bytes: u64) {
         self.config.card_reserve = bytes;
+    }
+
+    pub fn set_lens_events_enabled(&mut self, enabled: bool) {
+        self.lens_events.set_enabled(enabled);
+    }
+
+    pub fn lens_events_enabled(&self) -> bool {
+        self.lens_events.is_enabled()
+    }
+
+    pub fn drain_lens_events(&mut self) -> Vec<crate::StampedEvent> {
+        self.lens_events.drain()
     }
 
     /// How much is being kept, to show that it comes back down when processes finish.

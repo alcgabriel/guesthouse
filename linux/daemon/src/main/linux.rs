@@ -364,10 +364,20 @@ fn bind_server<B: guesthouse_backend::Backend, M: guesthouse_backend::GuestMemor
     run_folder: &std::path::Path,
     router: guesthouse_daemon::router::Router<B, M>,
 ) -> std::io::Result<guesthouse_daemon::server::Server<B, M>> {
-    use guesthouse_daemon::environment::{MIRROR_VARIABLE, switch};
+    use guesthouse_daemon::environment::{
+        LENS_EVENTS_VARIABLE, LENS_VM_NAME_VARIABLE, MIRROR_VARIABLE, switch,
+    };
     let mut server = guesthouse_daemon::server::Server::bind(run_folder, router)?;
     if switch(env::var(MIRROR_VARIABLE).ok().as_deref(), false) {
         server.serve_mirror()?;
+    }
+    if switch(env::var(LENS_EVENTS_VARIABLE).ok().as_deref(), false) {
+        let vm_name = env::var(LENS_VM_NAME_VARIABLE)
+            .ok()
+            .filter(|name| !name.is_empty())
+            .or_else(|| run_folder.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+            .unwrap_or_else(|| "vm".to_owned());
+        server.enable_lens_log(&vm_name)?;
     }
     Ok(server)
 }
