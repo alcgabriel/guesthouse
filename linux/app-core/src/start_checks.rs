@@ -164,6 +164,7 @@ fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
     settings_problems.extend(crate::cpu_placement::problem(context, machine));
     settings_problems.extend(crate::native_limits::disk_problem(machine));
     settings_problems.extend(system_drive_problems(context, machine));
+    settings_problems.extend(crate::plugins::serial_port_problem(context, machine));
     let missing = |path: &String| !path.is_empty() && !Path::new(path).exists();
     let extra = machine.extra_disks.iter().map(|disk| &disk.path);
     // A start from a drive opens neither the image nor its firmware settings.
@@ -709,5 +710,62 @@ mod tests {
         let (_, machine) = startable(&scratch);
         let found = start_problems(&context, &with_drive(machine, "ata-Other_2")).unwrap();
         assert!(says(&found, "The drive ata-Other_2 is missing"), "{found:?}");
+    }
+
+    #[test]
+    fn too_many_plugin_serial_ports_are_reported_before_start_on_both_backends() {
+        use crate::vmm_backend::VmmBackend;
+        use guesthouse_plugins_core::{MachinePlugins, folder_sha256};
+
+        let scratch = Scratch::new();
+        let (context, base) = startable(&scratch);
+        let raw_disk = scratch.write("disk.raw", vec![0; 512]).display().to_string();
+        let machines = [
+            Machine { kind: Kind::Linux, vmm_backend: VmmBackend::Qemu, ..base.clone() },
+            Machine { kind: Kind::Linux, disk: raw_disk, vmm_backend: VmmBackend::Native, ..base },
+        ];
+        for (idx, machine) in machines.iter().enumerate() {
+            let machine = Machine { id: format!("vm-{idx}"), ..machine.clone() };
+            machine.save(&context).unwrap();
+            let mut record = MachinePlugins::read(&machine.folder(&context));
+            for group in 0..5 {
+                let id = format!("p{idx}-{group}");
+                let count = if group == 4 { 5 } else { 6 };
+                let ports: String = (0..count)
+                    .map(|port| format!("[[guest_port]]\nname = \"s{port}\"\nkind = \"serial\"\n"))
+                    .collect();
+                let manifest = format!(
+                    "api = 1\nid = \"{id}\"\nname = \"{id}\"\nversion = \"1.0.0\"\nrun = \"external\"\n\
+                     capabilities = [\"guest-port\"]\n{ports}"
+                );
+                let src = scratch.path(&format!("src-{id}"));
+                scratch.write(&format!("src-{id}/plugin.toml"), manifest);
+                let entry = crate::plugins::install(&context, &src).unwrap();
+                let hash = folder_sha256(&entry.folder).unwrap();
+                record.agree(&entry.manifest, &hash);
+            }
+            record.write(&machine.folder(&context)).unwrap();
+            assert_eq!(start_problems(&context, &machine).unwrap(), Vec::<String>::new(), "29 fits");
+
+            // Add one more serial-port plugin -> 30 serial ports exceeds the 29-port plugin limit.
+            let extra_id = format!("p{idx}-extra");
+            let extra_manifest = format!(
+                "api = 1\nid = \"{extra_id}\"\nname = \"{extra_id}\"\nversion = \"1.0.0\"\nrun = \"external\"\n\
+                 capabilities = [\"guest-port\"]\n[[guest_port]]\nname = \"s0\"\nkind = \"serial\"\n"
+            );
+            let extra_src = scratch.path(&format!("src-{extra_id}"));
+            scratch.write(&format!("src-{extra_id}/plugin.toml"), extra_manifest);
+            let extra = crate::plugins::install(&context, &extra_src).unwrap();
+            let hash = folder_sha256(&extra.folder).unwrap();
+            record.agree(&extra.manifest, &hash);
+            record.write(&machine.folder(&context)).unwrap();
+
+            let found = start_problems(&context, &machine).unwrap();
+            assert!(
+                says(&found, "29") && says(&found, "serial ports"),
+                "expected pre-start serial port limit message on {:?}: {found:?}",
+                machine.vmm_backend
+            );
+        }
     }
 }

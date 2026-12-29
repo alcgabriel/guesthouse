@@ -18,8 +18,16 @@ use guesthouse_jail::launch::{self, Launch, Passt, Tap, UnixSocket};
 use guesthouse_jail::{Grant, Network, Plan, Ports, system};
 use std::path::{Path, PathBuf};
 
-/// Where the launcher leaves QEMU's unix sockets, when it opens them: monitors first, then the rest.
+/// Where the launcher leaves QEMU's built-in unix sockets, when it opens them: monitors first,
+/// then the rest. Reserved below [`crate::host_drives::FIRST_DRIVE_FD`] (40), where the parent's
+/// handed descriptors begin.
 const FIRST_UNIX_FD: i32 = 20;
+/// Where the launcher leaves plugins' serial-port sockets: from
+/// [`guesthouse_daemon::handover::KEPT_ABOVE`] (64) on, clear of every descriptor the parent hands
+/// over across exec (host drives from 40, throwaway overlays at 50..51, the serial log at 56,
+/// `iommufd` at 57 and VFIO devices at 58..63). Parent copies at or above `KEPT_ABOVE` are
+/// close-on-exec, so none remain when the launcher runs.
+const FIRST_PLUGIN_UNIX_FD: i32 = guesthouse_daemon::handover::KEPT_ABOVE;
 /// The daemon's sockets, which a Windows guest's QEMU connects to.
 pub(super) const GLOBAL_SOCKET: &str = "global.sock";
 pub(super) const VGPU_SOCKET: &str = "vgpu.sock";
@@ -478,15 +486,14 @@ impl VmPlan {
 
     /// The unix sockets the launcher opens for QEMU, if it opens them, each at its descriptor and all in
     /// the run folder. Every guest has the monitors' and the plugins' serial ports'. A Windows guest has
-    /// the daemon's and its agent's port as well, one with a virtual TPM that one's, and one with the
-    /// forwarded GPU two more, for its input and for the offer of its frames.
+    /// the daemon's and its agent's port as well, a Linux one its agent's port too, one with a virtual TPM
+    /// that one's, and one with the forwarded GPU two more, for its input and for the offer of its frames.
     fn unix_sockets(&self) -> Vec<UnixSocket> {
         if !self.passes_unix_sockets() {
             return Vec::new();
         }
         let listening = |file: &'static str| (file, true);
         let connecting = |file: &'static str| (file, false);
-        let plugin_sockets = self.plugin_serial_sockets();
         let mut files: Vec<(&str, bool)> = MONITOR_SOCKETS.into_iter().map(listening).collect();
         if self.is_gpu() {
             files.extend(DAEMON_SOCKETS.map(connecting));
@@ -505,14 +512,26 @@ impl VmPlan {
         if self.has_clipboard_port() {
             files.push(listening(CLIPBOARD_SOCKET));
         }
-        if matches!(self.boot, Boot::Gpu) {
+        if self.has_agent_port() {
             files.push(listening(AGENT_V2_SOCKET));
         }
-        files.extend(plugin_sockets.iter().map(|file| (file.as_str(), true)));
-        let at_descriptors = files.into_iter().zip(FIRST_UNIX_FD..);
-        at_descriptors
+        assert!(
+            FIRST_UNIX_FD + files.len() as i32 <= crate::host_drives::FIRST_DRIVE_FD,
+            "built-in unix sockets must stay below FIRST_DRIVE_FD ({})",
+            crate::host_drives::FIRST_DRIVE_FD
+        );
+        let mut sockets: Vec<UnixSocket> = files
+            .into_iter()
+            .zip(FIRST_UNIX_FD..)
             .map(|((file, listen), fd)| UnixSocket { path: self.run_folder.join(file), fd, listen })
-            .collect()
+            .collect();
+        sockets.extend(
+            self.plugin_serial_sockets()
+                .into_iter()
+                .zip(FIRST_PLUGIN_UNIX_FD..)
+                .map(|(file, fd)| UnixSocket { path: self.run_folder.join(file), fd, listen: true }),
+        );
+        sockets
     }
 
     /// Where the launcher left this socket of QEMU's, if it opened it.

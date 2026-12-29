@@ -8,7 +8,7 @@
 mod native;
 
 use crate::context::Context;
-use crate::monitor::{Command as Qmp, MAIN_SOCKET, WATCH_SOCKET};
+use crate::monitor::{Command as Qmp, MAIN_SOCKET, WATCH_SOCKET, ask_with_listener};
 use crate::own_socket::{is_there, listens};
 use crate::tasks::is_paused;
 use crate::vmm_control::VMM_CONTROL_SOCKET;
@@ -18,6 +18,7 @@ pub use guesthouse_vm_control_core::{Stop, VmmControl};
 use native::NativeControl;
 use serde_json::{Value, json};
 use std::io;
+use std::path::Path;
 
 /// The VM in one slot, or in this process's own, whatever runs it. With no VM there, nothing answers.
 pub fn vm_in_slot<'a>(context: &'a Context, slot: Option<Slot>) -> Box<dyn VmmControl + 'a> {
@@ -32,7 +33,10 @@ pub fn vm_in_slot<'a>(context: &'a Context, slot: Option<Slot>) -> Box<dyn VmmCo
 /// at a time. A file that stayed behind has nobody listening on it, so with both there that decides.
 /// QEMU's comes first then, as it does in [`crate::monitor::QmpMonitor`].
 fn native_vm(context: &Context, slot: Option<Slot>) -> Option<NativeControl> {
-    let run_folder = context.run_folder(slot);
+    native_vm_in(&context.run_folder(slot))
+}
+
+fn native_vm_in(run_folder: &Path) -> Option<NativeControl> {
     let (own, monitor) = (run_folder.join(VMM_CONTROL_SOCKET), run_folder.join(MAIN_SOCKET));
     if !is_there(&own) || (is_there(&monitor) && (listens(&monitor) || !listens(&own))) {
         return None;
@@ -50,6 +54,21 @@ impl Context {
     }
 }
 
+/// The same as [`Context::run_state`] for whoever only knows the run folder. A monitor that is busy isn't waited
+/// for.
+pub(crate) fn run_state_in(run_folder: &Path) -> Option<String> {
+    let Some(vm) = native_vm_in(run_folder) else {
+        let (_, answer) = ask_with_listener(&run_folder.join(MAIN_SOCKET), &Qmp::bare("query-status"))?;
+        return status_in(&answer);
+    };
+    vm.state()
+}
+
+/// The word for where the guest stands in QEMU's answer.
+fn status_in(answer: &Value) -> Option<String> {
+    Some(answer["return"]["status"].as_str()?.to_owned())
+}
+
 /// A VM that QEMU runs.
 struct QmpControl<'a> {
     context: &'a Context,
@@ -62,8 +81,7 @@ impl QmpControl<'_> {
     }
 
     fn state(&self) -> Option<String> {
-        let answer = self.context.ask_monitor(self.slot, &Qmp::bare("query-status"))?;
-        Some(answer["return"]["status"].as_str()?.to_owned())
+        status_in(&self.context.ask_monitor(self.slot, &Qmp::bare("query-status"))?)
     }
 }
 

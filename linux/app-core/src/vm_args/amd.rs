@@ -241,8 +241,8 @@ mod tests {
             assert!(command.iter().any(|word| word == "--no-new-unix-sockets"), "{mode:?}");
             assert_eq!(
                 command.iter().filter(|word| *word == "--unix-listen").count(),
-                5,
-                "the monitors and clipboard"
+                6,
+                "the monitors, the clipboard and the agent's port"
             );
             assert!(!command.iter().any(|word| word == "--unix-connect"));
             let arguments = plan.qemu_arguments();
