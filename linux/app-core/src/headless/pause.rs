@@ -1,5 +1,6 @@
 //! `pause` and `continue`, by the same tasks as the app's Pause and Continue: see [`crate::pause`].
 
+use super::json_out::{Output, non_empty};
 use super::{follow_up, run_task};
 use crate::actions::{CONTINUE_TASK, PAUSE_TASK};
 use crate::context::Context;
@@ -8,6 +9,7 @@ use crate::machine::Machine;
 use crate::pause::Reconciled;
 use crate::slots;
 use crate::tasks::{State, status};
+use serde_json::{Value, json};
 use std::io::Write;
 
 /// Brings QEMU, the paused note and the daemon back in line for `machine` when no task is active,
@@ -32,11 +34,22 @@ pub(super) fn reconcile_machine(context: &Context, machine: &Machine) {
     }
 }
 
-pub(super) fn pause(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result<()> {
+pub(super) fn pause(context: &Context, machine: &Machine, out: &mut Output<'_>) -> Result<()> {
     reconcile_machine(context, machine);
     let name = &machine.name;
     match status(context, machine).state {
-        State::Paused => return Ok(writeln!(out, "{name} is already paused.")?),
+        State::Paused => {
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": name,
+                    "state": State::Paused,
+                    "already_paused": true,
+                    "note": Value::Null,
+                }));
+            }
+            return Ok(writeln!(out.plain(), "{name} is already paused.")?);
+        }
         State::Running => {}
         other => {
             let state = other.name().to_lowercase();
@@ -48,16 +61,36 @@ pub(super) fn pause(context: &Context, machine: &Machine, out: &mut dyn Write) -
         return Err(follow_up(&found, format!("{name} was not paused.")));
     }
     if !found.error.is_empty() {
-        writeln!(out, "Note: {}", found.error)?;
+        writeln!(out.progress(), "Note: {}", found.error)?;
     }
-    Ok(writeln!(out, "{name} is paused. continue lets it go on.")?)
+    if out.is_json() {
+        return out.write_json(&json!({
+            "id": machine.id,
+            "name": name,
+            "state": State::Paused,
+            "already_paused": false,
+            "note": non_empty(&found.error),
+        }));
+    }
+    Ok(writeln!(out.plain(), "{name} is paused. continue lets it go on.")?)
 }
 
-pub(super) fn go_on(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result<()> {
+pub(super) fn go_on(context: &Context, machine: &Machine, out: &mut Output<'_>) -> Result<()> {
     reconcile_machine(context, machine);
     let name = &machine.name;
     match status(context, machine).state {
-        State::Running => return Ok(writeln!(out, "{name} is already running.")?),
+        State::Running => {
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": name,
+                    "state": State::Running,
+                    "already_running": true,
+                    "note": Value::Null,
+                }));
+            }
+            return Ok(writeln!(out.plain(), "{name} is already running.")?);
+        }
         State::Paused => {}
         other => return Err(Failure(format!("{name} is {}, not paused.", other.name().to_lowercase()))),
     }
@@ -66,7 +99,16 @@ pub(super) fn go_on(context: &Context, machine: &Machine, out: &mut dyn Write) -
         return Err(follow_up(&found, format!("{name} is still paused.")));
     }
     if !found.error.is_empty() {
-        writeln!(out, "Note: {}", found.error)?;
+        writeln!(out.progress(), "Note: {}", found.error)?;
     }
-    Ok(writeln!(out, "{name} is running.")?)
+    if out.is_json() {
+        return out.write_json(&json!({
+            "id": machine.id,
+            "name": name,
+            "state": State::Running,
+            "already_running": false,
+            "note": non_empty(&found.error),
+        }));
+    }
+    Ok(writeln!(out.plain(), "{name} is running.")?)
 }

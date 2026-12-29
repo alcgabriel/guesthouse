@@ -3,6 +3,7 @@
 //! the one taken before a start that failed. What a start does by itself is in
 //! [`crate::auto_snapshot`], and it holds here as it does for the app's Start, as both run the same task.
 
+use super::json_out::Output;
 use super::run_task_with;
 use crate::auto_snapshot::RestorePoint;
 use crate::context::Context;
@@ -14,6 +15,7 @@ use crate::system_drive::needs_image;
 use crate::tasks::{State, status};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use serde_json::{Map, Value, json};
 use std::io::Write;
 
 /// What a failed start tells, to say how to go back.
@@ -36,21 +38,41 @@ fn when(taken: i64) -> String {
     )
 }
 
-pub(super) fn list(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result<()> {
+fn snapshot_json(snapshot: &Snapshot) -> Value {
+    json!({
+        "tag": snapshot.tag,
+        "name": snapshot.name,
+        "taken": snapshot.taken,
+        "automatic": snapshot.automatic,
+    })
+}
+
+pub(super) fn list(context: &Context, machine: &Machine, out: &mut Output<'_>) -> Result<()> {
     let found = list_snapshots(context, machine);
+    if out.is_json() {
+        let items: Vec<Value> = found.iter().map(snapshot_json).collect();
+        let unsupported = check_snapshots(machine).err().map(|refused| refused.0);
+        return out.write_json(&json!({
+            "id": machine.id,
+            "name": machine.name,
+            "snapshots": items,
+            "unsupported_reason": unsupported,
+        }));
+    }
+    let mut plain = out.plain();
     if found.is_empty() {
         let why =
             check_snapshots(machine).map_or_else(|refused| format!(" {}", refused.0), |()| String::new());
-        return Ok(writeln!(out, "{} has no snapshots.{why}", machine.name)?);
+        return Ok(writeln!(plain, "{} has no snapshots.{why}", machine.name)?);
     }
     for snapshot in found {
         let by = if snapshot.automatic { "  (taken by Guesthouse before a start)" } else { "" };
-        writeln!(out, "{}: {} [{}]{by}", when(snapshot.taken), snapshot.name, snapshot.tag)?;
+        writeln!(plain, "{}: {} [{}]{by}", when(snapshot.taken), snapshot.name, snapshot.tag)?;
     }
     Ok(())
 }
 
-pub(super) fn go_back(context: &Context, machine: &Machine, yes: bool, out: &mut dyn Write) -> Result<()> {
+pub(super) fn go_back(context: &Context, machine: &Machine, yes: bool, out: &mut Output<'_>) -> Result<()> {
     needs_image(machine, SNAPSHOTS)?;
     let found = status(context, machine);
     let Some(point) = found.restore_point else {
@@ -62,19 +84,31 @@ pub(super) fn go_back(context: &Context, machine: &Machine, yes: bool, out: &mut
     if found.state != State::Off || found.busy {
         return Err(Failure::new("The VM must be off to go back."));
     }
+    let snap_val = json!({"tag": point.tag, "name": point.name, "automatic": point.automatic});
     if !yes {
-        return Err(Failure(format!(
+        let message = format!(
             "Everything done on {} since {} is lost: files, programs and changes to the guest. Other \
              snapshots stay. This cannot be undone. Run it again with --yes to go on.",
             machine.name, point.name
-        )));
+        );
+        let mut fields = Map::new();
+        fields.insert("id".to_owned(), json!(machine.id));
+        fields.insert("name".to_owned(), json!(machine.name));
+        fields.insert("snapshot".to_owned(), snap_val);
+        return out.confirm(fields, message);
     }
     let ended = run_task_with(context, machine, "go_back", &[point.tag], true, out)?.unwrap_or_default();
-    if ended.error.is_empty() {
-        Ok(writeln!(out, "{} is back at {}.", machine.name, point.name)?)
-    } else {
-        Err(Failure(ended.error))
+    if !ended.error.is_empty() {
+        return Err(Failure(ended.error));
     }
+    if out.is_json() {
+        return out.write_json(&json!({
+            "id": machine.id,
+            "name": machine.name,
+            "snapshot": snap_val,
+        }));
+    }
+    Ok(writeln!(out.plain(), "{} is back at {}.", machine.name, point.name)?)
 }
 
 const SHUT_DOWN_FIRST: &str = "Shut the VM down first.";
@@ -120,7 +154,7 @@ fn run(
     machine: &Machine,
     action: &str,
     argument: &str,
-    out: &mut dyn Write,
+    out: &mut Output<'_>,
 ) -> Result<()> {
     let ended = run_task_with(context, machine, action, &[argument.to_owned()], true, out)?;
     match ended.map(|found| found.error).unwrap_or_default() {
@@ -131,19 +165,40 @@ fn run(
 
 /// A throwaway's clean state, started once with its changes kept: see
 /// [`crate::actions::clean_state`].
-pub(super) fn refresh_clean(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result<()> {
+pub(super) fn refresh_clean(context: &Context, machine: &Machine, out: &mut Output<'_>) -> Result<()> {
     can_change(context, machine)?;
     if !machine.throwaway {
         return Err(Failure::new("Only a throwaway has a clean state to refresh."));
     }
     run(context, machine, crate::actions::clean_state::REFRESH_CLEAN_TASK, "", out)?;
-    Ok(writeln!(out, "{} starts from its refreshed clean state now.", machine.name)?)
+    if out.is_json() {
+        return out.write_json(&json!({
+            "id": machine.id,
+            "name": machine.name,
+            "refreshed": true,
+        }));
+    }
+    Ok(writeln!(out.plain(), "{} starts from its refreshed clean state now.", machine.name)?)
 }
 
-pub(super) fn take(context: &Context, machine: &Machine, name: &str, out: &mut dyn Write) -> Result<()> {
+pub(super) fn take(context: &Context, machine: &Machine, name: &str, out: &mut Output<'_>) -> Result<()> {
     can_change(context, machine)?;
     run(context, machine, "take_snapshot", name, out)?;
-    Ok(writeln!(out, "{} has a snapshot called {}.", machine.name, name.trim())?)
+    let trimmed = name.trim();
+    if out.is_json() {
+        let tag = list_snapshots(context, machine)
+            .into_iter()
+            .rev()
+            .find(|snapshot| snapshot.name == trimmed)
+            .map(|snapshot| snapshot.tag);
+        return out.write_json(&json!({
+            "id": machine.id,
+            "name": machine.name,
+            "snapshot": trimmed,
+            "tag": tag,
+        }));
+    }
+    Ok(writeln!(out.plain(), "{} has a snapshot called {trimmed}.", machine.name)?)
 }
 
 pub(super) fn go_back_to(
@@ -151,20 +206,32 @@ pub(super) fn go_back_to(
     machine: &Machine,
     said: &str,
     yes: bool,
-    out: &mut dyn Write,
+    out: &mut Output<'_>,
 ) -> Result<()> {
     can_change(context, machine)?;
     let snapshot = named(context, machine, said)?;
     if !yes {
-        return Err(Failure(format!(
+        let message = format!(
             "Everything done on {} since {} is lost: files, programs and changes to the guest. Other \
              snapshots stay. This cannot be undone. {ASK_AGAIN}",
             machine.name,
             when(snapshot.taken)
-        )));
+        );
+        let mut fields = Map::new();
+        fields.insert("id".to_owned(), json!(machine.id));
+        fields.insert("name".to_owned(), json!(machine.name));
+        fields.insert("snapshot".to_owned(), snapshot_json(&snapshot));
+        return out.confirm(fields, message);
     }
     run(context, machine, "go_back", &snapshot.tag, out)?;
-    Ok(writeln!(out, "{} is back at {}.", machine.name, snapshot.name)?)
+    if out.is_json() {
+        return out.write_json(&json!({
+            "id": machine.id,
+            "name": machine.name,
+            "snapshot": snapshot_json(&snapshot),
+        }));
+    }
+    Ok(writeln!(out.plain(), "{} is back at {}.", machine.name, snapshot.name)?)
 }
 
 pub(super) fn delete(
@@ -172,16 +239,29 @@ pub(super) fn delete(
     machine: &Machine,
     said: &str,
     yes: bool,
-    out: &mut dyn Write,
+    out: &mut Output<'_>,
 ) -> Result<()> {
     can_change(context, machine)?;
     let snapshot = named(context, machine, said)?;
     if !yes {
-        return Err(Failure(format!(
+        let message = format!(
             "You can no longer go back to {} once it is deleted. {} stays as it is now. {ASK_AGAIN}",
             snapshot.name, machine.name
-        )));
+        );
+        let mut fields = Map::new();
+        fields.insert("id".to_owned(), json!(machine.id));
+        fields.insert("name".to_owned(), json!(machine.name));
+        fields.insert("snapshot".to_owned(), snapshot_json(&snapshot));
+        return out.confirm(fields, message);
     }
     run(context, machine, "delete_snapshot", &snapshot.tag, out)?;
-    Ok(writeln!(out, "{} is deleted.", snapshot.name)?)
+    if out.is_json() {
+        return out.write_json(&json!({
+            "id": machine.id,
+            "name": machine.name,
+            "deleted": true,
+            "snapshot": snapshot_json(&snapshot),
+        }));
+    }
+    Ok(writeln!(out.plain(), "{} is deleted.", snapshot.name)?)
 }
