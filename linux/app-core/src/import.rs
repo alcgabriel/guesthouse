@@ -4,8 +4,9 @@
 //! - Each file's name must be a plain one inside the machine's folder, and each is made new, for this
 //!   user alone. A file that's damaged or cut short stops the import, and nothing is left of it.
 //! - The settings are read into a machine's own type, and only what isn't this PC's is taken from
-//!   them. Paths, the shared folder, host drives, port forwards, the bridge and the jail's setting
-//!   are this PC's, and come from here or not at all. The MAC and the card are chosen here.
+//!   them. Paths, the shared folder, host drives, PCI devices, port forwards, the bridge and the
+//!   jail's setting are this PC's, and come from here or not at all. The MAC and the card are chosen
+//!   here.
 //! - A machine from the native backend stays on it, with a raw disk, which names no file whatever is in
 //!   it: a raw disk is only ever read as one. Its packed parts are checked as they are written, as
 //!   [`crate::disk_image::packed`] says.
@@ -85,10 +86,11 @@ fn machine_from(
     if host_specific.iter().any(|value| names_its_pc(value))
         || !carried.drives.is_empty()
         || carried.starts_from_drive()
+        || !carried.pci_devices.is_empty()
         || !carried.forwards.is_empty()
     {
         notes.push(
-            "The shared folder, host drives and port forwards are the other PC's, so they were left out."
+            "The shared folder, host drives, PCI devices and port forwards are the other PC's, so they were left out."
                 .to_owned(),
         );
     }

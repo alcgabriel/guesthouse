@@ -74,9 +74,12 @@ copy_scripts() {
     local desktop
     desktop=
     [ ! -e "$own_install" ] || desktop=$(value_of "$own_install" desktop)
+    rm -rf "$installed.new"
+    mkdir -p "$installed.new" "$(dirname "$own_install")" "$log_folder" "$(dirname "$own_done_marker")"
+    cp -R "$here/." "$installed.new/"
+    sync -f "$installed.new" # or a power cut soon after leaves only empty scripts, and none to put that right
     rm -rf "$installed"
-    mkdir -p "$installed" "$(dirname "$own_install")" "$log_folder" "$(dirname "$own_done_marker")"
-    cp -R "$here/." "$installed/"
+    mv "$installed.new" "$installed"
     printf 'family=%s\nlibraries=%s\n' "$family" "$(libraries_folder "$family")" > "$own_install"
     # Someone who put their desktop back on the plain screen keeps it there.
     [ -z "$desktop" ] || echo "desktop=$desktop" >> "$own_install"
@@ -124,7 +127,8 @@ install_settings() {
     install -D -m 644 "$here/files/70-nvfwd-own.rules" "$root/etc/udev/rules.d/70-nvfwd.rules"
     install_power_button
     install_clipboard
-    install -D -m 644 "$here/units/nvfwd-gpu.service" "$units/nvfwd-gpu.service"
+    # Left alone if it's the same: it starts the refresh that puts everything else right after a power cut.
+    install -C -D -m 644 "$here/units/nvfwd-gpu.service" "$units/nvfwd-gpu.service"
     install -D -m 644 "$here/units/nvfwd-desktop-watch.service" "$units/nvfwd-desktop-watch.service"
     mkdir -p "$root/usr/local/sbin"
     ln -sf /usr/lib/nvfwd/check.sh "$root/usr/local/sbin/nvfwd-check"
@@ -200,6 +204,7 @@ if [ "${1:-}" = --refresh ]; then
     family=$own_family
     kernel=$(uname -r)
     copy_scripts
+    echo unfinished > "$guest_files_marker" # refresh.sh writes the id, once everything is on the disk
     # An AMD guest has no NVIDIA driver and keeps its own units, so it takes this image's AMD scripts,
     # units and Mesa hook and the power button's settings, not the forwarded GPU's, and needs no driver
     # image to do it.
