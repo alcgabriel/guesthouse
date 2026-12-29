@@ -472,6 +472,32 @@ fn a_machine_that_needs_an_owner_is_listed_so_and_assigned_by_name_and_account()
 }
 
 #[test]
+fn vmm_move_requests_and_flags_round_trip_with_defaults() {
+    let older = json!({
+        "name": "win", "system": "windows", "state": "off", "set_up": true, "memory_mb": 8192,
+        "processors": 4, "card": null, "address": null
+    });
+    let machine: Machine = serde_json::from_value(older).unwrap();
+    assert!(!machine.can_move_to_native);
+    assert!(!machine.can_move_back_to_hyper_v);
+    let flagged =
+        serde_json::to_value(Machine { can_move_to_native: true, can_move_back_to_hyper_v: true, ..machine })
+            .unwrap();
+    assert_eq!(flagged["can_move_to_native"], json!(true));
+    assert_eq!(flagged["can_move_back_to_hyper_v"], json!(true));
+
+    let to_native = Request::MoveToNative { name: "win".into(), ready: true };
+    assert_eq!(
+        serde_json::to_value(&to_native).unwrap(),
+        json!({"ask": "move_to_native", "name": "win", "ready": true})
+    );
+    let back = Request::MoveBackToHyperV { name: "win".into() };
+    assert_eq!(serde_json::to_value(&back).unwrap(), json!({"ask": "move_back_to_hyper_v", "name": "win"}));
+    let keep = Request::KeepOnNative { name: "win".into() };
+    assert_eq!(serde_json::to_value(&keep).unwrap(), json!({"ask": "keep_on_native", "name": "win"}));
+}
+
+#[test]
 fn a_drive_check_is_asked_for_by_its_partitions_and_answered_in_a_line() {
     let ask = Request::DriveCheck { source: DriveSource::numbered(1, &[1, 2]) };
     assert_eq!(
