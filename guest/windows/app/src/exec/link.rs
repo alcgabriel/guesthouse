@@ -138,10 +138,12 @@ struct State {
     writing: bool,
     /// The host ever began a session.
     was_connected: bool,
-    /// The number of the session's last OPEN, or 0 before the first.
+    /// The highest number of an OPEN in this session, or 0 before the first.
     last_open: u32,
     /// Nothing new is begun.
     refuses: bool,
+    /// The agent ends, so the connection is over with the host still there.
+    leaves: bool,
     over: Option<Over>,
     /// The thread that writes has nothing more to do.
     closed: bool,
@@ -288,6 +290,7 @@ impl Link {
             was_connected: false,
             last_open: 0,
             refuses: false,
+            leaves: false,
             over: None,
             closed: false,
         };
@@ -315,7 +318,7 @@ impl Link {
         if let Some(stream_id) = cancelled {
             state.cancel_refused(stream_id);
         }
-        state.last_open = opened.unwrap_or(state.last_open);
+        state.last_open = state.last_open.max(opened.unwrap_or(0));
         match event {
             Event::Connected { answer } => {
                 state = self.end_work(state);
@@ -442,14 +445,16 @@ impl Link {
         let error = Some(ExecError::AgentUnreachable);
         let result = ResultPayload::Exec(ExecResultPayload { error, ..Default::default() });
         let mut refusals = Vec::new();
-        loop {
-            last = last.checked_add(1).unwrap_or(1);
-            let next = self.protocol.result_frame(last, &result);
+        // There is none after the last number. An older host begins at the first one again, whose stream may be here.
+        while let Some(stream_id) = last.checked_add(1) {
+            let next = self.protocol.result_frame(stream_id, &result);
             if refusals.len() + next.len() > room {
-                return refusals;
+                break;
             }
             refusals.extend(next);
+            last = stream_id;
         }
+        refusals
     }
 
     /// Ends the connection if nothing runs for the host and all that it is to hear is written. Whatever it
@@ -464,6 +469,16 @@ impl Link {
         drop(state);
         self.changed.notify_all();
         is_idle
+    }
+
+    /// Ends the connection whatever runs for the host. It still hears all that waits to be written, so that
+    /// nothing which was refused is left in doubt.
+    pub fn end_now(&self) {
+        let mut state = self.state();
+        state.leaves = true;
+        state.over.get_or_insert_with(|| Err(io::Error::other("the agent ends")));
+        drop(state);
+        self.changed.notify_all();
     }
 
     pub fn wait_for_end(&self) {
@@ -481,7 +496,7 @@ impl Link {
             state.session.disconnect();
         }
         state = self.end_work(state);
-        if state.has_work(Phase::Stuck) || matches!(state.over, Some(Ok(()))) {
+        if state.has_work(Phase::Stuck) || state.leaves || matches!(state.over, Some(Ok(()))) {
             let unwritten = |state: &mut State| state.writing || !state.queue.is_empty();
             let waited = self.changed.wait_timeout_while(state, WRITE_OUT_FOR, unwritten);
             state = waited.unwrap_or_else(PoisonError::into_inner).0;
@@ -613,6 +628,12 @@ impl Ticket {
             work.deaf = true;
         }
         self.link.changed.notify_all();
+    }
+
+    /// Ends the stream with nothing begun, as the agent makes way.
+    pub fn refuse(self) {
+        let refused = self.failed(ExecError::AgentUnreachable, GIVES_WAY);
+        self.finish(&refused);
     }
 
     /// Ends the stream, whose work must be over. Its place is free once the RESULT is on its way.

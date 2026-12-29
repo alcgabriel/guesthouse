@@ -2,11 +2,11 @@ use crate::client::{handle_client, refuse};
 use crate::from_guest::{GuestFrames, GuestHellos, GuestRuns, drop_old_words};
 use crate::mailbox::ClientSink;
 use crate::patient::Patient;
-use crate::scheduler::RoundRobinQueue;
+use crate::scheduler::{RoundRobinQueue, StreamKey};
 use guesthouse_agent_proto::{
     CLIENT_STREAM_ID, DEFAULT_INITIAL_WINDOW, DEFAULT_MAX_STREAMS, ExecError, ExecResult,
-    FEATURE_EXEC_DESKTOP, FEATURE_EXEC_UNPRIVILEGED, Frame, FrameType, Hello, MAX_PAYLOAD, OpenRequest,
-    PROTOCOL_VERSION, STREAM_CONTROL, WireError, read_frame, write_frame,
+    FEATURE_EXEC_DESKTOP, FEATURE_EXEC_UNPRIVILEGED, FailureReason, Frame, FrameType, Hello, MAX_PAYLOAD,
+    OpenRequest, PROTOCOL_VERSION, STREAM_CONTROL, WireError, read_frame, write_frame,
 };
 use guesthouse_guest_exec::v2::NO_SESSION;
 use std::cell::Cell;
@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// How long it takes to find out that a client is gone, or wants the end, whose frames have to wait.
-const LOOK_FOR_CLIENT: Duration = Duration::from_millis(100);
+pub(crate) const LOOK_FOR_CLIENT: Duration = Duration::from_millis(100);
 /// A guest's agent ends all that is left of the last session before it answers, for which it takes up to ten
 /// seconds.
 const HELLO_WAIT: Duration = Duration::from_secs(15);
@@ -46,6 +46,10 @@ const MOST_CLIENTS: usize = 4 * DEFAULT_MAX_STREAMS as usize;
 /// How long the last of what a guest said may take to be read, which is here already: by the broker, and once the
 /// session is over by the clients, however little each of them reads.
 const LAST_WORDS: Duration = Duration::from_secs(1);
+/// How long a client that sent CANCEL waits for the guest's RESULT. Matches the default `tombstone_ttl` so
+/// every reply the guest can still send under `HEARD_AFTER_CANCEL` (4 s) reaches the client, while a client's
+/// shorter wait expires first on a silent guest.
+const CANCEL_WAIT: Duration = Duration::from_secs(5);
 /// How much of a silence of the guest's counts as time that it had for a cancelled stream, as a part of all that
 /// it has. That much may be too much each time that the VM is paused, and its agent stops a second earlier.
 const SILENCE_THAT_COUNTS: u32 = 20;
@@ -62,6 +66,9 @@ pub struct BrokerConfig {
     pub initial_window: u32,
     /// How long there may be frames of a stream after its CANCEL went out, in the [`GuestTime`].
     pub tombstone_ttl: Duration,
+    /// How long a client that sent CANCEL waits for the guest's RESULT, and has to read it, before the broker
+    /// closes its side.
+    pub cancel_wait: Duration,
     /// How long the guest has for the answer to the HELLO.
     pub hello_wait: Duration,
     /// How long the guest has for all of a frame that it began, as far as it runs meanwhile. Whoever gave up
@@ -81,6 +88,7 @@ impl BrokerConfig {
             max_streams: DEFAULT_MAX_STREAMS,
             initial_window: DEFAULT_INITIAL_WINDOW,
             tombstone_ttl: Duration::from_secs(5),
+            cancel_wait: CANCEL_WAIT,
             hello_wait: HELLO_WAIT,
             frame_wait: FRAME_WAIT,
             guest_runs: GuestRuns::default(),
@@ -113,13 +121,27 @@ impl GuestTime {
     }
 }
 
+/// A stream that was cancelled and is waiting out its tombstone.
+struct Tombstone {
+    /// Since when the guest can know that, in its own time. `None` is that the CANCEL is still here, as with
+    /// a guest that doesn't read.
+    told_at: Option<Duration>,
+    /// The client still waiting for the guest's RESULT, if it sent CANCEL and has not left or timed out.
+    waiting: Option<Arc<ClientSink>>,
+}
+
+impl Tombstone {
+    fn unwatched() -> Self {
+        Self { told_at: None, waiting: None }
+    }
+}
+
 /// Whoever needs both locks takes this one before the one of [`Upstream`].
 struct BrokerState {
-    next_stream_id: u32,
-    active: HashMap<u32, Arc<ClientSink>>,
-    /// The streams that were cancelled, and since when the guest can know that, in its own time. `None` is that
-    /// the CANCEL is still here, as with a guest that doesn't read.
-    tombstones: HashMap<u32, Option<Duration>>,
+    next_key: StreamKey,
+    active: HashMap<StreamKey, Arc<ClientSink>>,
+    /// By the numbers that the guest knows them by.
+    tombstones: HashMap<u32, Tombstone>,
     guest_time: GuestTime,
     max_streams: u32,
     tombstone_ttl: Duration,
@@ -127,28 +149,18 @@ struct BrokerState {
 }
 
 impl BrokerState {
-    fn allocate_stream_id(&mut self) -> Option<u32> {
-        if self.active.len() >= self.max_streams as usize {
-            return None;
-        }
-        loop {
-            let candidate = self.next_stream_id;
-            self.next_stream_id = if self.next_stream_id == u32::MAX { 1 } else { self.next_stream_id + 1 };
-            if candidate != STREAM_CONTROL
-                && !self.active.contains_key(&candidate)
-                && !self.tombstones.contains_key(&candidate)
-            {
-                return Some(candidate);
-            }
-        }
-    }
-
     /// The guest said something, and forgets the streams that it had enough time for.
     fn hear(&mut self, now: Instant) {
         let ttl = self.tombstone_ttl;
         self.guest_time.hear(now, ttl / SILENCE_THAT_COUNTS);
         let now = self.guest_time.passed;
-        self.tombstones.retain(|_, told_at| told_at.is_none_or(|at| now.saturating_sub(at) < ttl));
+        self.tombstones.retain(|_, tombstone| {
+            let keep = tombstone.told_at.is_none_or(|at| now.saturating_sub(at) < ttl);
+            if !keep && let Some(sink) = tombstone.waiting.take() {
+                sink.close();
+            }
+            keep
+        });
     }
 }
 
@@ -165,8 +177,12 @@ pub(crate) struct Shared {
     clients: AtomicUsize,
     pub(crate) most_clients: usize,
     pub(crate) open_wait: Duration,
+    pub(crate) cancel_wait: Duration,
     /// What the guest of this session and the broker agreed on. Another session has a broker of its own.
     pub(crate) agreed: Hello,
+    /// Called once it is clear who a guest's frame is for, and before it goes there.
+    #[cfg(test)]
+    after_route: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// A client's place among the most there may be, for as long as anything here is still busy with it.
@@ -202,14 +218,19 @@ impl Shared {
     /// Passes a client's frame on to the guest once there is room for it, which only the frames that are ahead
     /// of it make. Says whether that came to be: it doesn't if the stream is over or `is_over` says so of
     /// the client's side, which is asked now and then.
-    pub(crate) fn enqueue_upstream(&self, frame: Frame, mut is_over: impl FnMut() -> bool) -> bool {
+    pub(crate) fn enqueue_upstream(
+        &self,
+        key: StreamKey,
+        frame: Frame,
+        mut is_over: impl FnMut() -> bool,
+    ) -> bool {
         let mut look_at = Instant::now() + LOOK_FOR_CLIENT;
         let mut up = self.upstream.lock().unwrap_or_else(|e| e.into_inner());
         while !up.closed {
-            match up.queue.has_room(frame.stream_id) {
+            match up.queue.has_room(key) {
                 None => return false,
                 Some(true) => {
-                    up.queue.push(frame);
+                    up.queue.push(key, frame);
                     self.upstream_wake.notify_one();
                     return true;
                 }
@@ -249,52 +270,56 @@ impl Shared {
         Ok(())
     }
 
-    /// Gives a client its stream and passes its OPEN on. That is one step, so the guest sees the numbers in
-    /// their order. Otherwise nothing was started, and this is what the client is to hear.
-    pub(crate) fn open_stream(&self, open: Frame) -> Result<(u32, Arc<ClientSink>), ExecResult> {
+    /// Gives a client its stream and passes its OPEN on. Otherwise nothing was started, and this is what the client
+    /// is to hear.
+    pub(crate) fn open_stream(&self, open: Frame) -> Result<(StreamKey, Arc<ClientSink>), ExecResult> {
         self.check_promises(&open)?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.failed {
             return Err(ExecResult::failed(ExecError::AgentUnreachable, 0));
         }
-        let stream_id = st.allocate_stream_id().ok_or_else(ExecResult::busy)?;
+        if st.active.len() >= st.max_streams as usize {
+            return Err(ExecResult::busy());
+        }
+        let key = st.next_key;
+        st.next_key += 1;
         let sink = ClientSink::new();
-        st.active.insert(stream_id, Arc::clone(&sink));
+        st.active.insert(key, Arc::clone(&sink));
         let mut up = self.upstream.lock().unwrap_or_else(|e| e.into_inner());
-        up.queue.open_stream(stream_id);
-        up.queue.push(open.with_stream_id(stream_id));
+        up.queue.open_stream(key);
+        up.queue.push(key, open);
         self.upstream_wake.notify_one();
-        Ok((stream_id, sink))
+        Ok((key, sink))
     }
 
-    fn add_upstream_credit(&self, stream_id: u32, bytes: u32) {
+    fn add_upstream_credit(&self, key: StreamKey, bytes: u32) {
         let mut guard = self.upstream.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.closed {
-            guard.queue.add_credit(stream_id, bytes);
+            guard.queue.add_credit(key, bytes);
             self.upstream_wake.notify_one();
         }
     }
 
     /// Whether the guest had credit for a frame, or `None` if the stream is over.
-    fn receive(&self, frame: &Frame) -> Option<bool> {
+    fn receive(&self, key: StreamKey, frame: &Frame) -> Option<bool> {
         let mut up = self.upstream.lock().unwrap_or_else(|e| e.into_inner());
-        up.queue.receive(frame.stream_id, frame.consumes_window().unwrap_or(0))
+        up.queue.receive(key, frame.consumes_window().unwrap_or(0))
     }
 
     /// Tells the guest that a client has read so much of its stream.
-    pub(crate) fn grant(&self, stream_id: u32, bytes: u32) {
+    pub(crate) fn grant(&self, key: StreamKey, bytes: u32) {
         let mut guard = self.upstream.lock().unwrap_or_else(|e| e.into_inner());
-        guard.queue.grant(stream_id, bytes);
+        guard.queue.grant(key, bytes);
         self.upstream_wake.notify_one();
     }
 
     /// Ends a stream whose client is gone. The guest only hears of it if it knows the stream.
-    pub(crate) fn cancel_stream(&self, stream_id: u32) {
+    pub(crate) fn cancel_stream(&self, key: StreamKey) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(sink) = st.active.remove(&stream_id) else { return };
+        let Some(sink) = st.active.remove(&key) else { return };
         let mut up = self.upstream.lock().unwrap_or_else(|e| e.into_inner());
-        if up.queue.cancel_stream(stream_id) {
-            st.tombstones.insert(stream_id, None);
+        if let Some(number) = up.queue.cancel_stream(key) {
+            st.tombstones.insert(number, Tombstone::unwatched());
             self.upstream_wake.notify_one();
         }
         drop((up, st));
@@ -302,15 +327,49 @@ impl Shared {
         sink.close();
     }
 
-    /// Ends a stream with its RESULT. Its place is free before the client reads that, as the next one may come
-    /// right after.
-    fn finish_stream(&self, stream_id: u32, result: Frame) {
-        let sink = self.state.lock().unwrap_or_else(|e| e.into_inner()).active.remove(&stream_id);
-        self.upstream.lock().unwrap_or_else(|e| e.into_inner()).queue.remove_stream(stream_id);
+    /// Ends a stream whose client sent CANCEL. Drops unsent DATA and queues CANCEL ahead of it just like
+    /// [`cancel_stream`](Self::cancel_stream), but keeps the client's sink attached to the tombstone so the
+    /// guest's RESULT can still be forwarded. Gives the number of the stream whose RESULT is waited for: none if
+    /// the stream was already over or its OPEN never went out.
+    pub(crate) fn cancel_stream_waiting(&self, key: StreamKey) -> Option<u32> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let sink = st.active.remove(&key)?;
+        let mut up = self.upstream.lock().unwrap_or_else(|e| e.into_inner());
+        let number = up.queue.cancel_stream(key);
+        if let Some(number) = number {
+            st.tombstones.insert(number, Tombstone { told_at: None, waiting: Some(sink) });
+            self.upstream_wake.notify_one();
+            drop((up, st));
+            self.room.notify_all();
+            return Some(number);
+        }
+        drop((up, st));
         self.room.notify_all();
-        if let Some(sink) = sink {
-            sink.push(&result.with_stream_id(CLIENT_STREAM_ID));
+        // The OPEN never left the broker, so nothing was started in the guest.
+        let not_started = ExecResult {
+            reason: Some(FailureReason::Cancelled),
+            message: Some("Nothing was started.".into()),
+            ..ExecResult::failed(ExecError::StartFailed, 0)
+        };
+        if let Ok(frame) = Frame::json(FrameType::Result, CLIENT_STREAM_ID, &not_started) {
+            sink.push(&frame);
+        }
+        sink.close();
+        None
+    }
+
+    /// Stops waiting for the guest's RESULT on a cancelled stream while keeping its tombstone for late
+    /// frames. Returns `true` if this call closed the sink.
+    pub(crate) fn stop_waiting(&self, number: u32) -> bool {
+        let waiting = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.tombstones.get_mut(&number).and_then(|tombstone| tombstone.waiting.take())
+        };
+        if let Some(sink) = waiting {
             sink.close();
+            true
+        } else {
+            false
         }
     }
 
@@ -335,12 +394,18 @@ impl Shared {
         self.over.get_or_init(Instant::now);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.failed = true;
-        st.tombstones.clear();
+        // Close any cancelled waiter without pushing `connection_lost` so the client keeps its `cancelled`
+        // outcome (exit 130) and reports that the connection was lost before confirmation.
+        for (_, tombstone) in st.tombstones.drain() {
+            if let Some(sink) = tombstone.waiting {
+                sink.close();
+            }
+        }
         let mut up = self.upstream.lock().unwrap_or_else(|e| e.into_inner());
         up.closed = true;
-        for (stream_id, sink) in st.active.drain() {
+        for (key, sink) in st.active.drain() {
             // Whether the guest did something with an OPEN that went out is for nobody to know now.
-            let result = if up.queue.is_known(stream_id) {
+            let result = if up.queue.is_known(key) {
                 ExecResult::connection_lost()
             } else {
                 ExecResult::failed(ExecError::AgentUnreachable, 0)
@@ -471,7 +536,7 @@ impl Broker {
         let shared = Arc::new(Shared {
             listener,
             state: Mutex::new(BrokerState {
-                next_stream_id: 1,
+                next_key: 1,
                 active: HashMap::new(),
                 tombstones: HashMap::new(),
                 guest_time: GuestTime::default(),
@@ -490,7 +555,10 @@ impl Broker {
             clients: AtomicUsize::new(0),
             most_clients: config.most_clients,
             open_wait: config.open_wait,
+            cancel_wait: config.cancel_wait,
             agreed,
+            #[cfg(test)]
+            after_route: OnceLock::new(),
         });
 
         let up_shared = Arc::clone(&shared);
@@ -614,6 +682,11 @@ fn upstream_loop(shared: Arc<Shared>, mut writer: Box<dyn Write + Send>) {
                     shared.room.notify_all();
                     break Some(frame);
                 }
+                if guard.queue.is_out_of_numbers() {
+                    // The next session starts from the first one again.
+                    drop(guard);
+                    return shared.fail_all();
+                }
                 guard = shared.upstream_wake.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
         };
@@ -625,8 +698,8 @@ fn upstream_loop(shared: Arc<Shared>, mut writer: Box<dyn Write + Send>) {
         if frame.frame_type == FrameType::Cancel {
             let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             let now = st.guest_time.passed;
-            if let Some(told_at) = st.tombstones.get_mut(&frame.stream_id) {
-                *told_at = Some(now);
+            if let Some(tombstone) = st.tombstones.get_mut(&frame.stream_id) {
+                tombstone.told_at = Some(now);
             }
         }
     }
@@ -644,40 +717,62 @@ fn guest_read_loop(shared: Arc<Shared>, mut next_frame: NextFrame) {
             break;
         }
         enum Route {
-            Active(Arc<ClientSink>),
-            Tombstoned { remove: bool },
+            Active(StreamKey, Arc<ClientSink>),
+            /// The RESULT of a stream that is over with it, for whoever waits for that. It was taken out here, so a
+            /// CANCEL that comes now finds nothing to end, and the client hears this.
+            Ends(Option<Arc<ClientSink>>),
+            Tombstoned,
             Unknown,
         }
+        let is_result = frame.frame_type == FrameType::Result;
         let route = {
             let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             st.hear(Instant::now());
-            if let Some(sink) = st.active.get(&sid) {
-                Route::Active(Arc::clone(sink))
-            } else if st.tombstones.contains_key(&sid) {
-                Route::Tombstoned { remove: frame.frame_type == FrameType::Result }
-            } else {
-                Route::Unknown
+            let mut up = shared.upstream.lock().unwrap_or_else(|e| e.into_inner());
+            let key = up.queue.find(sid);
+            let active = key.and_then(|key| Some((key, Arc::clone(st.active.get(&key)?))));
+            match active {
+                Some((key, sink)) if is_result => {
+                    // Its place is free before the client reads that, as the next one may come right after.
+                    st.active.remove(&key);
+                    up.queue.remove_stream(key);
+                    Route::Ends(Some(sink))
+                }
+                Some((key, sink)) => Route::Active(key, sink),
+                None if is_result && let Some(tombstone) = st.tombstones.remove(&sid) => {
+                    Route::Ends(tombstone.waiting)
+                }
+                None if st.tombstones.contains_key(&sid) => Route::Tombstoned,
+                None => Route::Unknown,
             }
         };
+        #[cfg(test)]
+        if let Some(hook) = shared.after_route.get() {
+            hook();
+        }
         match route {
             Route::Unknown => {
                 shared.fail_all();
                 break;
             }
-            Route::Tombstoned { remove } if remove => {
-                shared.state.lock().unwrap_or_else(|e| e.into_inner()).tombstones.remove(&sid);
+            Route::Ends(sink) => {
+                shared.room.notify_all();
+                if let Some(sink) = sink {
+                    sink.push(&frame.with_stream_id(CLIENT_STREAM_ID));
+                    sink.close();
+                }
             }
-            Route::Tombstoned { .. } => {}
-            Route::Active(sink) => match frame.frame_type {
+            Route::Tombstoned => {}
+            Route::Active(key, sink) => match frame.frame_type {
                 FrameType::Credit => match frame.credit_bytes() {
-                    Ok(bytes) => shared.add_upstream_credit(sid, bytes),
+                    Ok(bytes) => shared.add_upstream_credit(key, bytes),
                     Err(_) => {
                         shared.fail_all();
                         break;
                     }
                 },
                 FrameType::Stdout | FrameType::Stderr | FrameType::Data => {
-                    match shared.receive(&frame) {
+                    match shared.receive(key, &frame) {
                         Some(true) => sink.push(&frame.with_stream_id(CLIENT_STREAM_ID)),
                         // Its client left a moment ago.
                         None => {}
@@ -687,8 +782,7 @@ fn guest_read_loop(shared: Arc<Shared>, mut next_frame: NextFrame) {
                         }
                     }
                 }
-                FrameType::Result => shared.finish_stream(sid, frame),
-                FrameType::Hello | FrameType::Open | FrameType::Cancel => {
+                FrameType::Result | FrameType::Hello | FrameType::Open | FrameType::Cancel => {
                     shared.fail_all();
                     break;
                 }
@@ -715,3 +809,7 @@ fn accept_loop(shared: Arc<Shared>) {
         refuse(&mut stream, &ExecResult::failed(ExecError::AgentUnreachable, 0));
     }
 }
+
+#[cfg(test)]
+#[path = "broker_tests.rs"]
+mod tests;
