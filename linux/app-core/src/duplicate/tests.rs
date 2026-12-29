@@ -765,6 +765,30 @@ fn a_raw_machines_copy_has_its_snapshots_and_says_what_they_take() {
 }
 
 #[test]
+fn a_copy_and_a_throwaway_copy_leave_passed_through_pci_devices_behind() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let mut source = create(&context, &new_plain(&scratch, "Storage", "")).unwrap();
+    source.pci_devices = vec!["0000:31:00.3".into()];
+    source.save(&context).unwrap();
+
+    let plan = plan_duplicate(&context, &source, "Storage Copy", false).unwrap();
+    assert!(plan.copy.pci_devices.is_empty(), "{:?}", plan.copy.pci_devices);
+    assert_eq!(plan.pci_devices_left_out, 1);
+    assert!(plan.cost_text().contains("PCI devices stay with the original."), "{}", plan.cost_text());
+
+    let copy = copy_called(&context, &source, "Storage Copy").unwrap();
+    assert!(copy.pci_devices.is_empty(), "{:?}", copy.pci_devices);
+    assert_eq!(load(&context, &source.id).unwrap().pci_devices, ["0000:31:00.3"]);
+
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, DUPLICATE_TASK, source.clone());
+    duplicate(&mut task, "Storage Throwaway", true, false).unwrap();
+    let throwaway = load(&context, "storage-throwaway").unwrap();
+    assert!(throwaway.throwaway && throwaway.pci_devices.is_empty(), "{:?}", throwaway.pci_devices);
+}
+
+#[test]
 fn copy_with_cp_preserves_contents_and_mode_with_nocow_match() {
     let scratch = Scratch::new();
     let src = scratch.write("src.raw", b"hello-nocow-reflink");
