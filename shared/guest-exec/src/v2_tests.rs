@@ -56,7 +56,7 @@ fn a_hello_is_the_json_the_host_reads_and_is_read_back() {
     assert_eq!(HelloV2::decode(&payload), Ok(hello));
     assert_eq!(
         text(payload),
-        r#"{"version":2,"features":["exec","cp_in","cp_out","exec_unprivileged","exec_desktop","exec_stdin"],"max_streams":32,"initial_window":262144}"#
+        r#"{"version":2,"features":["exec","cp_in","cp_out","exec_unprivileged","exec_desktop","exec_stdin","cp_dir"],"max_streams":32,"initial_window":262144}"#
     );
     // The features may be left out, and a newer end may say more than this one knows.
     let short = HelloV2::decode(br#" {"version":2,"max_streams":1,"initial_window":65536,"new":[1]}"#);
@@ -67,10 +67,10 @@ fn a_hello_is_the_json_the_host_reads_and_is_read_back() {
         (FEATURE_EXEC_UNPRIVILEGED, "exec_unprivileged"),
         (FEATURE_EXEC_DESKTOP, "exec_desktop"),
         (FEATURE_EXEC_STDIN, "exec_stdin"),
+        (FEATURE_CP_DIR, "cp_dir"),
     ] {
         assert!(!expected.has(feature) && HelloV2::new(1, KIB_64).has(name));
     }
-    assert_eq!(FEATURE_CP_DIR, "cp_dir");
 }
 
 #[test]

@@ -107,6 +107,7 @@ impl HelloV2 {
                 FEATURE_EXEC_UNPRIVILEGED,
                 FEATURE_EXEC_DESKTOP,
                 FEATURE_EXEC_STDIN,
+                FEATURE_CP_DIR,
             ]
             .map(str::to_owned)
             .into(),

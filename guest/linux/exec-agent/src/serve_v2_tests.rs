@@ -5,7 +5,9 @@ use crate::link::Stop;
 use crate::sys;
 use crate::test_host::{PATIENCE, exec_open};
 use crate::test_host_v2::HostV2;
-use guesthouse_guest_exec::v2::{FEATURE_EXEC_DESKTOP, FEATURE_EXEC_STDIN, FEATURE_EXEC_UNPRIVILEGED};
+use guesthouse_guest_exec::v2::{
+    FEATURE_CP_DIR, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_STDIN, FEATURE_EXEC_UNPRIVILEGED,
+};
 use guesthouse_guest_exec::{CpOpen, ExecError, ExecOpen, ExecResultPayload, FrameType, ResultPayload};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -62,6 +64,7 @@ fn the_agent_waits_for_the_hosts_hello_and_answers_with_what_both_take() {
             hello.has(FEATURE_EXEC_UNPRIVILEGED)
                 && hello.has(FEATURE_EXEC_DESKTOP)
                 && hello.has(FEATURE_EXEC_STDIN)
+                && hello.has(FEATURE_CP_DIR)
         );
         host.open(1, &exec("print", 3));
         assert_eq!(host.finish(1).stdout, b"xxx");
