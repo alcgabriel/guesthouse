@@ -2,8 +2,8 @@
 //! another PC. The file holds the machine's settings, its disk with the snapshots inside it, or a raw
 //! disk and those of its snapshots without their holes, and the files of its folder the guest relies on:
 //! the firmware settings, the TPM, the snapshots' own files, the agent's token and the account's password.
-//! What belongs to this PC stays out of it: paths, the
-//! shared folder, host drives, the bridge and the port forwards. The card's address stays, as it's how
+//! What belongs to this PC stays out of it: paths, the shared folder, host drives, passed-through
+//! PCI devices, the bridge and the port forwards. The card's address stays, as it's how
 //! the import tells which maker's card Windows was installed for, and it chooses a card of its own.
 
 use crate::actions::Task;
@@ -236,6 +236,7 @@ fn settings_to_carry(context: &Context, machine: &Machine) -> Machine {
         share: String::new(),
         drives: Vec::new(),
         system_drive: None,
+        pci_devices: Vec::new(),
         extra_disks: Vec::new(),
         backing_files: Vec::new(),
         disk_folder: String::new(),

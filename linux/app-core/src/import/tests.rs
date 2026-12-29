@@ -627,3 +627,19 @@ fn firmware_settings_far_larger_than_any_are_refused_in_the_machine_and_in_its_s
         nothing_left(&context);
     }
 }
+
+#[test]
+fn an_import_never_takes_passed_through_pci_devices_and_says_so() {
+    let scratch = Scratch::new();
+    let context = roomy_pc(&scratch);
+    let settings = Machine { pci_devices: vec!["0000:31:00.3".into()], ..plain_settings() };
+    let file = crafted(
+        &scratch,
+        &settings,
+        &[("vars.fd", b"vars".to_vec()), (DISK_FILE, qcow2(&scratch, "d", &[]))],
+    );
+    let made = imported(&context, &file, None).unwrap();
+    assert!(made.machine.pci_devices.is_empty(), "{:?}", made.machine.pci_devices);
+    assert!(load(&context, &made.machine.id).unwrap().pci_devices.is_empty());
+    assert!(made.notes.iter().any(|note| note.contains("PCI devices")), "{:?}", made.notes);
+}

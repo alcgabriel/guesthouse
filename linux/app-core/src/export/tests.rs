@@ -234,3 +234,18 @@ fn what_a_killed_export_left_is_taken_away_and_anything_else_stays() {
     rustix::fs::flock(&held, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
     assert!(exported(&context, &machine, &busy).unwrap_err().0.contains("in the way"), "one at work stays");
 }
+
+#[test]
+fn an_export_carries_no_passed_through_pci_devices() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = Machine { pci_devices: vec!["0000:31:00.3".into()], ..exportable(&scratch, &context) };
+    let carried = settings_to_carry(&context, &machine);
+    assert!(carried.pci_devices.is_empty(), "{:?}", carried.pci_devices);
+    let to = scratch.path("no-pci.guesthouse");
+    exported(&context, &machine, &to).unwrap();
+    let whole = fs::read(&to).unwrap();
+    let text = String::from_utf8_lossy(&whole);
+    let header = &text[..text.find("vars.fd").unwrap()];
+    assert!(!header.contains("0000:31:00.3") && !header.contains("pci_devices"), "{header}");
+}
