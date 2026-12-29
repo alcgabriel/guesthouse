@@ -171,6 +171,33 @@ impl VfioPciDevice {
         init
     }
 
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_for_test(
+        bdf: PciBdf,
+        dev_fd: OwnedFd,
+        container: Arc<IommufdContainer>,
+        config: VfioConfigSpace,
+        bar_defs: Vec<BarDef>,
+        stage2: Arc<dyn Stage2Mapper>,
+        irqs: VfioIrqManager,
+    ) -> Self {
+        Self {
+            bdf,
+            dev_fd,
+            container,
+            supports_reset: false,
+            config,
+            bar_defs,
+            bars: [None, None, None, None, None, None],
+            rom_size: 0,
+            rom_region_offset: 0,
+            rom_region_size: 0,
+            stage2,
+            irqs,
+        }
+    }
+
     fn sync_irqs(&self) {
         let cmd = self.config.guest_command();
         let intx_disabled = (cmd & PCI_COMMAND_INTX_DISABLE) != 0 || !self.config.has_intx();
@@ -319,8 +346,8 @@ impl PciDevice for VfioPciDevice {
                     self.bdf.bus, self.bdf.dev, self.bdf.func
                 );
             }
+            self.sync_irqs();
         }
-        self.sync_irqs();
     }
 
     fn rom_size(&self) -> u32 {

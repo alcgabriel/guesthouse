@@ -7,6 +7,7 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Mutex};
 
+use super::VfioPciDevice;
 use super::bars::{
     BarMmapSlice, PreparedBarMmap, VfioBar, VfioMmapOwner, compute_bar_mmap_slices, parse_region_caps,
 };
@@ -886,4 +887,68 @@ fn bar_stage2_map_failure_rolls_back_and_reports_error() {
     let st = stage2.0.lock().unwrap();
     assert_eq!(st.mapped, vec![(0x8000_0000, 0x1000)]);
     assert_eq!(st.unmapped, vec![(0x8000_0000, 0x1000)], "partial map must roll back");
+}
+
+#[test]
+fn reset_all_does_not_rearm_intx_on_vfio_device() {
+    let iommu_fd = create_eventfd().unwrap();
+    let container =
+        Arc::new(IommufdContainer::with_ops(iommu_fd, Box::new(FakeIommufdOps(Arc::default()))).unwrap());
+
+    let raw = Arc::new(Mutex::new(sample_xhci_config_header()));
+    let (cfg, header) = VfioConfigSpace::new(Box::new(MemConfigBacking(Arc::clone(&raw))), true).unwrap();
+    let bar_defs = discover_bars(&header, &[0x10000, 0, 0, 0, 0, 0]);
+
+    let irq_state = Arc::new(Mutex::new(FakeIrqState::default()));
+    let caps = VfioIrqCaps { intx_count: 1, msi_count: 4, msix_count: 4 };
+    let irqs = VfioIrqManager::with_ops(
+        PciBdf::new(0, 8, 0).requester_id(),
+        16,
+        caps,
+        Arc::new(FakeIrqBackend(Arc::clone(&irq_state))),
+        Box::new(FakeVfioIrqOps(Arc::clone(&irq_state))),
+    );
+
+    let bdf = PciBdf::new(0, 8, 0);
+    let dev = Arc::new(VfioPciDevice::new_for_test(
+        bdf,
+        create_eventfd().unwrap(),
+        container,
+        cfg,
+        bar_defs,
+        Arc::new(FailingStage2(Mutex::new(FailingStage2State::default()))),
+        irqs,
+    ));
+    let bus = PciBus::new();
+    bus.add_device(dev).unwrap();
+
+    // Enabling MEM|MASTER arms INTx.
+    bus.config_write(bdf, 0x04, 2, u64::from(PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER));
+    assert!(!irq_state.lock().unwrap().irqfds.is_empty());
+
+    // Disabling INTx clears active irqfds.
+    bus.config_write(
+        bdf,
+        0x04,
+        2,
+        u64::from(PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER | PCI_COMMAND_INTX_DISABLE),
+    );
+    assert!(irq_state.lock().unwrap().irqfds.is_empty());
+
+    // reset_all must not re-arm INTx via trailing on_command_changed(0).
+    irq_state.lock().unwrap().vfio_calls.clear();
+    bus.reset_all();
+    {
+        let st = irq_state.lock().unwrap();
+        assert!(st.irqfds.is_empty(), "reset_all must leave INTx disarmed");
+        assert!(
+            !st.vfio_calls.iter().any(|c| c.0 == VFIO_PCI_INTX_IRQ_INDEX && !c.3.is_empty()),
+            "reset_all must not register INTx eventfds: {:?}",
+            st.vfio_calls
+        );
+    }
+
+    // Subsequent guest enable after warm reset re-arms INTx normally.
+    bus.config_write(bdf, 0x04, 2, u64::from(PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER));
+    assert!(!irq_state.lock().unwrap().irqfds.is_empty());
 }
