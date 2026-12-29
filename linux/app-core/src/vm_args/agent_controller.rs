@@ -99,6 +99,15 @@ mod tests {
         }));
     }
 
+    /// The guest tells the agent's controller from a plugin's by its place.
+    #[test]
+    fn the_guests_script_looks_for_the_driver_where_the_controller_is() {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../guest/windows/virtio-serial.ps1");
+        let script = std::fs::read_to_string(script).unwrap();
+        assert!(AGENT_CONTROLLER.ends_with(",bus=pcie.0,addr=0x1d"));
+        assert!(script.contains("$agentPlace = 'PCIROOT(0)#PCI(1D00)'"));
+    }
+
     #[test]
     fn a_plain_machine_has_none() {
         let plain = Machine { kind: Kind::Plain, ..Machine::new("p", "P", "/m/disk.qcow2", "/m/vars.fd") };

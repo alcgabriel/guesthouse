@@ -45,9 +45,9 @@ const QUESTION_SECONDS: u64 = 5;
 const BETWEEN_QUESTIONS: Duration = Duration::from_secs(1);
 /// The service can wait a minute before it starts its agent again, and Windows may be busy.
 const NEW_AGENT_LIMIT: Duration = Duration::from_secs(150);
-/// As long as all of `handover.ps1` can take: 3 s before it begins, two waits of 90 s for an agent, and a
-/// minute for the services' stops and starts.
-const HANDOVER_LIMIT: Duration = Duration::from_secs(3 + 2 * 90 + 60);
+/// As long as all of `handover.ps1` can take: 3 s before it begins, a minute for a command of the host's that
+/// runs, two waits of 90 s for an agent, and a minute for the services' stops and starts.
+const HANDOVER_LIMIT: Duration = Duration::from_secs(3 + 60 + 2 * 90 + 60);
 /// After this many hand-overs the tools are sent once more, and one after that is not followed.
 const MOST_HANDOVERS: usize = 2;
 /// The agent keeps one PowerShell, so another process means another agent.

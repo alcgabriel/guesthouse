@@ -2,11 +2,13 @@
 //! the token is known has a limit: the time for a line, its length, and how many callers may be waiting
 //! to send one. Each is read on a thread of its own, so a silent one holds up nobody.
 
+use super::turn::Way;
 use super::{Token, is_same};
 use guesthouse_basics::text::base64_decode;
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
+use std::panic::resume_unwind;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -23,6 +25,11 @@ const ANSWER_TIME: Duration = Duration::from_secs(60);
 /// How long a caller has to close after its answer.
 const CLOSE_TIME: Duration = Duration::from_secs(2);
 const PIECE: usize = 64 << 10;
+/// What stands in a script's place for a connection that goes on with frames of `guesthouse-guest-exec`,
+/// and the answer to it. No script is so: an agent that doesn't know the word closes the connection, as
+/// Base64 has a length that four divides.
+const FRAMES: &[u8] = b"frames1";
+const FRAMES_ANSWER: &[u8] = b"OK frames1\n";
 /// A listener that fails this often in a row, with a pause after each, is given up.
 const MOST_FAILURES: u32 = 100;
 const FAILURE_PAUSE: Duration = Duration::from_millis(100);
@@ -38,6 +45,8 @@ struct Callers {
     next_number: u64,
     /// How many requests came whole and aren't answered to the end.
     requests: usize,
+    /// Nobody is let in for now.
+    is_held: bool,
     is_closed: bool,
 }
 
@@ -53,7 +62,7 @@ impl Shared {
     fn place(&self, stream: &TcpStream) -> Option<Place> {
         let copy = stream.try_clone().ok()?;
         let mut callers = self.callers();
-        if callers.is_closed {
+        if callers.is_closed || callers.is_held {
             return None;
         }
         if callers.waiting.len() >= MOST_WAITING
@@ -114,7 +123,7 @@ impl Request {
     /// The script, if it is one. A token that was right as the line came can be the old one by the time
     /// the request has its turn.
     fn script(&self, token: &Token) -> Option<String> {
-        if !is_same(self.line.token.as_bytes(), token.now().as_bytes()) {
+        if !self.line.is_in_force(token) {
             return None;
         }
         let packed = std::str::from_utf8(&self.line.script).ok()?;
@@ -204,6 +213,19 @@ pub struct Line {
     pub script: Vec<u8>,
 }
 
+impl Line {
+    /// Whether the caller wants to go on with frames, and has no script.
+    pub fn asks_for_frames(&self) -> bool {
+        self.script.strip_suffix(b"\r").unwrap_or(&self.script) == FRAMES
+    }
+
+    /// Whether its token is the one in force now. One that was right as the line came can be the old one
+    /// by the time it counts.
+    fn is_in_force(&self, token: &Token) -> bool {
+        is_same(self.token.as_bytes(), token.now().as_bytes())
+    }
+}
+
 /// Reads one line and gives it if its token is right. Of a line with another nothing is kept, so nobody
 /// fills the memory without the token. It is read to its end all the same: a close before that is an
 /// error to a caller that is still sending, where the host looks for an empty answer.
@@ -253,7 +275,7 @@ pub fn has_token(line: &[u8], token: &str) -> bool {
 /// How the serving came to its end.
 #[derive(Debug, PartialEq, Eq)]
 pub enum End {
-    /// The program is another.
+    /// Another agent is to take its place.
     Changed,
     /// The port takes no more callers.
     NoListener,
@@ -294,27 +316,37 @@ impl Door {
         Ok(door)
     }
 
-    /// Runs the scripts, one at a time in the order their lines came, until the program is another and
-    /// nobody is at the door, or the port is gone. `run` gives what a script wrote, or `None` when its
-    /// PowerShell ended with it.
+    /// Runs the scripts, one at a time in the order their lines came, until the agent is to go and nobody is at
+    /// the door, or the port is gone. `run` gives what a script wrote, or `None` when its PowerShell ended with
+    /// it. `way` is asked after each script and at least once a second, also while one runs: what comes in
+    /// another way has to hear of a hand-over then too. `ends_the_rest` is asked last, once nobody is at the
+    /// door: whether nothing runs that came in another way, after which nothing may come in there any more.
     pub fn serve(
         &self,
-        mut run: impl FnMut(&str) -> Option<String>,
-        mut has_changed: impl FnMut() -> bool,
+        mut run: impl FnMut(&str) -> Option<String> + Send,
+        mut way: impl FnMut() -> Way,
+        mut ends_the_rest: impl FnMut() -> bool,
     ) -> End {
+        let mut look = || {
+            let way = way();
+            self.shared.callers().is_held = way == Way::Now;
+            way
+        };
         let mut wait = IDLE_LOOK;
         loop {
             match self.requests.recv_timeout(wait) {
                 Ok(request) => {
-                    let said = request.script(&self.token).and_then(|script| run(&script));
+                    let script = request.script(&self.token);
+                    let said = script.and_then(|script| run_beside(&mut run, &script, &mut look));
                     request.answer(said);
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return End::NoListener,
             }
+            let way = look();
             wait = IDLE_LOOK;
-            if has_changed() {
-                if self.close_if_idle() {
+            if way != Way::Stay {
+                if self.close_if_idle(&mut ends_the_rest) {
                     return End::Changed;
                 }
                 wait = ENDING_LOOK;
@@ -322,15 +354,61 @@ impl Door {
         }
     }
 
-    /// Takes nobody in any more, if nobody waits and no request is under way.
-    fn close_if_idle(&self) -> bool {
+    /// Takes nobody in any more, if nobody waits and no request is under way, here or anywhere else.
+    fn close_if_idle(&self, ends_the_rest: &mut impl FnMut() -> bool) -> bool {
         let mut callers = self.shared.callers();
-        callers.is_closed = callers.waiting.is_empty() && callers.requests == 0;
+        callers.is_closed = callers.waiting.is_empty() && callers.requests == 0 && ends_the_rest();
         callers.is_closed
     }
 }
 
-/// Reads a caller's line on a thread of its own and hands the request on.
+/// Runs a script on a thread of its own, and looks around once a second until it is over.
+fn run_beside(
+    run: &mut (impl FnMut(&str) -> Option<String> + Send),
+    script: &str,
+    look: &mut impl FnMut() -> Way,
+) -> Option<String> {
+    thread::scope(|scope| {
+        let (give, said) = channel();
+        let running = thread::Builder::new().name("agent script".to_owned());
+        // Without a thread nothing was run, and the caller gets no answer.
+        let running = running.spawn_scoped(scope, move || give.send(run(script))).ok()?;
+        loop {
+            match said.recv_timeout(IDLE_LOOK) {
+                Ok(said) => return said,
+                Err(RecvTimeoutError::Timeout) => _ = look(),
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        // It ended without a word, so it panicked. That ends the agent, and the service starts another.
+        running.join().map_or_else(|why| resume_unwind(why), |_| None)
+    })
+}
+
+/// Makes a connection one of frames, on the caller's own thread and beside the scripts, which it neither
+/// waits for nor holds up. It counts as a request to its end, so the agent doesn't give way to another
+/// while a command of the host's runs.
+///
+/// The host sends nothing after its line until it has the answer, so no frame is lost with the line.
+fn go_on_with_frames(stream: TcpStream, line: &Line, token: &Token, counted: Counted) {
+    let _counted = counted;
+    let mut answer = Timed { stream: &stream, until: Instant::now() + LINE_TIME };
+    if !line.is_in_force(token) || answer.write_all(FRAMES_ANSWER).is_err() {
+        close(&stream);
+        return;
+    }
+    // The times were the line's and the answer's. A command may be silent for as long as it likes, and
+    // what it says in small pieces is not to wait for more.
+    let is_untimed = stream.set_read_timeout(None).and_then(|()| stream.set_write_timeout(None));
+    if is_untimed.and_then(|()| stream.set_nodelay(true)).is_err() {
+        close(&stream);
+        return;
+    }
+    crate::exec::serve_stream(stream);
+}
+
+/// Reads a caller's line on a thread of its own and hands the request on, or serves it there if it is one
+/// for frames.
 fn let_in(
     stream: TcpStream,
     shared: &Shared,
@@ -350,6 +428,11 @@ fn let_in(
     let _ = thread::Builder::new().spawn(move || {
         let line = read_line(&mut Timed { stream: &stream, until }, &token);
         match line.and_then(|line| Some((line, place.into_counted()?))) {
+            Some((line, counted)) if line.asks_for_frames() => {
+                // Held through a whole command, it would hide that the port is gone.
+                drop(give);
+                go_on_with_frames(stream, &line, &token, counted);
+            }
             Some((line, counted)) => {
                 let _ = give.send(Request { line, stream, counted });
             }

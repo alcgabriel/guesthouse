@@ -201,8 +201,8 @@ fn a_hand_over_that_never_ends_is_given_up_after_the_limit() {
     let tried = answered(&answers);
     tried.is_behind();
     assert_eq!((tried.sends(), tried.took), (1, HANDOVER_LIMIT));
-    assert!(HANDOVER_LIMIT >= Duration::from_secs(243));
-    assert!(tried.says("the hand-over did not end within 243 s"), "{}", tried.log);
+    assert!(HANDOVER_LIMIT >= Duration::from_secs(303));
+    assert!(tried.says("the hand-over did not end within 303 s"), "{}", tried.log);
 }
 
 #[test]

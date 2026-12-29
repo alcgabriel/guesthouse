@@ -89,9 +89,10 @@ OPENSSH_FILE=openssh/OpenSSH-Win64.msi
 VIRTIO_WIN_RELEASE=0.1.302-1
 VIRTIO_WIN_ARCHIVE=https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio
 : "${VIRTIO_WIN_URL:=$VIRTIO_WIN_ARCHIVE/virtio-win-$VIRTIO_WIN_RELEASE/virtio-win-${VIRTIO_WIN_RELEASE%-*}.iso}"
-# virtio-win's network (NetKVM) and disk (viostor) drivers, from NetKVM/w11/amd64/ and viostor/w11/amd64/
-# of the same ISO. A Windows machine moves its network card and its disk to virtio once Windows has them,
-# as both are much faster than the e1000e and the NVMe that QEMU imitates.
+# virtio-win's network (NetKVM), disk (viostor) and serial (vioser) drivers, from NetKVM/w11/amd64/,
+# viostor/w11/amd64/ and vioserial/w11/amd64/ of the same ISO. A Windows machine moves its network card and
+# its disk to virtio once Windows has them, as both are much faster than the e1000e and the NVMe that QEMU
+# imitates. The serial one is for the port that the host's commands and copies come in on.
 VIRTIO_DRIVER_FILES='netkvm.cat:467892224:12489:b4c5c6c70df75777b1e5a44df8fa67bf0f2a85c016cf93f3113c0b3ab01ebc90
 netkvm.inf:467906560:18828:60f7c0ff6815b6edc7a8acf2b46b83c4605ddfbacbcd74b15c9d9653159a3a45
 netkvm.sys:469897216:198296:1b6f8892d39efe28c1a6b20dcc92b76f7dede567d9628fa8d6cebb62d33daf4c
@@ -99,6 +100,9 @@ netkvmp.exe:484263936:203416:d0188e6abc35693776930a757c377067b3738d049a51ec317db
 viostor.cat:44466176:12074:0223de68d544a31fa052f9088229b3a83c5ab6054f666e013576d8ffae80f163
 viostor.inf:44478464:2997:dcf8444fefe57a5dff74cc81ab45f28ea5f784bb636d698a6aa064fffd6f7982
 viostor.sys:45207552:66200:8820cc432207d7a8edb6f6097c6af0e42729671b973cd196d37c3d8a791d1749
+vioser.cat:631953408:12069:5ef0e1163ec107405daca1c1703c84c886b114905d086c93cd4eddecd73a4e19
+vioser.inf:631965696:2623:a7bb3cc2482e0e4df281b506efb85ad4c76dd8d5a1522e480e9da354568006c0
+vioser.sys:633194496:93848:a58268785ae06015e70299d75ee1da1a8032c3cf6acbd1fb7bf8a3ff93edc221
 virtio-win_license.txt:40425472:1598:accd84cb35eff899d619ff40e6fea8074305cdf0e7191db71a5d9c3a015e3b02'
 VIRTIO_DRIVER_FOLDER=windows-virtio-drivers
 
@@ -668,8 +672,8 @@ stage_payload() {
     copy_display_driver
     stage_unsigned_tools
     fetch_openssh
-    fetch_from_virtio_win "$VIRTIO_DRIVER_FOLDER" "$VIRTIO_DRIVER_FILES" "virtio-win's network and disk drivers" \
-        "this build's Windows machines keep the e1000e and NVMe"
+    fetch_from_virtio_win "$VIRTIO_DRIVER_FOLDER" "$VIRTIO_DRIVER_FILES" "virtio-win's network, disk and serial drivers" \
+        "this build's Windows machines keep the e1000e and NVMe, and get commands over the network only"
     cp "$REPO/install.sh" "$REPO/uninstall.sh" "$REPO/LICENSE" "$REPO/THIRD-PARTY.md" "$OUT/stage/"
     if [ -f "$OUT/stage/ruxn-mcp" ]; then
         printf '\n## ruxn-mcp\n\nThis release carries ruxn-mcp (https://github.com/ruxnlabs/ruxn-mcp), RUXN LLC, under MIT OR Apache-2.0.\n' >>"$OUT/stage/THIRD-PARTY.md"
@@ -764,8 +768,9 @@ stage_source() {
         die "a release can't go out without the display driver. Name the build with --display-driver."
     [ -f "$OUT/stage/$OPENSSH_FILE" ] ||
         die "a release can't go out without OpenSSH for Windows, which the payload stage downloads."
-    [ -f "$OUT/stage/$VIRTIO_DRIVER_FOLDER/netkvm.inf" ] && [ -f "$OUT/stage/$VIRTIO_DRIVER_FOLDER/viostor.inf" ] ||
-        die "a release can't go out without virtio-win's network and disk drivers, which the payload stage downloads."
+    [ -f "$OUT/stage/$VIRTIO_DRIVER_FOLDER/netkvm.inf" ] && [ -f "$OUT/stage/$VIRTIO_DRIVER_FOLDER/viostor.inf" ] &&
+        [ -f "$OUT/stage/$VIRTIO_DRIVER_FOLDER/vioser.inf" ] ||
+        die "a release can't go out without virtio-win's network, disk and serial drivers, which the payload stage downloads."
     version=$(release_version)
     name=guesthouse-$version-source
     bundle=$OUT/source-bundle
