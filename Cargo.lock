@@ -2673,6 +2673,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-guest-exec"
+version = "0.26.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "guesthouse-guest-names-core"
 version = "0.26.0"
 dependencies = [

@@ -60,6 +60,7 @@ default-members = [
     "linux/frame-socket",
     "shared/frames",
     "shared/gpu-worker-proto",
+    "shared/guest-exec",
     "shared/guest-names",
     "guest/scripts",
     "windows/firmware",
@@ -161,6 +162,8 @@ guesthouse-install-steps-core = { path = "shared/install-steps" }
 guesthouse-serial-words-core = { path = "shared/serial-words" }
 guesthouse-share-core = { path = "shared/share" }
 guesthouse-idle-core = { path = "shared/idle" }
+# Running a command in a guest and copying a file, as the host, the broker and the guest agree on it.
+guesthouse-guest-exec = { path = "shared/guest-exec" }
 guesthouse-guest-names-core = { path = "shared/guest-names" }
 guesthouse-recipes-core = { path = "shared/recipes" }
 guesthouse-plugins-core = { path = "shared/plugins" }
