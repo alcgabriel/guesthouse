@@ -342,14 +342,21 @@ pub fn own_handoff(
     gets: Gets,
 ) -> Result<(Handoff, Option<SerialPort>), String> {
     let (mut handoff, input) = OpenVmm::open(name, reach, gets)?.put_into(name, pid)?;
-    if let Some(OwnVmm::Open { helper: its, .. }) = &mut handoff.own_vmm
+    if let Some(OwnVmm::Open { helper: its, clipboard: clip, .. }) = &mut handoff.own_vmm
         && let Some(helper) =
             reach.helper.as_ref().filter(|_| matches!(gets, Gets::Input | Gets::InputAndHelper))
     {
+        let with_clipboard = gets == Gets::Input && clip.is_none();
         // Without it, all but the clipboard and dynamic resize work.
-        *its = to_helper::start(helper.clone(), pid)
-            .inspect_err(|error| super::log(&format!("{name}'s way to its screen helper: {error}")))
-            .ok();
+        match to_helper::start_with_clipboard(helper.clone(), pid, with_clipboard) {
+            Ok((pipes, clip_handle)) => {
+                *its = Some(pipes);
+                if clip_handle.is_some() {
+                    *clip = clip_handle;
+                }
+            }
+            Err(error) => super::log(&format!("{name}'s way to its screen helper: {error}")),
+        }
     }
     Ok((handoff, input))
 }

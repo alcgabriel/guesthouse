@@ -56,6 +56,14 @@ guesthouse-relay.workspace = true
 # Time without a sleep of this PC.
 guesthouse-basics.workspace = true
 
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+]
+
 # The VMM's own reading of a command line, which the tests hold the one made here to.
 [target.'cfg(windows)'.dev-dependencies]
 guesthouse-mcp-core.workspace = true

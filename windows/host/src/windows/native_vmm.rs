@@ -90,6 +90,7 @@ mod shares;
 mod sound;
 mod state;
 mod stopping;
+mod stornvme;
 #[cfg(test)]
 mod tests;
 mod watch;
