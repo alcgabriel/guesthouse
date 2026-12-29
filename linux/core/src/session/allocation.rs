@@ -11,7 +11,7 @@ use guesthouse_backend::{
 use guesthouse_messages::address::PAGE_SIZE;
 use guesthouse_messages::allocation::{
     CACHED_FOR_CPU, CreateAllocation, CreateAllocationAnswer, DestroyAllocation, OpenResource, PRIMARY,
-    SetGuestPages, lock_answer, locked_allocation,
+    SetGuestPages, kernel_make_resident, lock_answer, locked_allocation,
 };
 use guesthouse_messages::allocation::{OfferAllocations, ReclaimAllocations, UpdateAllocationProperty};
 use guesthouse_messages::priority::{self, NORMAL_PRIORITY, PriorityRequest};
@@ -416,6 +416,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     pub(super) fn free_allocations(&mut self, handles: Vec<u32>) {
         for handle in handles {
             self.allocation_going(handle);
+            self.forget_opened_allocation(handle);
             if self.newest_description.is_some_and(|(_, described, _)| described == handle) {
                 // Its kind stays for the ranges asked for next, which the description was made for.
                 log::debug!("the description {handle:#x} is destroyed before the next allocation");
@@ -514,19 +515,61 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         }
     }
 
+    fn forget_opened_allocation(&mut self, handle: u32) {
+        if !self.opened_surfaces.is_empty() {
+            self.opened_surfaces.retain(|_, entry| {
+                entry.forget(handle);
+                !entry.is_empty()
+            });
+        }
+    }
+
+    /// Remembers a kernel-internal single-allocation `MakeResident` for a recently opened surface
+    /// on the same `(process, device)` so the following kernel `MapGpuAddresses` can find it.
+    pub(super) fn make_resident(&mut self, message: &[u8], out: &mut Vec<u8>) {
+        if let (Ok(process), Some((device, handle))) =
+            (MessageHeader::process_of(message), kernel_make_resident(message))
+            && self.allocations.contains_key(&handle)
+            && let Some(entry) = self.opened_surfaces.get_mut(&(process, device))
+        {
+            entry.note_resident(handle);
+        }
+        guesthouse_messages::address::two_values_and_status(0, 0, Status::SUCCESS, out);
+    }
+
     /// Handles mean the same to every process here, so opening returns the existing ones and the
     /// resource counts its users.
     pub(super) fn open_resource(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
         let request = OpenResource::parse(message)?;
+        let process = MessageHeader::process_of(message)?;
+        let key = (process, request.device);
         let global = Some(request.shared).filter(|shared| self.global_shares.contains(shared));
         let resource = self.shared_objects.get(&request.shared).copied().or(global);
         let found = resource.and_then(|resource| Some((resource, self.resources.get(&resource)?)));
         match found.filter(|(_, handles)| handles.len() >= request.count) {
             Some((resource, handles)) => {
-                request.answer(resource, &handles[..request.count], out);
+                let opened = &handles[..request.count];
+                request.answer(resource, opened, out);
+                if request.device != 0
+                    && !opened.is_empty()
+                    && (self.opened_surfaces.contains_key(&key)
+                        || self.opened_surfaces.len() < super::limits::MOST_KEYED)
+                {
+                    self.opened_surfaces.entry(key).or_default().note_opened(opened);
+                }
                 *self.resource_users.entry(resource).or_insert(1) += 1;
             }
-            None => request.refuse(out),
+            None => {
+                if request.device != 0
+                    && let Some(entry) = self.opened_surfaces.get_mut(&key)
+                {
+                    entry.clear_single_opened();
+                    if entry.is_empty() {
+                        self.opened_surfaces.remove(&key);
+                    }
+                }
+                request.refuse(out);
+            }
         }
         Ok(())
     }
