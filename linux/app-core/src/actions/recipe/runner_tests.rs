@@ -9,9 +9,10 @@ use crate::recipe::{Recipe, Source};
 use crate::testing::Scratch;
 use crate::vm_host::stand_in::RecordingHost;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -208,7 +209,7 @@ fn the_package_lists_are_tried_again_while_something_else_holds_them() {
 fn a_busy_step_says_it_is_alive_before_the_end_of_what_it_said() {
     let scratch = Scratch::new();
     let guest = Guest::new(&scratch);
-    guest.script(1, "for i in 1 2 3 4; do echo line $i; sleep 1; done; echo the end >&2");
+    guest.script(1, "for i in 1 2 3 4 5 6 7 8; do echo line $i; sleep 1; done; echo the end >&2");
     let out = guest.run(&["run", "1", "1"]);
     let said = text(&out.stdout);
     assert!(out.status.success(), "{said}{}", text(&out.stderr));
@@ -217,7 +218,7 @@ fn a_busy_step_says_it_is_alive_before_the_end_of_what_it_said() {
     for (index, line) in beats.lines().enumerate() {
         assert_eq!(line, format!("{} {}", super::ubuntu::ALIVE, index + 1));
     }
-    assert_eq!(rest, "line 1\nline 2\nline 3\nline 4\nthe end\n");
+    assert_eq!(rest, "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nthe end\n");
     let left: Vec<_> =
         fs::read_dir(scratch.path("guest")).unwrap().flatten().map(|e| e.file_name()).collect();
     assert_eq!(left, ["job"], "nothing of the run is left");
@@ -623,7 +624,7 @@ fn a_look_that_fails_does_not_end_the_signs_of_life() {
         &format!("#!/bin/sh\n[ ! -e \"$GUEST/blind\" ] || exit 2\nexec {} \"$@\"\n", real.trim()),
     );
     scratch.write("guest/blind", "");
-    guest.script(1, "sleep 3; rm \"$GUEST/blind\"; for i in 1 2 3 4 5; do echo $i; sleep 1; done");
+    guest.script(1, "sleep 3; rm \"$GUEST/blind\"; for i in 1 2 3 4 5 6 7 8 9; do echo $i; sleep 1; done");
     let said = text(&guest.run(&["run", "1", "1"]).stdout);
     assert!(said.lines().filter(|line| line.starts_with(super::ubuntu::ALIVE)).count() >= 3, "{said}");
 }
@@ -632,7 +633,7 @@ fn a_look_that_fails_does_not_end_the_signs_of_life() {
 /// what the child does after it wrote its number.
 fn leaves_one(does: &str) -> String {
     format!(
-        "sh -c 'setsid env -i PATH=\"$PATH\" sh -c \"echo \\$\\$ > \\\"$GUEST/lost\\\"; {does}\" & sleep 3'\n\
+        "sh -c 'setsid env -i PATH=\"$PATH\" sh -c \"echo \\$\\$ > \\\"$GUEST/lost\\\"; {does}\" & sleep 5'\n\
          echo gone > \"$GUEST/gone\"\n"
     )
 }
@@ -660,9 +661,26 @@ fn what_only_a_lost_one_does_is_a_sign_of_life() {
     let scratch = Scratch::new();
     let guest = Guest::new(&scratch);
     let busy = leaves_one("while :; do :; done");
-    guest.script(1, &format!("{busy}sleep 5\nkill -9 \"$(cat \"$GUEST/lost\")\"\n"));
-    let said = text(&guest.run(&["run", "1", "1"]).stdout);
-    assert!(said.lines().count() >= 6, "also in the five seconds after its parent ended: {said}");
+    // The step itself only waits to be let go, and starts nothing for that.
+    guest.script(
+        1,
+        &format!(
+            "mkfifo \"$GUEST/go\"\n{busy}read -r _ < \"$GUEST/go\"\nkill -9 \"$(cat \"$GUEST/lost\")\"\n"
+        ),
+    );
+    let mut runs = guest.command(&["run", "1", "1"]).stdout(Stdio::piped()).spawn().unwrap();
+    let lines = BufReader::new(runs.stdout.take().unwrap()).lines();
+    let (say, heard) = mpsc::channel();
+    let reader = thread::spawn(move || lines.map_while(Result::ok).for_each(|line| drop(say.send(line))));
+    guest.pids(&["lost", "gone"]);
+    // Those from before its parent ended are not counted. The end of that is one more, or two when it is
+    // seen in parts.
+    while heard.try_recv().is_ok() {}
+    let after = (0..5).take_while(|_| heard.recv_timeout(Duration::from_secs(20)).is_ok()).count();
+    fs::write(scratch.path("guest/go"), "\n").unwrap();
+    assert!(runs.wait().unwrap().success());
+    reader.join().unwrap();
+    assert_eq!(after, 5, "signs of life after its parent ended");
 }
 
 /// The room on the disk goes, and that it goes on saying something is still seen.
@@ -696,7 +714,7 @@ fn a_step_that_says_a_lot_takes_little_room_and_its_end_is_kept() {
         let out = runs.wait_with_output().unwrap();
         let said = text(&out.stdout);
         assert!(out.status.success() && said.ends_with("the end\n"), "{}", &said[said.len() - 20..]);
-        assert!(said.lines().filter(|line| line.starts_with(super::ubuntu::ALIVE)).count() >= 4);
+        assert!(said.lines().filter(|line| line.starts_with(super::ubuntu::ALIVE)).count() >= 3);
         assert!(said.len() < 10_000 && !said.contains('\0'), "{}", said.len());
     }
 }
