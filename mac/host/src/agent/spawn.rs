@@ -220,6 +220,7 @@ impl Agent {
             // A guest that restarts adds to what it said: an install and a driver update read there
             // what it said just before.
             let _ = fs::remove_file(run_dir.join("serial.log"));
+            self.prepare_fresh_lens_log(id, &run_dir, self.lens_enabled_for(id))?;
             crate::rest::sync_note(&run_dir, id, ask.for_apps);
         }
         crate::throwaway::prepare_run(machine, &mut launch, ask.again)?;
