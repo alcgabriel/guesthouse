@@ -1,4 +1,4 @@
-//! Single-file copies for `guesthouse-vm mcp-agent`, which start from what is open already.
+//! File and recursive directory copies for `guesthouse-vm mcp-agent`, which start from what is open already.
 //!
 //! Its caller opens the host's side beneath a folder the user allowed and checks it there. From then
 //! on only that handle is used, and never a path again, so nothing can be put in its place between the
@@ -10,12 +10,17 @@ use crate::guest_exec::connect::{
     AGENT_BACK_WITHIN, GuestConnector, GuestStream, Patience, WireMode, ask_until_there,
 };
 use crate::guest_exec::copy::{CpOptions, run_cp_get_with_async_sink, run_cp_put_with_async_source};
+use crate::guest_exec::copy_dir::{run_cp_get_dir_anchored, run_cp_put_dir_opened_loop};
+use crate::guest_exec::copy_dir_fs::{
+    DirTransferProblem, OpenedLocalDir, SharedDirState, dir_state_snapshot, new_shared_dir_state,
+};
 use crate::guest_exec::copy_fs::{
     AnchoredDir, AnchoredFileSink, CommitError, CommitGate, CpSink, OpenedLocalSource, StagedFileCleanup,
     cp_cancelled_before_start, cp_failed, resolve_remote_dst,
 };
 use crate::guest_exec::copy_io::{AsyncCpSink, AsyncCpSource};
 use crate::guest_exec::v2_client::encode_open_for_mode;
+use guesthouse_guest_exec::pax::{MCP_CP_DIR_MAX_ENTRIES, PaxLimits};
 use guesthouse_guest_exec::{CpResult, ExecError, OpenKind};
 use std::fs::File;
 use std::io::{self, Read};
@@ -38,9 +43,13 @@ pub(crate) struct CopyLimits {
 #[derive(Debug)]
 pub(crate) enum LimitedCopy {
     Ended(CpResult),
-    /// The file is larger than it may be, and nothing of it was kept. Says so, and what else there is
-    /// to know, such as a temporary file that couldn't be taken away.
+    /// The file or directory exceeded the configured size or entry limit, and nothing of it was kept.
+    /// Says so, and what else there is to know, such as a temporary file or folder that couldn't be
+    /// taken away.
     TooLarge(String),
+    /// A policy violation (hidden entry when disallowed, or a symbolic link inside the tree) stopped
+    /// the transfer before anything was committed.
+    Denied(String),
 }
 
 /// Copies an open file of this PC to `remote_dst` in the guest.
@@ -104,6 +113,99 @@ pub(crate) fn run_cp_get_anchored(
             Err(result) => result,
         }
     })
+}
+
+/// Recursively copies an open directory of this PC to `remote_dst` in the guest over `agent.sock` v2.
+pub(crate) fn run_cp_put_dir_opened(
+    connector: &dyn GuestConnector,
+    source: OpenedLocalDir,
+    remote_dst: &str,
+    limits: CopyLimits,
+    allow_hidden: bool,
+    options: &CpOptions,
+) -> LimitedCopy {
+    let pax_limits = PaxLimits::for_mcp(limits.max_bytes, allow_hidden);
+    let state = new_shared_dir_state();
+    within_dir(limits, options, &state, |options| {
+        run_cp_put_dir_opened_loop(connector, &source, remote_dst, pax_limits, state.clone(), options)
+    })
+}
+
+/// Recursively copies `remote_src` of the guest into a new directory `name` inside an open folder of
+/// this PC over `agent.sock` v2, never overwriting an existing target.
+pub(crate) fn run_cp_get_dir_anchored_limited(
+    connector: &dyn GuestConnector,
+    remote_src: &str,
+    dir: AnchoredDir,
+    name: String,
+    limits: CopyLimits,
+    allow_hidden: bool,
+    options: &CpOptions,
+) -> LimitedCopy {
+    let pax_limits = PaxLimits::for_mcp(limits.max_bytes, allow_hidden);
+    let state = new_shared_dir_state();
+    within_dir(limits, options, &state, |options| {
+        run_cp_get_dir_anchored(connector, remote_src, dir, name, pax_limits, state.clone(), options)
+    })
+}
+
+/// Runs a bounded recursive directory copy within its timeout and maps size/entry/policy violations
+/// from `state` into typed [`LimitedCopy`] outcomes without exposing host paths.
+fn within_dir(
+    limits: CopyLimits,
+    options: &CpOptions,
+    state: &SharedDirState,
+    copy: impl FnOnce(&CpOptions) -> CpResult,
+) -> LimitedCopy {
+    if options.cancel.load(Ordering::Acquire) {
+        return LimitedCopy::Ended(cp_cancelled_before_start());
+    }
+    let result = match options.wait {
+        Some(_) => copy(&CpOptions { each_try: Some(limits.timeout), ..options.clone() }),
+        None => in_time(Some(limits.timeout), options, || copy(options)),
+    };
+    let cleanup_note = result
+        .message
+        .as_deref()
+        .filter(|text| text.contains(".gh-cp-"))
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    match dir_state_snapshot(state).1 {
+        Some(DirTransferProblem::ByteLimit(_)) => {
+            LimitedCopy::TooLarge(with_cleanup_note(too_large_dir(limits.max_bytes), cleanup_note))
+        }
+        Some(DirTransferProblem::EntryLimit(_)) => LimitedCopy::TooLarge(with_cleanup_note(
+            format!("The directory exceeds the copy limit of {MCP_CP_DIR_MAX_ENTRIES} entries."),
+            cleanup_note,
+        )),
+        Some(DirTransferProblem::MetadataLimit(message)) => {
+            LimitedCopy::TooLarge(with_cleanup_note(message, cleanup_note))
+        }
+        Some(DirTransferProblem::Hidden(_)) => LimitedCopy::Denied(with_cleanup_note(
+            "The directory contains a hidden file or folder, which isn't allowed for this folder.".into(),
+            cleanup_note,
+        )),
+        Some(DirTransferProblem::Symlink { .. }) => LimitedCopy::Denied(with_cleanup_note(
+            "The directory contains a symbolic link, which is never followed.".into(),
+            cleanup_note,
+        )),
+        Some(DirTransferProblem::PolicyViolation(message)) => {
+            LimitedCopy::Denied(with_cleanup_note(message, cleanup_note))
+        }
+        None => LimitedCopy::Ended(result),
+    }
+}
+
+fn with_cleanup_note(base: String, note: Option<&str>) -> String {
+    match note {
+        Some(more) => format!("{base} {more}"),
+        None => base,
+    }
+}
+
+fn too_large_dir(max_bytes: u64) -> String {
+    let limit = format_byte_limit(max_bytes);
+    format!("The directory is larger than the copy limit of {limit}.")
 }
 
 /// Runs a copy that has to end in its time, and says so when it was the limit or the clock that ended it. If it is
@@ -192,12 +294,16 @@ pub(super) fn in_time(
     if clock.stop() { as_timeout(result) } else { result }
 }
 
-fn too_large(max_bytes: u64) -> String {
-    let limit = if max_bytes >= BYTES_PER_MIB && max_bytes.is_multiple_of(BYTES_PER_MIB) {
+fn format_byte_limit(max_bytes: u64) -> String {
+    if max_bytes >= BYTES_PER_MIB && max_bytes.is_multiple_of(BYTES_PER_MIB) {
         format!("{} MiB", max_bytes / BYTES_PER_MIB)
     } else {
         format!("{max_bytes} bytes")
-    };
+    }
+}
+
+fn too_large(max_bytes: u64) -> String {
+    let limit = format_byte_limit(max_bytes);
     format!("The file is larger than the copy limit of {limit}.")
 }
 

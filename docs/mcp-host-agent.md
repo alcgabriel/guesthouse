@@ -56,4 +56,4 @@ Run your agent harness with host shell/filesystem tools disabled and only the `r
 }
 ```
 
-Through this configuration, the agent can list VMs, create throwaway clones, manage snapshots, inspect screenshots/UI input, run `exec`, and copy files strictly through the allowlisted `mcp-folder` entries.
+Through this configuration, the agent can list VMs, create throwaway clones, manage snapshots, inspect screenshots/UI input, run `exec`, and copy single files or recursive directory trees (`"recursive": true` over `agent.sock` v2) strictly through the allowlisted `mcp-folder` entries (with `read`/`write`, `--hidden`, symlink, overwrite, byte, and 10,000-entry limits enforced across the whole tree).

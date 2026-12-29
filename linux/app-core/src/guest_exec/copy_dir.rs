@@ -101,6 +101,21 @@ pub fn run_cp_put_dir(
     })
 }
 
+pub(crate) fn run_cp_put_dir_opened_loop(
+    connector: &dyn GuestConnector,
+    opened: &OpenedLocalDir,
+    remote_dst: &str,
+    limits: PaxLimits,
+    state: SharedDirState,
+    options: &CpOptions,
+) -> CpResult {
+    let wait_until = options.wait.and_then(|wait| Instant::now().checked_add(wait));
+    let patience = Patience::of(options.wait, AGENT_BACK_WITHIN);
+    ask_until_there(connector, &options.cancel, patience, || {
+        put_dir_once(connector, opened, remote_dst, limits, state.clone(), options, wait_until)
+    })
+}
+
 fn put_dir_once(
     connector: &dyn GuestConnector,
     opened: &OpenedLocalDir,

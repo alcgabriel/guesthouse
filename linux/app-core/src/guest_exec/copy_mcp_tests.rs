@@ -33,6 +33,7 @@ fn ended(copy: LimitedCopy) -> CpResult {
     match copy {
         LimitedCopy::Ended(result) => result,
         LimitedCopy::TooLarge(why) => panic!("too large: {why}"),
+        LimitedCopy::Denied(why) => panic!("denied: {why}"),
     }
 }
 
@@ -40,6 +41,7 @@ fn too_large(copy: LimitedCopy) -> String {
     match copy {
         LimitedCopy::TooLarge(why) => why,
         LimitedCopy::Ended(result) => panic!("{result:?}"),
+        LimitedCopy::Denied(why) => panic!("denied: {why}"),
     }
 }
 

@@ -82,6 +82,7 @@ pub use client::{ExecOptions, Output, Timing, run_exec, run_exec_with_stdin};
 pub use connect::{ConnectError, GuestConnector, GuestPathStyle, GuestStream, WireMode};
 pub use copy::{CpOptions, run_cp_get, run_cp_put};
 pub use copy_dir::{run_cp_get_dir, run_cp_put_dir};
+pub(crate) use copy_dir_fs::OpenedLocalDir;
 #[cfg(test)]
 pub(crate) use copy_fs::PUT_UNCONFIRMED_CLEANUP_WARNING;
 pub(crate) use copy_fs::{AnchoredDir, OpenedLocalSource, RESOLVE_CONFINED, walk};
