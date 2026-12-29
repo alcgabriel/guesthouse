@@ -1,0 +1,167 @@
+//! One client's connection to `agent.sock`, which is good for one request.
+//!
+//! It has no stream before its OPEN is here, so one that connects and leaves again, or asks for nothing,
+//! is nothing to the guest. A client that has to know what the guest can do says HELLO first. The answer holds
+//! for its OPEN, as both the session with the guest and all connections to clients end together.
+//!
+//! What it sends waits in its socket while the guest has no room for more, and so would its CANCEL. That is
+//! looked for there without reading the rest. A client that is stuck in the middle of a frame can only close
+//! the connection, which says the same.
+
+use crate::broker::{Place, Shared};
+use crate::mailbox::ClientSink;
+use crate::patient::{Patient, write_all};
+use guesthouse_agent_proto::{
+    CLIENT_STREAM_ID, ExecError, ExecResult, Frame, FrameType, STREAM_CONTROL, read_frame, write_frame,
+};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::ioctl_fionread;
+use rustix::net::{RecvFlags, recv};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Instant;
+
+/// Far more than the socket of a client holds by itself, which is about 200 KiB on Linux.
+const MOST_AHEAD: usize = 4 * 1024 * 1024;
+
+/// Goes on with the client on threads of its own. Without one to be had, the connection just closes.
+pub(crate) fn handle_client(shared: &Arc<Shared>, mut stream: UnixStream) {
+    let _ = stream.set_nonblocking(false);
+    // A socket that is new takes the few bytes at once, so the next client isn't kept waiting.
+    let Some(place) = Place::take(shared) else { return refuse(&mut stream, &ExecResult::busy()) };
+    let shared = Arc::clone(shared);
+    let _ = thread::Builder::new().spawn(move || serve(&shared, stream, place));
+}
+
+fn serve(shared: &Arc<Shared>, mut stream: UnixStream, place: Place) {
+    let unreachable = ExecResult::failed(ExecError::AgentUnreachable, 0);
+    let Some(open) = wait_for_open(shared, &stream) else {
+        if shared.is_stopping() {
+            refuse(&mut stream, &unreachable);
+        }
+        return;
+    };
+    let Ok(writer) = stream.try_clone() else { return refuse(&mut stream, &unreachable) };
+    let (guest_sid, sink) = match shared.open_stream(open) {
+        Ok(opened) => opened,
+        Err(result) => return refuse(&mut stream, &result),
+    };
+    let writer_shared = Arc::clone(shared);
+    let writing = thread::Builder::new().spawn(move || {
+        pass_to_client(&writer_shared, guest_sid, &sink, writer);
+        // The connection is closed now, with which the other thread ends as well.
+        drop(place);
+    });
+    if writing.is_ok() {
+        pass_to_guest(shared, guest_sid, &stream);
+    }
+    shared.cancel_stream(guest_sid);
+}
+
+/// `None` if the client has something else to say, takes too long or left, or the broker ends. It may say HELLO
+/// once: with more of them, and their answers left unread, it could hold its thread here for ever.
+fn wait_for_open(shared: &Shared, stream: &UnixStream) -> Option<Frame> {
+    let until = Instant::now() + shared.open_wait;
+    let mut patient = Patient::new(stream, || Instant::now() < until && !shared.is_stopping()).ok()?;
+    let mut frame = read_frame(&mut patient).ok()?;
+    if frame.frame_type == FrameType::Hello && frame.stream_id == STREAM_CONTROL {
+        let answer = Frame::json(FrameType::Hello, STREAM_CONTROL, &shared.agreed).ok()?;
+        write_frame(&mut &*stream, &answer).ok()?;
+        frame = read_frame(&mut patient).ok()?;
+    }
+    (frame.frame_type == FrameType::Open && frame.stream_id == CLIENT_STREAM_ID).then_some(frame)
+}
+
+pub(crate) fn refuse(stream: &mut UnixStream, result: &ExecResult) {
+    if let Ok(frame) = Frame::json(FrameType::Result, CLIENT_STREAM_ID, result) {
+        let _ = write_frame(stream, &frame);
+    }
+}
+
+/// Closes the connection once the stream is over and all of it is with the client. A client that would still
+/// send something finds that out by itself then, and nobody goes on reading what it has to say. One that doesn't
+/// read has no hold on any of this once the session is over.
+fn pass_to_client(shared: &Shared, guest_sid: u32, sink: &ClientSink, stream: UnixStream) {
+    while let Some(piece) = sink.pop_wait() {
+        if write_all(&stream, &piece.bytes, || shared.may_read_on()).is_err() {
+            shared.cancel_stream(guest_sid);
+            break;
+        }
+        if piece.credit > 0 {
+            shared.grant(guest_sid, piece.credit);
+        }
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+/// Comes back when the stream is over, or its client left, asked for the end or broke the rules.
+fn pass_to_guest(shared: &Shared, guest_sid: u32, stream: &UnixStream) {
+    let mut early = None;
+    while let Some(frame) = early.take().or_else(|| read_frame(&mut &*stream).ok()) {
+        if ends_stream(&frame) {
+            return;
+        }
+        let is_over = || {
+            let waiting = look_ahead(stream);
+            if early.is_none() && waiting == Waiting::WholeFrames {
+                early = read_frame(&mut &*stream).ok();
+            }
+            waiting == Waiting::End || is_gone(stream)
+        };
+        if frame.frame_type == FrameType::Data
+            && !shared.enqueue_upstream(frame.with_stream_id(guest_sid), is_over)
+        {
+            return;
+        }
+    }
+}
+
+/// Whether nothing goes on after this frame of a client's: a CANCEL, or one that breaks the rules. A second
+/// OPEN does: the guest would end all streams for one whose number is in use.
+fn ends_stream(frame: &Frame) -> bool {
+    frame.stream_id != CLIENT_STREAM_ID || !matches!(frame.frame_type, FrameType::Data | FrameType::Credit)
+}
+
+/// What a client's socket holds that nobody has read yet.
+#[derive(PartialEq, Eq)]
+enum Waiting {
+    /// A frame that ends the stream is among it.
+    End,
+    /// The client may be stuck before the first byte of its next frame, which can be a CANCEL. Reading one of
+    /// these makes room for that. In the middle of a frame there is no way to send one.
+    WholeFrames,
+    Other,
+}
+
+/// Looks at that and leaves all of it there.
+fn look_ahead(stream: &UnixStream) -> Waiting {
+    /// What this takes is there once, however many clients wait.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(waiting) = ioctl_fionread(stream) else { return Waiting::Other };
+    let mut ahead = vec![0; usize::try_from(waiting).unwrap_or(MOST_AHEAD).min(MOST_AHEAD)];
+    let Ok((_, read)) = recv(stream, &mut ahead[..], RecvFlags::PEEK | RecvFlags::DONTWAIT) else {
+        return Waiting::Other;
+    };
+    let mut left = &ahead[..read];
+    while !left.is_empty() {
+        match read_frame(&mut left) {
+            Ok(frame) if ends_stream(&frame) => return Waiting::End,
+            Ok(_) => {}
+            Err(_) => return Waiting::Other,
+        }
+    }
+    if read > 0 { Waiting::WholeFrames } else { Waiting::Other }
+}
+
+/// Whether the client closed its end, whatever it left behind to be read.
+fn is_gone(stream: &UnixStream) -> bool {
+    let mut client = [PollFd::new(stream, PollFlags::empty())];
+    let at_once = Timespec { tv_sec: 0, tv_nsec: 0 };
+    poll(&mut client, Some(&at_once)).is_ok_and(|_| {
+        let ends = PollFlags::HUP | PollFlags::ERR;
+        client[0].revents().intersects(ends)
+    })
+}

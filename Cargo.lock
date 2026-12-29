@@ -2286,6 +2286,8 @@ name = "guesthouse-agent-broker"
 version = "0.26.0"
 dependencies = [
  "guesthouse-agent-proto",
+ "guesthouse-guest-exec",
+ "rustix",
  "serde",
  "serde_json",
 ]
