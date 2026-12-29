@@ -1,10 +1,15 @@
 //! Commands for the desktop session, and waiting for a guest that isn't there yet.
 
 use super::connect::ConnectError;
+use super::copy::{run_cp_get, run_cp_put};
+use super::mock::{MockBroker, stream_pair};
+use super::mock_guest::MockGuest;
 use super::promise::{NO_DESKTOP, OLD_GUEST};
 use super::tests::{command, quick, run_kept};
-use super::v2_client_tests::{MockV2BrokerEnd, V2Connector};
-use super::{AgentSockConnector, ExecOptions, GuestConnector, GuestPathStyle, GuestStream, WireMode};
+use super::v2_client_tests::{MockV2BrokerEnd, V2Connector, quick_cp};
+use super::{
+    AgentSockConnector, CpOptions, ExecOptions, GuestConnector, GuestPathStyle, GuestStream, WireMode,
+};
 use crate::testing::Scratch;
 use guesthouse_guest_exec::v2::{
     DEFAULT_INITIAL_WINDOW, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_UNPRIVILEGED, HelloV2, OpenRequestV2,
@@ -13,10 +18,11 @@ use guesthouse_guest_exec::v2::{
 use guesthouse_guest_exec::{ExecError, ExecOpen, ExecResultPayload, FrameType};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::fs;
 use std::io::Read;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -204,6 +210,18 @@ fn a_machine_that_starts_is_waited_for_and_none_of_that_is_the_commands_time() {
     }
 }
 
+#[test]
+fn a_copy_waits_as_a_command_does() {
+    let scratch = Scratch::new();
+    let source = scratch.write("in", "abc");
+    let rising =
+        Rising::new([Try::NoWay(ExecError::AgentUnreachable), Try::Says(ExecError::NoDesktopSession)]);
+    let options = CpOptions { wait: Some(Duration::from_secs(30)), ..quick_cp() };
+    let result = run_cp_put(&rising, source.to_str().unwrap(), "C:\\in", &options);
+    assert_eq!((result.error, result.bytes), (None, 3), "{result:?}");
+    assert_eq!(rising.opens().len(), 2);
+}
+
 /// Whatever may have run isn't asked for again, however long there would be time for that.
 #[test]
 fn only_what_was_not_started_is_asked_again() {
@@ -307,4 +325,211 @@ fn no_new_try_begins_once_the_wait_is_over() {
     assert_eq!(result.error(), Some(ExecError::NoDesktopSession), "{result:?}");
     assert_eq!(rising.looks.get(), 1);
     assert_eq!(rising.opens().len(), 1, "only the first try sent OPEN");
+
+    let scratch = Scratch::new();
+    let target = scratch.write("out", "old");
+    let rising = Rising::new([Try::NoWay(ExecError::AgentUnreachable)]);
+    let options = CpOptions { wait: Some(wait), ..quick_cp() };
+    let copied = run_cp_get(&rising, "/f", target.to_str().unwrap(), &options);
+    assert_eq!(
+        (copied.error, copied.message.as_deref()),
+        (Some(ExecError::AgentUnreachable), Some("not yet")),
+        "{copied:?}"
+    );
+    assert_eq!(rising.looks.get(), 1);
+    assert!(rising.opens().is_empty());
+    assert_eq!(fs::read(&target).unwrap(), b"old");
+
+    let source = scratch.write("in", "abc");
+    let rising = Rising::new([Try::NoWay(ExecError::AgentUnreachable)]);
+    let copied = run_cp_put(&rising, source.to_str().unwrap(), "C:\\in", &options);
+    assert_eq!(
+        (copied.error, copied.message.as_deref()),
+        (Some(ExecError::AgentUnreachable), Some("not yet")),
+        "{copied:?}"
+    );
+    assert_eq!(rising.looks.get(), 1);
+    assert!(rising.opens().is_empty());
+}
+
+/// Connects after a delay (optionally ignoring cancellation) to a live v2 guest that serves or takes a file.
+struct LateV2 {
+    cancel: Arc<AtomicBool>,
+    /// When true, ignores `cancel` once it fires (or after `delay`) and still returns a live stream.
+    ignore_cancel: bool,
+    delay: Duration,
+    guest_delay: Duration,
+    opens: Arc<AtomicUsize>,
+    peers: RefCell<Vec<JoinHandle<()>>>,
+}
+
+impl LateV2 {
+    fn new(cancel: Arc<AtomicBool>, ignore_cancel: bool, delay: Duration, guest_delay: Duration) -> Self {
+        Self {
+            cancel,
+            ignore_cancel,
+            delay,
+            guest_delay,
+            opens: Arc::new(AtomicUsize::new(0)),
+            peers: RefCell::default(),
+        }
+    }
+
+    fn join(self) -> usize {
+        for peer in self.peers.into_inner() {
+            peer.join().unwrap();
+        }
+        self.opens.load(Ordering::Acquire)
+    }
+}
+
+impl GuestConnector for LateV2 {
+    fn connect(&self) -> Result<Box<dyn GuestStream>, ConnectError> {
+        let deadline = Instant::now() + self.delay;
+        while Instant::now() < deadline {
+            if self.cancel.load(Ordering::Acquire) {
+                if !self.ignore_cancel {
+                    return Err(ConnectError {
+                        error: ExecError::Cancelled,
+                        message: "Nothing was started.".into(),
+                    });
+                }
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (ours, theirs) = UnixStream::pair()?;
+        let opens = self.opens.clone();
+        let guest_delay = self.guest_delay;
+        self.peers.borrow_mut().push(thread::spawn(move || {
+            let mut client = MockV2BrokerEnd::from_stream(theirs);
+            let Some(frame) = client.try_next() else { return };
+            opens.fetch_add(1, Ordering::AcqRel);
+            let open: OpenRequestV2 = serde_json::from_slice(&frame.payload).unwrap();
+            let is_put = matches!(open, OpenRequestV2::CpIn { .. });
+            while is_put
+                && client.try_next().is_some_and(|f| f.kind == FrameType::Data && !f.payload.is_empty())
+            {
+            }
+            if !guest_delay.is_zero() {
+                thread::sleep(guest_delay);
+            }
+            if !is_put {
+                client.send(FrameType::Data, b"new");
+                client.send(FrameType::Data, b"");
+            }
+            client.send(FrameType::Result, br#"{"files":1,"bytes":3}"#);
+        }));
+        Ok(Box::new(ours))
+    }
+
+    fn wire_mode(&self) -> WireMode {
+        WireMode::V2Broker
+    }
+}
+
+/// Connects after a delay to a live v1 `MockBroker`/`MockGuest`.
+struct LateV1 {
+    broker: MockBroker,
+    cancel: Arc<AtomicBool>,
+    ignore_cancel: bool,
+    delay: Duration,
+}
+
+impl GuestConnector for LateV1 {
+    fn connect(&self) -> Result<Box<dyn GuestStream>, ConnectError> {
+        let deadline = Instant::now() + self.delay;
+        while Instant::now() < deadline {
+            if self.cancel.load(Ordering::Acquire) {
+                if !self.ignore_cancel {
+                    return Err(ConnectError {
+                        error: ExecError::Cancelled,
+                        message: "Nothing was started.".into(),
+                    });
+                }
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.broker.connect()
+    }
+
+    fn wire_mode(&self) -> WireMode {
+        WireMode::V1Direct
+    }
+}
+
+#[test]
+fn a_slow_connection_of_a_copy_ends_with_the_wait_and_writes_nothing() {
+    let scratch = Scratch::new();
+    let folder = scratch.path("out");
+    fs::create_dir(&folder).unwrap();
+    let target = folder.join("file.txt");
+    fs::write(&target, b"old").unwrap();
+
+    // 1. Slow connector ignoring cancel on cp_out with wait=10ms: must not overwrite target.
+    let options = CpOptions { wait: Some(Duration::from_millis(10)), ..quick_cp() };
+    let late = LateV2::new(options.cancel.clone(), true, Duration::from_millis(2500), Duration::ZERO);
+    let copied = run_cp_get(&late, "/f", target.to_str().unwrap(), &options);
+    assert_eq!(copied.error, Some(ExecError::AgentUnreachable), "{copied:?}");
+    let message = copied.message.as_deref().unwrap();
+    assert!(message.contains("while it was waited for"), "{message}");
+    assert!(message.contains("Nothing was started"), "{message}");
+    assert_eq!(late.join(), 0, "no OPEN sent once the wait clock fired");
+    assert_eq!(fs::read(&target).unwrap(), b"old", "target file must stay untouched");
+
+    // 2. Slow cancelling connector on cp_in with wait=10ms (v1): ends at wait + LAST_TRY.
+    let (host, guest_end) = stream_pair();
+    let guest = MockGuest::start(&guest_end, 4);
+    let broker = MockBroker::start(&host);
+    broker.wait_for_guest();
+    let src_path = scratch.write("in.txt", "abc");
+    let options = CpOptions { wait: Some(Duration::from_millis(10)), ..quick_cp() };
+    let late_v1 = LateV1 {
+        broker,
+        cancel: options.cancel.clone(),
+        ignore_cancel: false,
+        delay: Duration::from_secs(6),
+    };
+    let begun = Instant::now();
+    let copied = run_cp_put(&late_v1, src_path.to_str().unwrap(), "/up", &options);
+    let took = begun.elapsed();
+    assert_eq!(copied.error, Some(ExecError::AgentUnreachable), "{copied:?}");
+    let message = copied.message.as_deref().unwrap();
+    assert!(message.contains("while it was waited for"), "{message}");
+    assert!(message.contains("Nothing was started"), "{message}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert_eq!(guest.read_file("/up"), None, "nothing written to guest");
+
+    // 3. The same on cp_out: slow connector is also bounded by the wait clock.
+    let options = CpOptions { wait: Some(Duration::from_millis(10)), ..quick_cp() };
+    let late = LateV2::new(options.cancel.clone(), false, Duration::from_secs(6), Duration::ZERO);
+    let begun = Instant::now();
+    let copied = run_cp_get(&late, "/f", target.to_str().unwrap(), &options);
+    let took = begun.elapsed();
+    assert_eq!(copied.error, Some(ExecError::AgentUnreachable), "{copied:?}");
+    assert!(copied.message.as_deref().unwrap().contains("Nothing was started"), "{copied:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert_eq!(late.join(), 0);
+    assert_eq!(fs::read(&target).unwrap(), b"old");
+
+    // 4. V1Direct silent peer during HELLO: wait clock ends handshake instead of waiting full timing.hello.
+    struct SilentV1(RefCell<Option<UnixStream>>);
+    impl GuestConnector for SilentV1 {
+        fn connect(&self) -> Result<Box<dyn GuestStream>, ConnectError> {
+            let (ours, theirs) = UnixStream::pair()?;
+            *self.0.borrow_mut() = Some(theirs);
+            Ok(Box::new(ours))
+        }
+    }
+    let mut options = CpOptions { wait: Some(Duration::from_millis(10)), ..quick_cp() };
+    options.timing.hello = Duration::from_secs(10);
+    let silent = SilentV1(RefCell::default());
+    let begun = Instant::now();
+    let copied = run_cp_get(&silent, "/f", target.to_str().unwrap(), &options);
+    let took = begun.elapsed();
+    assert_eq!(copied.error, Some(ExecError::AgentUnreachable), "{copied:?}");
+    assert!(copied.message.as_deref().unwrap().contains("Nothing was started"), "{copied:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert_eq!(fs::read(&target).unwrap(), b"old");
 }

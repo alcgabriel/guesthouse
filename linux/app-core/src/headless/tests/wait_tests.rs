@@ -1,5 +1,6 @@
 //! `--wait` and `--desktop`: how they are read, and what is waited for.
 
+use super::cp_tests::parse_cp;
 use super::exec_io_tests::spawn_one_shot_v2_broker;
 use super::exec_tests::{fast_options, parse_exec, strings};
 use super::*;
@@ -44,8 +45,21 @@ fn a_wait_may_have_a_time_and_never_takes_a_name_for_one() {
         (&["exec", "work", "--wait", "0", "--", "a"], "wait must be greater than zero"),
         (&["exec", "work", "--wait", "--wait", "5s", "--", "a"], "only once"),
         (&["exec", "work", "--wait=5s", "--", "a"], "exec takes --wait or --wait DURATION"),
+        (&["cp", "a", "work:/b", "--wait", "30x"], "30x is not a valid wait"),
+        (&["cp", "a", "work:/b", "--wait", "--wait"], "only once"),
+        (&["cp", "a", "work:/b", "--wait=5s"], "cp takes --wait or --wait DURATION"),
     ] {
         assert!(usage(words).contains(why), "{words:?}: {}", usage(words));
+    }
+    for (words, wait) in [
+        (&["cp", "a", "work:/b"][..], None),
+        (&["cp", "--wait", "a", "work:/b"], Some(WAIT_FOR)),
+        (&["cp", "--wait", "work:/b", "2.txt"], Some(WAIT_FOR)),
+        (&["cp", "--wait", "5m", "a", "work:/b"], Some(Duration::from_secs(300))),
+        (&["cp", "a", "work:/b", "--wait", "10s", "--json"], Some(Duration::from_secs(10))),
+        (&["cp", "--wait", "--", "10s", "work:/b"], Some(WAIT_FOR)),
+    ] {
+        assert_eq!(parse_cp(&strings(words)).wait, wait, "{words:?}");
     }
 }
 

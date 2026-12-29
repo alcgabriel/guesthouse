@@ -93,9 +93,9 @@ enable_services() {
     systemctl set-default graphical.target
 }
 
-# For the host's commands and copies. Nothing else needs it, so it's no reason to stop.
+# For guesthouse-vm exec and cp on the host. Nothing else needs it, so it's no reason to stop.
 install_exec_agent() {
-    "$here/exec-agent.sh" || echo "The host's commands and copies won't reach this guest's agent: its service couldn't be set up."
+    "$here/exec-agent.sh" || echo "guesthouse-vm exec and cp won't reach this guest's agent: its service couldn't be set up."
 }
 
 # A later driver image's scripts and settings, once refresh.sh has put the scripts in place: the same

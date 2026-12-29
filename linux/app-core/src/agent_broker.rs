@@ -206,7 +206,7 @@ fn note_of(pid: u32) -> Option<String> {
 
 /// Stops any `guesthouse-agent-broker` noted for `run_folder`, and leaves no `agent.sock`.
 /// `guesthouse-vmm` listens at that name too, for its bus' stream to a guest's agent, which speaks no v2:
-/// `exec` would take it for the broker's, and wait for an answer.
+/// `exec` and `cp` would take it for the broker's, and wait for an answer.
 ///
 /// The broker is gone when this comes back, so nothing of it can get in the way of what is started next.
 pub fn stop(run_folder: &Path) {

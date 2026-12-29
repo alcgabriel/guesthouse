@@ -1,7 +1,8 @@
 use super::connect::{ConnectError, GuestConnector, GuestPathStyle, GuestStream, WireMode};
+use super::copy::CpOptions;
 use super::mock::{MockStream, stream_pair};
 use super::tests::{command, quick};
-use super::{Output, run_exec};
+use super::{Output, Timing, run_exec};
 use guesthouse_guest_exec::frame::HEADER_LEN;
 use guesthouse_guest_exec::v2::{
     CLIENT_STREAM_ID, OpenRequestV2, V2FrameDecoder, encode_exec_result_v2, encode_open_v2,
@@ -11,13 +12,30 @@ use guesthouse_guest_exec::{
     encode_frame, map_cli_exit_code,
 };
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::Ordering;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+
+pub(super) fn quick_cp() -> CpOptions {
+    CpOptions {
+        cancel: Arc::new(AtomicBool::new(false)),
+        timing: Timing {
+            hello: Duration::from_millis(500),
+            late: Duration::from_millis(100),
+            after_cancel: Duration::from_millis(300),
+            look: Duration::from_millis(5),
+            write: Duration::from_secs(5),
+        },
+        wait: None,
+        put_cancel_wait: Some(Duration::from_millis(200)),
+    }
+}
 
 #[derive(Clone, Default)]
 struct SharedBuf(Arc<Mutex<Vec<u8>>>);
@@ -129,6 +147,15 @@ impl MockV2BrokerEnd {
     pub(super) fn close_immediately(&self) {
         let _ = self.stream.shutdown(Shutdown::Both);
     }
+}
+
+pub(super) fn dir_entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
 }
 
 pub(super) fn fail_all_json() -> Vec<u8> {

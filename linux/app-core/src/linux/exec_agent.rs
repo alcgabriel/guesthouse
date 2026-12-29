@@ -1,4 +1,4 @@
-//! `guesthouse-exec-agent`, which runs the commands of `guesthouse-vm exec` in a guest, and copies. It is
+//! `guesthouse-exec-agent`, which runs the commands of `guesthouse-vm exec` and `cp` in a guest. It is
 //! built with the app's own programs and lies beside them, where the way over SSH takes it from too
 //! (`guest_exec/ssh.rs`), and goes into a guest with the scripts that set
 //! it up there (`setup/guest/exec-agent.sh`): on the driver image, the AMD image and the install's seed. A

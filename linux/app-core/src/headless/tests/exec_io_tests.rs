@@ -622,6 +622,21 @@ fn headless_connector_for_prefers_ready_agent_sock_and_falls_back_otherwise() {
         let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(parsed["exit_code"], 0);
         assert_eq!(parsed["stdout"], "v2:echo hi\n");
+
+        // Also confirm `cp` routes over `agent.sock` v2 for the same machine.
+        let _ = fs::remove_file(&sock);
+        let cp_broker = spawn_one_shot_v2_broker(&sock);
+        let dst = scratch.path(&format!("{id}-out.txt"));
+        let mut cp_out = Vec::new();
+        let cp_code = run_with_exit(
+            &context,
+            &strings(&["cp", "--json", &format!("{id}:/remote.txt"), dst.to_str().unwrap()]),
+            &mut cp_out,
+        )
+        .unwrap();
+        cp_broker.join().unwrap();
+        assert_eq!(cp_code, 0, "{id} cp");
+        assert_eq!(fs::read(&dst).unwrap(), b"v2-file");
     }
 
     // 2. Non-zero slot (slot 2): routes to `<run-2>/agent.sock` cleanly.

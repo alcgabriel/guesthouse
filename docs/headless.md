@@ -27,6 +27,7 @@ guesthouse-vm launcher NAME remove PROGRAM [--json]
 guesthouse-vm share [--json]
 guesthouse-vm host-ram [desktop|server] [--json]
 guesthouse-vm exec NAME [--timeout DUR] [--cwd DIR] [--env K|K=V] [--admin|--desktop] [--wait [DUR]] [--json] -- CMD [ARGS...]
+guesthouse-vm cp SRC DST [--wait [DUR]] [--json]
 
 guesthouse-vm new NAME --iso PATH [--kind windows|ubuntu|plain] [--disk GIB] [--disk-folder PATH]
                        [--cores N] [--ram GIB] [--user NAME] [--amd-card PCI]
@@ -377,19 +378,19 @@ A machine made before this version keeps what its Windows has until you choose. 
 
 Remote Desktop signs into the same session the machine's screen shows, so in the app the window shows Windows' lock screen while you're connected, and after you leave, until you sign in there again.
 
-## Running commands
+## Running commands and copying files
 
-`exec` runs one command directly inside a running guest without a shell, streaming raw stdout and stderr (or emitting a single JSON object with `--json`) and passing the guest's exit status back to the caller, as [Exit codes](#exit-codes) says.
+`exec` runs one command directly inside a running guest without a shell, streaming raw stdout and stderr (or emitting a single JSON object with `--json`) and passing the guest's exit status back to the caller, as [Exit codes](#exit-codes) says. `cp` copies one regular file to or from a running guest (`NAME:PATH` on one side and a local path on the other).
 
 `--env K=V` sets an environment variable for the guest command, which places `V` in `guesthouse-vm`'s command line where other local users can read it from the process list. For secrets, set the variable in your own environment and pass `--env K` instead: `guesthouse-vm` reads `K` from its own environment and fails with an error if it is not set there.
 
-When the machine is running and its run folder contains `<run_dir>/agent.sock` — verified not to be a symbolic link, confirmed to be a Unix socket, and owned by the current user — `exec` connects over `agent.sock` using the v2 broker protocol for any machine kind (Windows, Linux, or plain). Otherwise it falls back to the verified loopback TCP agent forward on port 8765 (`frames1` upgrade) for Windows guests, or hardened SSH stdio (`guesthouse-exec-agent`) for Linux guests.
+When the machine is running and its run folder contains `<run_dir>/agent.sock` — verified not to be a symbolic link, confirmed to be a Unix socket, and owned by the current user — both `exec` and `cp` connect over `agent.sock` using the v2 broker protocol for any machine kind (Windows, Linux, or plain). Otherwise they fall back to the verified loopback TCP agent forward on port 8765 (`frames1` upgrade) for Windows guests, or hardened SSH stdio (`guesthouse-exec-agent`) for Linux guests.
 
-When the guest's agent ends, what ran through `agent.sock` ends with `connection_lost`. Until the next agent is there, as after an update of Guesthouse Tools or a restart of the guest, `exec` waits for it for up to 40 seconds, but no longer than its `--timeout`. It ends with `agent_unreachable` if it doesn't come, which says that nothing was started, so asking again is safe. A command's time counts from when you ask, with the way to the guest and that wait in it, and the guest has what is left of it. If it is up before the command was sent, `exec` ends with `timeout` and the message says that nothing was started. Ctrl+C ends the wait at once. A machine whose agent hasn't been there since its start isn't waited for, unless you say so. The wait is for the machine as it runs when you ask: if it is turned off meanwhile, `exec` ends with `vm_not_running`, also if it has been started again or another machine has its name by then.
+When the guest's agent ends, what ran through `agent.sock` ends with `connection_lost`. Until the next agent is there, as after an update of Guesthouse Tools or a restart of the guest, `exec` and `cp` wait for it for up to 40 seconds, and a command no longer than its `--timeout`. They end with `agent_unreachable` if it doesn't come, which says that nothing was started, so asking again is safe. A command's time counts from when you ask, with the way to the guest and that wait in it, and the guest has what is left of it. If it is up before the command was sent, `exec` ends with `timeout` and the message says that nothing was started. Ctrl+C ends the wait at once. A machine whose agent hasn't been there since its start isn't waited for, unless you say so. The wait is for the machine as it runs when you ask: if it is turned off meanwhile, `exec` and `cp` end with `vm_not_running`, also if it has been started again or another machine has its name by then.
 
 ### Waiting for a machine that starts
 
-With `--wait`, `exec` waits until the machine's agent answers, for 2 minutes at most, or for as long as the duration after it says (`--wait 5m`). It is for a machine that is starting, or on its way back:
+With `--wait`, `exec` and `cp` wait until the machine's agent answers, for 2 minutes at most, or for as long as the duration after it says (`--wait 5m`). It is for a machine that is starting, or on its way back:
 
 ```sh
 guesthouse-vm start NAME --no-wait
@@ -402,7 +403,7 @@ guesthouse-vm exec NAME --wait --desktop -- konsole
 - Only what is sure not to have started is asked again: no agent, no session, or no VM yet. When the time is over, you get the last of these.
 - Ctrl+C ends the wait.
 
-A word right after `--wait` that reads as a duration is one, so for a machine with such a name put `--wait` after it.
+A word right after `--wait` that reads as a duration is one, so for a machine or a file with such a name put `--wait` last.
 
 ### Programs of the desktop
 
@@ -429,12 +430,12 @@ Most `guesthouse-vm` commands accept `--json` for scripts and automation.
 
 ### Output rules
 
-- **Stdout is JSON only:** When `--json` is passed, `stdout` receives a single line of compact UTF-8 JSON with deterministically sorted object keys (except `windows --json`, which passes through the guest helper's raw JSON line and preserves the helper's original key order, and `exec`, whose keys come in the order of the table below), bypassing terminal control-character escaping so string values round-trip verbatim.
+- **Stdout is JSON only:** When `--json` is passed, `stdout` receives a single line of compact UTF-8 JSON with deterministically sorted object keys (except `windows --json`, which passes through the guest helper's raw JSON line and preserves the helper's original key order, and `exec` and `cp`, whose keys come in the order of the table below), bypassing terminal control-character escaping so string values round-trip verbatim.
 - **Progress and diagnostics go to stderr:** Task steps, reading notices, driver extraction progress, recipe previews, cost estimates, and warnings are routed to `stderr` (sanitized for terminals) and never mixed into `stdout`.
 - **Confirmation refusals:** Destructive or review-gated commands invoked without `--yes` (or without `--yes --sha256 HASH` for `plugins enable`) exit with code `1` and print a structured JSON object on `stdout` with `"error": "confirmation_required"`, `"message"`, and command-specific review fields (such as `"sha256"` and `"permissions"` for `plugins enable`, or `"snapshot"` / `"files"` / `"recipe"`).
-- **Runtime failures:** Except for `exec` below, runtime errors (unknown machine, machine not in the required state, invalid setting value, task failure, etc.) exit with code `1` and print `{"error":"failed","message":"..."}` on `stdout` (with `"checks"` additionally included when `setup --json` stops because host checks failed or because no `--driver` was passed while NVIDIA's driver is still missing; later `setup` failures such as a bad `--driver` installer or an unknown `--card` emit the standard `{"error":"failed","message":"..."}` without `"checks"`). The human error message is also written to `stderr`.
-- **`exec`:** It always answers with its own result object, whose `error` says why there is no result (such as `vm_not_running` or `timeout`), and exits with the codes below. An unknown machine is `start_failed`.
-- **Startup environment limitation:** `GUESTHOUSE_SLOT` is validated during process startup before CLI argument parsing and dispatch. If `GUESTHOUSE_SLOT` is invalid, `exec` answers with `start_failed` and code `125`, and every other command exits with code `1`, writes the error to `stderr` only, and leaves `stdout` empty even when `--json` is passed.
+- **Runtime failures:** Except for `exec` and `cp` below, runtime errors (unknown machine, machine not in the required state, invalid setting value, task failure, etc.) exit with code `1` and print `{"error":"failed","message":"..."}` on `stdout` (with `"checks"` additionally included when `setup --json` stops because host checks failed or because no `--driver` was passed while NVIDIA's driver is still missing; later `setup` failures such as a bad `--driver` installer or an unknown `--card` emit the standard `{"error":"failed","message":"..."}` without `"checks"`). The human error message is also written to `stderr`.
+- **`exec` and `cp`:** They always answer with their own result object, whose `error` says why there is no result (such as `vm_not_running` or `timeout`), and exit with the codes below. An unknown machine is `start_failed`.
+- **Startup environment limitation:** `GUESTHOUSE_SLOT` is validated during process startup before CLI argument parsing and dispatch. If `GUESTHOUSE_SLOT` is invalid, `exec` and `cp` answer with `start_failed` and code `125`, and every other command exits with code `1`, writes the error to `stderr` only, and leaves `stdout` empty even when `--json` is passed.
 - **Usage errors:** Unknown commands, unknown options (including passing `--json` to an exception command), or missing positional arguments fail during argument parsing with exit code `2`, usage text on `stderr`, and empty `stdout`.
 - **`list --json` housekeeping:** Like plain `list`, `list --json` still performs its existing abandoned-duplicate sweep, finished-throwaway cleanup, and pause reconciliation before printing the machine array; no new side effects are added. A machine whose settings can't be read is not in the array: the reason is on `stderr`, as is what the cleanup deleted, and the exit code is still `0`.
 
@@ -446,9 +447,9 @@ Most `guesthouse-vm` commands accept `--json` for scripts and automation.
 | `1` | Runtime failure or confirmation required (`--yes` / `--yes --sha256` needed) |
 | `2` | Usage error (bad command, unknown option, or wrong argument count) |
 | `123` | `exec`: the guest command ended with a code that isn't passed on |
-| `124` | `exec`: the time was up |
-| `125` | `exec`: this PC or the guest's agent couldn't do it |
-| `130` | `exec`: cancelled |
+| `124` | `exec`, `cp`: the time was up |
+| `125` | `exec`, `cp`: this PC or the guest's agent couldn't do it |
+| `130` | `exec`, `cp`: cancelled |
 
 ### Exceptions (commands without `--json`)
 
@@ -486,6 +487,7 @@ These commands intentionally do not accept `--json` (passing `--json` returns ex
 | `share --json` | `{cards: [{name, maker, pci, per_process, note, whole: {load_percent, video_percent, memory_used_bytes, memory_total_bytes}, machines: [{name, gpu_time, video, card_bytes}]}]}` |
 | `host-ram [desktop\|server] --json` | `{mode, total_bytes, total_gib, keeps_bytes, keeps_gib, limit_gib}` |
 | `exec NAME ... --json -- CMD` | `{exit_code, error, message, duration_ms, stdout, stderr, truncated, killed_children}` (`exit_code` is `null` with an `error`) |
+| `cp SRC DST --json` | `{error, message, files, bytes, skipped}` |
 | `new NAME ... --json` | `{id, name, kind, macos, android, folder, disk, disk_folder, cores, ram_gib, backend, made_for_native, installing, remote_desktop, ssh, lean, scan_exclusions, recipe, notes}` (custom recipe without `--yes`: `confirmation_required` with `recipe`) |
 | `install NAME [--no-wait] --json` | `{id, name, installed, manual_completion_required, waited, macos, warning, note, ...}` (`state` with `--no-wait`; `backend`, `old_disk` when waited; macOS emits `installed: false` and `manual_completion_required: true` because Apple's installer must be finished in its window) |
 | `remove NAME [--yes] --json` | `{id, name, removed, deleted_files, left_behind}` (without `--yes`: `confirmation_required` with `id`, `name`, `deletes_files`, `disk`) |

@@ -1,7 +1,7 @@
 //! Host connector for the per-VM `agent.sock` v2 broker socket.
 //!
 //! When a running VM exposes `<run_dir>/agent.sock` owned by the calling user (never a symbolic
-//! link or non-socket), `guesthouse-vm exec` connects directly to the broker
+//! link or non-socket), `guesthouse-vm exec` and `guesthouse-vm cp` connect directly to the broker
 //! and speak wire protocol v2 (`WireMode::V2Broker`) regardless of whether the guest is Windows,
 //! Linux, or plain.
 

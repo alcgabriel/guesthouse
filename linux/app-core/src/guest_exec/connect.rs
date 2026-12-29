@@ -1,8 +1,9 @@
 //! The way to a guest's agent, as the client sees it.
 
+use crate::guest_exec::copy_fs::cp_cancelled_before_start;
 use crate::guest_exec::promise::{NO_SOCKET, not_promised};
 use crate::guest_exec::v2_client::exec_cancelled_before_start;
-use guesthouse_guest_exec::{ExecError, ExecResult};
+use guesthouse_guest_exec::{CpResult, ExecError, ExecResult};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::ioctl::{Getter, Opcode, ioctl};
 use std::ffi::c_int;
@@ -157,7 +158,7 @@ pub trait GuestConnector {
     }
 }
 
-/// What a request came to.
+/// What a command or a copy came to.
 pub(crate) trait Ended {
     fn error(&self) -> Option<ExecError>;
     fn cancelled_before_start() -> Self;
@@ -170,6 +171,16 @@ impl Ended for ExecResult {
 
     fn cancelled_before_start() -> Self {
         exec_cancelled_before_start()
+    }
+}
+
+impl Ended for CpResult {
+    fn error(&self) -> Option<ExecError> {
+        self.error
+    }
+
+    fn cancelled_before_start() -> Self {
+        cp_cancelled_before_start()
     }
 }
 

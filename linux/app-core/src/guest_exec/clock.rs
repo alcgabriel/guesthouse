@@ -2,8 +2,9 @@
 
 use crate::guest_exec::client::ExecOptions;
 use crate::guest_exec::connect::WireMode;
+use crate::guest_exec::copy_fs::cp_failed;
 use crate::guest_exec::v2_client::encode_open_for_mode;
-use guesthouse_guest_exec::{ExecError, ExecOpen, ExecResult, OpenKind};
+use guesthouse_guest_exec::{CpResult, ExecError, ExecOpen, ExecResult, OpenKind};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -131,4 +132,39 @@ impl<'a> Try<'a> {
 
 pub(crate) fn up_before_start() -> ExecResult {
     ExecResult::failed(ExecError::Timeout, UP_BEFORE_START)
+}
+
+/// Wait clock for one try of a copy until its OPEN is about to go out, matching [`Try`] for commands.
+pub(crate) struct CopyWait {
+    clock: Option<Clock>,
+}
+
+impl CopyWait {
+    pub(crate) fn start(until: Option<Instant>, cancel: &Arc<AtomicBool>) -> Result<Self, CpResult> {
+        let clock = until.map(|until| Clock::start(wait_left(until), cancel.clone())).transpose();
+        let clock = clock.map_err(|error| cp_failed(ExecError::StartFailed, error.to_string()))?;
+        Ok(Self { clock })
+    }
+
+    /// Stops the wait clock right before OPEN goes out, refusing to start if it already fired.
+    pub(crate) fn open(&mut self) -> Result<(), CpResult> {
+        if self.clock.take().is_some_and(Clock::stop) {
+            return Err(cp_not_in_the_wait());
+        }
+        Ok(())
+    }
+
+    /// Stops the wait clock if still running and turns its cancellation into the wait-expired error.
+    pub(crate) fn end(mut self, result: CpResult) -> CpResult {
+        let was_cut_short = self.clock.take().is_some_and(Clock::stop);
+        if was_cut_short && result.error == Some(ExecError::Cancelled) {
+            cp_not_in_the_wait()
+        } else {
+            result
+        }
+    }
+}
+
+fn cp_not_in_the_wait() -> CpResult {
+    cp_failed(ExecError::AgentUnreachable, NOT_IN_THE_WAIT)
 }

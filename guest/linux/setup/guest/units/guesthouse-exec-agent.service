@@ -1,5 +1,5 @@
 [Unit]
-Description=Run the commands and copies that the host asks for
+Description=Run what guesthouse-vm exec and cp on the host ask for
 # udev starts this once the host's port is there (71-guesthouse-exec-agent.rules), so it isn't enabled, and
 # a guest without the port never runs it.
 BindsTo=dev-virtio\x2dports-com.ruxn.guesthouse.agent.v2.device

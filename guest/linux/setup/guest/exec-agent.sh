@@ -1,5 +1,5 @@
 #!/bin/bash
-# Sets up what runs the host's commands and copies in this guest: the service of
+# Sets up what runs the commands of `guesthouse-vm exec` and `cp` in this guest: the service of
 # guesthouse-exec-agent, and the rule that starts it at the host's port. The program comes with these scripts
 # on the driver image, or on the install's seed. setup-own.sh and first-boot.sh run this at each setup and
 # refresh, once the scripts are in place and labelled.
@@ -75,7 +75,7 @@ replace_the_running() {
 
 if [ ! -x "$installed/$name" ]; then
     retire
-    echo "These scripts came without $name, so the host's commands and copies don't reach this guest through it."
+    echo "These scripts came without $name, so guesthouse-vm exec and cp don't reach this guest through it."
     exit 0
 fi
 name_the_user

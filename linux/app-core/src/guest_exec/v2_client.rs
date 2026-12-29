@@ -1,6 +1,6 @@
 //! Client protocol loop for `agent.sock` v2 broker connections (`WireMode::V2Broker`).
 //!
-//! Unlike wire v1 (`client.rs`), each client connection to `<run_dir>/agent.sock`
+//! Unlike wire v1 (`client.rs` and `copy.rs`), each client connection to `<run_dir>/agent.sock`
 //! speaks directly on [`CLIENT_STREAM_ID`] (`1`) with no `HELLO` frame, but for a command that must not have
 //! admin rights ([`super::promise`]):
 //!
@@ -10,10 +10,12 @@
 //!   `RESULT`; socket EOF after sending `CANCEL` reports the pending cancellation/timeout outcome
 //!   rather than `ConnectionLost`.
 //!
+//! Single-file copy (`cp_in` and `cp_out`) over v2 lives in [`super::v2_copy`].
 
 use crate::guest_exec::client::{ExecOptions, Sink};
 use crate::guest_exec::connect::{GuestStream, WireMode};
 use crate::guest_exec::live::NotWritten;
+pub(crate) use crate::guest_exec::v2_copy::{run_cp_get_v2, run_cp_put_v2};
 use guesthouse_guest_exec::v2::{CLIENT_STREAM_ID, V2FrameDecoder, decode_exec_result_v2, encode_open_v2};
 use guesthouse_guest_exec::{
     ExecError, ExecResult, Frame, FrameType, MAX_PAYLOAD_LEN, MessageError, OpenKind, encode_frame,

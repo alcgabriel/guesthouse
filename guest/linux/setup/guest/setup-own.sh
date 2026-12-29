@@ -192,9 +192,9 @@ build_now() {
     echo "$image_id $kernel" > "$target/built-for"
 }
 
-# For the host's commands and copies. The GPU has no use for it, so it's no reason to stop.
+# For guesthouse-vm exec and cp on the host. The GPU has no use for it, so it's no reason to stop.
 install_exec_agent() {
-    "$installed/exec-agent.sh" || echo "The host's commands and copies won't reach this guest: their service couldn't be set up."
+    "$installed/exec-agent.sh" || echo "guesthouse-vm exec and cp won't reach this guest: their service couldn't be set up."
 }
 
 # A later driver image's scripts and settings, in a guest that's set up already: refresh.sh runs this at

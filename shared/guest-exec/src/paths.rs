@@ -1,4 +1,4 @@
-//! The two sides of a copy, one of them in a guest, and the check of a name that came from a guest.
+//! The two sides of `guesthouse-vm cp`, and the check of a name that came from a guest.
 
 use std::fmt;
 

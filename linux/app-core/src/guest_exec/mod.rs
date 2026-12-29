@@ -17,6 +17,19 @@ pub(crate) mod another_run_tests;
 pub mod client;
 pub(crate) mod clock;
 pub mod connect;
+pub mod copy;
+#[cfg(test)]
+mod copy_edge_tests;
+mod copy_fs;
+mod copy_io;
+#[cfg(test)]
+mod copy_io_tests;
+pub(crate) mod copy_mcp;
+mod copy_stage;
+#[cfg(test)]
+mod copy_stage_tests;
+#[cfg(test)]
+mod copy_tests;
 #[cfg(test)]
 mod hello_tests;
 pub mod live;
@@ -39,15 +52,21 @@ mod tcp_tests;
 mod tests;
 #[cfg(test)]
 mod time_tests;
+#[cfg(test)]
+mod untaken_tests;
 mod v2_client;
 #[cfg(test)]
 mod v2_client_tests;
+mod v2_copy;
+#[cfg(test)]
+mod v2_copy_tests;
 #[cfg(test)]
 mod wait_tests;
 
 pub use agent_sock::AgentSockConnector;
 pub use client::{ExecOptions, Output, Timing, run_exec};
 pub use connect::{ConnectError, GuestConnector, GuestPathStyle, GuestStream, WireMode};
+pub use copy::{CpOptions, run_cp_get, run_cp_put};
 pub use live::LiveWriter;
 pub use ssh::{SshExecConnector, SshStream};
 pub use tcp::{TcpExecConnector, TcpGuestStream};

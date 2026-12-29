@@ -3,7 +3,7 @@
 //! reader, a restart and a cancel is shown of the protocol and not only of the client. To its clients
 //! it is the end that serves, and to the guest the one that opens streams.
 
-use crate::guest_exec::connect::{ConnectError, GuestConnector, GuestStream};
+use crate::guest_exec::connect::{ConnectError, GuestConnector, GuestPathStyle, GuestStream};
 use guesthouse_guest_exec::frame::encode_hello;
 use guesthouse_guest_exec::{
     BrokerEvent, BrokerSession, ClientEvent, ClientSession, CpResultPayload, CreditPayload, ExecError,
@@ -285,13 +285,17 @@ pub struct MockBroker {
     client_threads: Mutex<Vec<JoinHandle<()>>>,
     /// The most bytes that ever waited for one client to read them.
     pub most_waiting: Arc<AtomicUsize>,
+    /// The most bytes that ever waited to be written to the guest.
+    pub most_guest_waiting: Arc<AtomicUsize>,
     /// Held by each thread that writes to a client.
     client_writers: Arc<()>,
+    path_style: Mutex<GuestPathStyle>,
 }
 
 impl MockBroker {
     pub fn start(port: &MockStream) -> Self {
-        let (guest_outbox, frames) = Outbox::new(Arc::default());
+        let most_guest_waiting = Arc::default();
+        let (guest_outbox, frames) = Outbox::new(Arc::clone(&most_guest_waiting));
         let guest = ClientSession::new(new_hello(32));
         guest_outbox.send_hello(guest.hello());
         let state = State { guest, guest_outbox, clients: BTreeMap::new(), routes: BTreeMap::new() };
@@ -315,8 +319,14 @@ impl MockBroker {
             guest_threads: vec![writer, reader],
             client_threads: Mutex::default(),
             most_waiting: Arc::default(),
+            most_guest_waiting,
             client_writers: Arc::default(),
+            path_style: Mutex::new(GuestPathStyle::Posix),
         }
+    }
+
+    pub fn set_path_style(&self, style: GuestPathStyle) {
+        *self.path_style.lock().unwrap() = style;
     }
 
     /// How many threads there are that write to a client.
@@ -355,6 +365,10 @@ impl Drop for MockBroker {
 }
 
 impl GuestConnector for MockBroker {
+    fn path_style(&self) -> GuestPathStyle {
+        *self.path_style.lock().unwrap()
+    }
+
     fn connect(&self) -> Result<Box<dyn GuestStream>, ConnectError> {
         let (near, far) = stream_pair();
         let (outbox, frames) = Outbox::new(self.most_waiting.clone());
@@ -602,19 +616,29 @@ impl State {
 /// A connector that hands out one stream, or an error if there is none.
 pub struct OneStream {
     stream: Mutex<Option<Box<dyn GuestStream>>>,
+    path_style: GuestPathStyle,
 }
 
 impl OneStream {
     pub fn new(stream: impl GuestStream + 'static) -> Self {
-        Self { stream: Mutex::new(Some(Box::new(stream))) }
+        Self { stream: Mutex::new(Some(Box::new(stream))), path_style: GuestPathStyle::Posix }
     }
 
     pub fn none() -> Self {
-        Self { stream: Mutex::new(None) }
+        Self { stream: Mutex::new(None), path_style: GuestPathStyle::Posix }
+    }
+
+    pub fn with_path_style(mut self, style: GuestPathStyle) -> Self {
+        self.path_style = style;
+        self
     }
 }
 
 impl GuestConnector for OneStream {
+    fn path_style(&self) -> GuestPathStyle {
+        self.path_style
+    }
+
     fn connect(&self) -> Result<Box<dyn GuestStream>, ConnectError> {
         let gone = ConnectError { error: ExecError::VmNotRunning, message: "It is off.".into() };
         self.stream.lock().unwrap().take().ok_or(gone)

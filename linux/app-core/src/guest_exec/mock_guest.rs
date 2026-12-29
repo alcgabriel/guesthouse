@@ -1,13 +1,16 @@
-//! A pretend guest at the other end of a port: it takes OPENs and runs a few pretend programs, each by the rules a real guest's agent goes by. It says a HELLO of its
+//! A pretend guest at the other end of a port: it takes OPENs and runs a few pretend programs and
+//! single-file `cp` handlers, each by the rules a real guest's agent goes by. It says a HELLO of its
 //! own number when it starts, and answers the broker's with an echo.
 
 use crate::guest_exec::connect::GuestStream;
 use crate::guest_exec::mock::{MockStream, new_hello};
 use guesthouse_guest_exec::frame::encode_hello;
 use guesthouse_guest_exec::{
-    BrokerEvent, BrokerSession, ExecError, ExecOpen, ExecResultPayload, FrameDecoder, FrameType, Hello,
-    MAX_PAYLOAD_LEN, OpenKind, ResultPayload, encode_frame,
+    BrokerEvent, BrokerSession, CpOpen, CpPutOpen, CpResultPayload, CreditPayload, CreditReturn, ExecError,
+    ExecOpen, ExecResultPayload, FrameDecoder, FrameType, Hello, MAX_PAYLOAD_LEN, OpenKind, ResultPayload,
+    encode_frame,
 };
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,11 +26,35 @@ struct Process {
     sent: u64,
 }
 
+enum PutMode {
+    Buffer(Vec<u8>),
+    Sink,
+    RejectAfter(u64),
+    DropAfter(u64),
+    StallCredit,
+}
+
+struct PutStream {
+    path: String,
+    mode: PutMode,
+    hasher: Sha256,
+    received: u64,
+    to_give_back: CreditReturn,
+}
+
 struct State {
     session: BrokerSession,
     port: MockStream,
-    /// Active worker threads by stream id in this session.
+    /// Active exec and cp_get worker threads by stream id in this session.
     processes: BTreeMap<u32, Process>,
+    /// Active cp_put streams by stream id in this session.
+    puts: BTreeMap<u32, PutStream>,
+    /// Virtual files readable by `cp_get` and written by buffered `cp_put`.
+    files: BTreeMap<String, Vec<u8>>,
+    /// Recorded `(bytes, sha256_hex)` for completed `cp_get` transfers by path.
+    get_digests: BTreeMap<String, (u64, String)>,
+    /// Recorded `(bytes, sha256_hex)` for completed `cp_put` transfers by path.
+    put_digests: BTreeMap<String, (u64, String)>,
     /// The number of each stream there was, in every session.
     opened: Vec<u32>,
     killed: usize,
@@ -37,6 +64,13 @@ impl State {
     /// Written with the lock held, so nothing of an earlier session comes after a new one's HELLO.
     fn send(&mut self, kind: FrameType, stream_id: u32, payload: &[u8]) {
         self.write(&encode_frame(kind, stream_id, payload).unwrap());
+    }
+
+    fn send_cp_result(&mut self, stream_id: u32, result: CpResultPayload) {
+        if self.session.finish(stream_id) {
+            let encoded = ResultPayload::Cp(result).encode().unwrap();
+            self.send(FrameType::Result, stream_id, &encoded);
+        }
     }
 
     fn say(&mut self, hello: &Hello) {
@@ -51,6 +85,141 @@ impl State {
     fn kill(&mut self, stream_id: u32) {
         if let Some(process) = self.processes.get(&stream_id) {
             self.killed += usize::from(!process.killed.swap(true, Ordering::Relaxed));
+        } else if self.puts.remove(&stream_id).is_some() {
+            self.killed += 1;
+            self.send_cp_result(
+                stream_id,
+                CpResultPayload {
+                    error: Some(ExecError::Cancelled),
+                    message: Some("cancelled".into()),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    fn start_put(&mut self, stream_id: u32, open: CpPutOpen) {
+        self.opened.push(stream_id);
+        let path = open.path;
+        if path == "reject-early" || path.starts_with("dir:") {
+            let message = if path.starts_with("dir:") {
+                "folder copy is not supported yet until the entry format is confirmed"
+            } else {
+                "permission denied on guest destination"
+            };
+            self.send_cp_result(
+                stream_id,
+                CpResultPayload {
+                    error: Some(ExecError::StartFailed),
+                    message: Some(message.into()),
+                    ..Default::default()
+                },
+            );
+            return;
+        }
+        if path == "premature-ok" {
+            self.send_cp_result(
+                stream_id,
+                CpResultPayload { error: None, message: None, files: 1, bytes: 0, skipped: Vec::new() },
+            );
+            return;
+        }
+        let mode = if let Some(limit) = path.strip_prefix("reject-after:") {
+            PutMode::RejectAfter(limit.parse().unwrap())
+        } else if let Some(limit) = path.strip_prefix("drop-put-after:") {
+            PutMode::DropAfter(limit.parse().unwrap())
+        } else if path == "stall-credit" {
+            PutMode::StallCredit
+        } else if path.starts_with("sink:") {
+            PutMode::Sink
+        } else {
+            PutMode::Buffer(Vec::new())
+        };
+        self.puts.insert(
+            stream_id,
+            PutStream {
+                path,
+                mode,
+                hasher: Sha256::new(),
+                received: 0,
+                to_give_back: CreditReturn::default(),
+            },
+        );
+    }
+
+    fn handle_put_data(&mut self, stream_id: u32, bytes: &[u8]) {
+        if bytes.is_empty() {
+            let Some(put) = self.puts.remove(&stream_id) else { return };
+            let digest = hex_digest(put.hasher.finalize());
+            self.put_digests.insert(put.path.clone(), (put.received, digest));
+            if let PutMode::Buffer(data) = put.mode {
+                self.files.insert(put.path, data);
+            }
+            self.send_cp_result(
+                stream_id,
+                CpResultPayload {
+                    error: None,
+                    message: None,
+                    files: 1,
+                    bytes: put.received,
+                    skipped: Vec::new(),
+                },
+            );
+            return;
+        }
+        let Some(put) = self.puts.get_mut(&stream_id) else { return };
+        put.hasher.update(bytes);
+        put.received += bytes.len() as u64;
+        enum Action {
+            Continue(Option<u32>),
+            Reject,
+            DropPort,
+            HoldCredit,
+        }
+        let action = match &mut put.mode {
+            PutMode::Buffer(buf) => {
+                buf.extend_from_slice(bytes);
+                Action::Continue(put.to_give_back.dealt_with(bytes.len()))
+            }
+            PutMode::Sink => Action::Continue(put.to_give_back.dealt_with(bytes.len())),
+            PutMode::RejectAfter(limit) => {
+                if put.received >= *limit {
+                    Action::Reject
+                } else {
+                    Action::Continue(put.to_give_back.dealt_with(bytes.len()))
+                }
+            }
+            PutMode::DropAfter(limit) => {
+                if put.received >= *limit {
+                    Action::DropPort
+                } else {
+                    Action::Continue(put.to_give_back.dealt_with(bytes.len()))
+                }
+            }
+            PutMode::StallCredit => Action::HoldCredit,
+        };
+        match action {
+            Action::Continue(Some(back)) => {
+                if self.session.grant(stream_id, back).is_ok_and(|open| open) {
+                    self.send(FrameType::Credit, stream_id, &CreditPayload(back).encode());
+                }
+            }
+            Action::Continue(None) | Action::HoldCredit => {}
+            Action::Reject => {
+                self.puts.remove(&stream_id);
+                self.send_cp_result(
+                    stream_id,
+                    CpResultPayload {
+                        error: Some(ExecError::StartFailed),
+                        message: Some("no space left on guest device".into()),
+                        ..Default::default()
+                    },
+                );
+            }
+            Action::DropPort => {
+                self.puts.remove(&stream_id);
+                let _ = self.port.shutdown_both();
+            }
         }
     }
 }
@@ -65,8 +234,17 @@ pub struct MockGuest {
 impl MockGuest {
     pub fn start(port: &MockStream, max_streams: u32) -> Self {
         let session = BrokerSession::new(max_streams);
-        let state =
-            State { session, port: port.clone(), processes: BTreeMap::new(), opened: Vec::new(), killed: 0 };
+        let state = State {
+            session,
+            port: port.clone(),
+            processes: BTreeMap::new(),
+            puts: BTreeMap::new(),
+            files: BTreeMap::new(),
+            get_digests: BTreeMap::new(),
+            put_digests: BTreeMap::new(),
+            opened: Vec::new(),
+            killed: 0,
+        };
         let agent = Agent { state: Arc::new(Mutex::new(state)), changed: Arc::default() };
         let serving = {
             let (agent, port) = (agent.clone(), port.clone());
@@ -75,8 +253,29 @@ impl MockGuest {
         Self { agent, port: port.clone(), serving: Some(serving) }
     }
 
+    pub fn add_file(&self, path: impl Into<String>, bytes: Vec<u8>) {
+        self.agent.state().files.insert(path.into(), bytes);
+    }
+
+    pub fn read_file(&self, path: &str) -> Option<Vec<u8>> {
+        self.agent.state().files.get(path).cloned()
+    }
+
+    pub fn get_digest(&self, path: &str) -> Option<(u64, String)> {
+        self.agent.state().get_digests.get(path).cloned()
+    }
+
+    pub fn put_digest(&self, path: &str) -> Option<(u64, String)> {
+        self.agent.state().put_digests.get(path).cloned()
+    }
+
+    pub fn put_received(&self, stream_id: u32) -> u64 {
+        self.agent.state().puts.get(&stream_id).map_or(0, |put| put.received)
+    }
+
     pub fn running(&self) -> usize {
-        self.agent.state().processes.len()
+        let state = self.agent.state();
+        state.processes.len() + state.puts.len()
     }
 
     pub fn killed(&self) -> usize {
@@ -87,7 +286,7 @@ impl MockGuest {
         self.agent.state().opened.clone()
     }
 
-    /// How much of its output a running program could send so far.
+    /// How much of its output a running program or `cp_get` could send so far.
     pub fn sent(&self, stream_id: u32) -> u64 {
         self.agent.state().processes.get(&stream_id).map_or(0, |process| process.sent)
     }
@@ -147,13 +346,23 @@ impl Agent {
                         let program = Program { agent: self.clone(), stream_id, killed };
                         thread::spawn(move || program.run(&open));
                     }
+                    Some(BrokerEvent::Open { stream_id, open: OpenKind::CpGet(open) }) => {
+                        state.opened.push(stream_id);
+                        let killed = Arc::new(AtomicBool::new(false));
+                        state.processes.insert(stream_id, Process { killed: killed.clone(), sent: 0 });
+                        let worker = CpGetWorker { agent: self.clone(), stream_id, killed };
+                        thread::spawn(move || worker.run(open));
+                    }
+                    Some(BrokerEvent::Open { stream_id, open: OpenKind::CpPut(open) }) => {
+                        state.start_put(stream_id, open);
+                    }
+                    Some(BrokerEvent::Data { stream_id, bytes }) => {
+                        state.handle_put_data(stream_id, &bytes);
+                    }
                     Some(BrokerEvent::Refused { stream_id, result }) => {
                         state.send(FrameType::Result, stream_id, &result.encode().unwrap());
                     }
                     Some(BrokerEvent::Cancel { stream_id }) => state.kill(stream_id),
-                    Some(BrokerEvent::Open { .. } | BrokerEvent::Data { .. }) => {
-                        unreachable!("nothing copies")
-                    }
                     Some(BrokerEvent::Credit { .. } | BrokerEvent::Dropped) => {}
                 }
                 drop(state);
@@ -170,7 +379,11 @@ impl Agent {
     /// theirs must not find a new stream by its number.
     fn end_all<'a>(&'a self, mut state: MutexGuard<'a, State>, lost: Vec<u32>) -> MutexGuard<'a, State> {
         for stream_id in lost {
-            state.kill(stream_id);
+            if state.puts.remove(&stream_id).is_some() {
+                state.killed += 1;
+            } else {
+                state.kill(stream_id);
+            }
         }
         self.changed.notify_all();
         let some_run = |state: &mut State| !state.processes.is_empty();
@@ -264,6 +477,168 @@ impl Program {
     }
 }
 
+struct CpGetWorker {
+    agent: Agent,
+    stream_id: u32,
+    killed: Arc<AtomicBool>,
+}
+
+impl CpGetWorker {
+    fn run(self, open: CpOpen) {
+        let maybe_result = self.transfer(&open.path);
+        let mut state = self.agent.state();
+        state.processes.remove(&self.stream_id);
+        if let Some(result) = maybe_result {
+            state.send_cp_result(self.stream_id, result);
+        }
+        drop(state);
+        self.agent.changed.notify_all();
+    }
+
+    fn transfer(&self, path: &str) -> Option<CpResultPayload> {
+        let failed = |error: ExecError, message: &str| CpResultPayload {
+            error: Some(error),
+            message: Some(message.into()),
+            ..Default::default()
+        };
+        if let Some(target) = path.strip_prefix("symlink:") {
+            return Some(CpResultPayload {
+                error: Some(ExecError::StartFailed),
+                message: Some("refusing to copy symbolic link".into()),
+                files: 0,
+                bytes: 0,
+                skipped: vec![target.to_owned()],
+            });
+        }
+        if path.starts_with("dir:") {
+            return Some(failed(
+                ExecError::StartFailed,
+                "folder copy is not supported yet until the entry format is confirmed",
+            ));
+        }
+        if path == "ansi-error" {
+            return Some(CpResultPayload {
+                error: Some(ExecError::StartFailed),
+                message: Some("bad \x1b]52;c;QUJD\x07\x1b[31mmsg".into()),
+                files: 0,
+                bytes: 0,
+                skipped: vec!["\x1b[2Jlink".into()],
+            });
+        }
+        if let Some(total) = path.strip_prefix("synthetic:") {
+            return Some(self.stream_synthetic(path, total.parse().unwrap(), SyntheticBehavior::Normal));
+        }
+        if let Some(total) = path.strip_prefix("drop-after:") {
+            self.stream_synthetic(path, total.parse().unwrap(), SyntheticBehavior::DropPort);
+            return None;
+        }
+        if let Some(total) = path.strip_prefix("missing-eof:") {
+            return Some(self.stream_synthetic(path, total.parse().unwrap(), SyntheticBehavior::MissingEof));
+        }
+        if let Some(total) = path.strip_prefix("data-after-eof:") {
+            return Some(self.stream_synthetic(
+                path,
+                total.parse().unwrap(),
+                SyntheticBehavior::DataAfterEof,
+            ));
+        }
+        if let Some(total) = path.strip_prefix("fail-after:") {
+            return Some(self.stream_synthetic(path, total.parse().unwrap(), SyntheticBehavior::FailAfter));
+        }
+        let stored = self.agent.state().files.get(path).cloned();
+        if let Some(bytes) = stored {
+            let total = bytes.len() as u64;
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            if !send_credited(&self.agent, self.stream_id, &self.killed, FrameType::Data, &bytes) {
+                return Some(failed(ExecError::Cancelled, "cancelled"));
+            }
+            self.send_eof();
+            self.agent.state().get_digests.insert(path.to_owned(), (total, hex_digest(hasher.finalize())));
+            return Some(CpResultPayload {
+                error: None,
+                message: None,
+                files: 1,
+                bytes: total,
+                skipped: Vec::new(),
+            });
+        }
+        Some(failed(ExecError::StartFailed, "file not found"))
+    }
+
+    fn stream_synthetic(&self, path: &str, total: u64, behavior: SyntheticBehavior) -> CpResultPayload {
+        let mut piece = PATTERN.repeat(MAX_PAYLOAD_LEN / PATTERN.len());
+        let mut hasher = Sha256::new();
+        let mut left = total;
+        let mut chunk_idx: u64 = 0;
+        while left > 0 {
+            piece[..8].copy_from_slice(&chunk_idx.to_le_bytes());
+            let len = left.min(piece.len() as u64) as usize;
+            let chunk = &piece[..len];
+            if !send_credited(&self.agent, self.stream_id, &self.killed, FrameType::Data, chunk) {
+                return CpResultPayload {
+                    error: Some(ExecError::Cancelled),
+                    message: Some("cancelled".into()),
+                    ..Default::default()
+                };
+            }
+            if matches!(behavior, SyntheticBehavior::Normal) {
+                hasher.update(chunk);
+            }
+            left -= len as u64;
+            chunk_idx += 1;
+        }
+        match behavior {
+            SyntheticBehavior::Normal => {
+                self.send_eof();
+                let digest = hex_digest(hasher.finalize());
+                self.agent.state().get_digests.insert(path.to_owned(), (total, digest));
+                CpResultPayload { error: None, message: None, files: 1, bytes: total, skipped: Vec::new() }
+            }
+            SyntheticBehavior::DropPort => {
+                let _ = self.agent.state().port.shutdown_both();
+                CpResultPayload::default()
+            }
+            SyntheticBehavior::MissingEof => {
+                CpResultPayload { error: None, message: None, files: 1, bytes: total, skipped: Vec::new() }
+            }
+            SyntheticBehavior::DataAfterEof => {
+                self.send_eof();
+                let _ = send_credited(&self.agent, self.stream_id, &self.killed, FrameType::Data, b"extra");
+                CpResultPayload {
+                    error: None,
+                    message: None,
+                    files: 1,
+                    bytes: total + 5,
+                    skipped: Vec::new(),
+                }
+            }
+            SyntheticBehavior::FailAfter => CpResultPayload {
+                error: Some(ExecError::ConnectionLost),
+                message: Some("guest read failed mid-file".into()),
+                files: 0,
+                bytes: 0,
+                skipped: Vec::new(),
+            },
+        }
+    }
+
+    fn send_eof(&self) {
+        let mut state = self.agent.state();
+        if state.session.send_output(self.stream_id, 0).is_ok() {
+            state.send(FrameType::Data, self.stream_id, &[]);
+        }
+    }
+}
+
+enum SyntheticBehavior {
+    Normal,
+    DropPort,
+    MissingEof,
+    DataAfterEof,
+    FailAfter,
+}
+
 fn send_credited(agent: &Agent, stream_id: u32, killed: &AtomicBool, kind: FrameType, bytes: &[u8]) -> bool {
     let mut left = bytes;
     while !left.is_empty() {
@@ -286,4 +661,8 @@ fn send_credited(agent: &Agent, stream_id: u32, killed: &AtomicBool, kind: Frame
         left = later;
     }
     true
+}
+
+pub fn hex_digest(bytes: impl AsRef<[u8]>) -> String {
+    bytes.as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
 }

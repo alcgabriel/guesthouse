@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The agent for the host's commands and copies in a guest: its unit and rule, exec-agent.sh in a scratch root with
+"""The agent for guesthouse-vm exec and cp in a guest: its unit and rule, exec-agent.sh in a scratch root with
 fake commands, and that every way a guest is set up or refreshed gets to it."""
 import os
 import re

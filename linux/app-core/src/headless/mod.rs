@@ -8,6 +8,7 @@ mod awaited;
 mod backend;
 mod change;
 mod copies;
+pub mod cp;
 mod disks;
 mod drive;
 pub mod exec;
@@ -103,6 +104,9 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
                              value from this environment (use this for secrets). --desktop runs
                              it as a program of the user's desktop, and --wait waits for the agent
                              of a machine that is starting, for 2 minutes at most unless told
+  cp SRC DST [--wait [DUR]] [--json]
+                             copy one file to or from a running guest (MACHINE:PATH on one side,
+                             a path on this PC on the other), or return one JSON object with --json
   snapshots MACHINE          its snapshots, and which ones Guesthouse took by itself
   take-snapshot MACHINE NAME keep its disk and firmware settings as they are now, by that name
   go-back MACHINE [SNAPSHOT] [--yes]
@@ -241,17 +245,17 @@ impl From<io::Error> for Problem {
     }
 }
 
-/// Runs the full CLI entry point for `guesthouse-vm`, including signal setup and process
-/// context loading.
+/// Runs the full CLI entry point for `guesthouse-vm`, including signal setup, process context
+/// loading, and bounded sanitized stderr diagnostics for `cp`.
 pub fn run_cli(arguments: &[String]) -> u8 {
     let mut stdout = io::stdout();
     run_cli_with_out(arguments, &mut stdout)
 }
 
 /// Same as [`run_cli`], directing stdout writes into `out` so tests can inspect exact stdout
-/// bytes while exercising the real process context.
+/// bytes while exercising the real process context and bounded stderr paths.
 pub fn run_cli_with_out(arguments: &[String], out: &mut dyn Write) -> u8 {
-    if arguments.first().is_some_and(|command| command == "exec") {
+    if matches!(arguments.first().map(String::as_str), Some("exec" | "cp")) {
         let _ = guesthouse_relay::signal::watch_for_end();
     }
     let context = match Context::from_process() {
@@ -268,6 +272,9 @@ pub fn run_cli_with_out(arguments: &[String], out: &mut dyn Write) -> u8 {
                 }
                 return guesthouse_guest_exec::ExecError::StartFailed.cli_exit_code();
             }
+            if cp::is_cp(arguments) {
+                return cp::report_context_error(arguments, error.to_string(), out);
+            }
             eprintln!("{error}");
             return 1;
         }
@@ -276,12 +283,21 @@ pub fn run_cli_with_out(arguments: &[String], out: &mut dyn Write) -> u8 {
     match run_with_exit(&context, arguments, out) {
         Ok(code) => code,
         Err(problem @ Problem::Usage(_)) => {
-            eprintln!("{problem}");
+            if cp::is_cp(arguments) {
+                cp::write_bounded_stderr(&problem.to_string());
+            } else {
+                eprintln!("{problem}");
+            }
             2
         }
         Err(problem) => {
-            eprintln!("{problem}");
-            1
+            if cp::is_cp(arguments) {
+                cp::write_bounded_stderr(&problem.to_string());
+                guesthouse_guest_exec::ExecError::StartFailed.cli_exit_code()
+            } else {
+                eprintln!("{problem}");
+                1
+            }
         }
     }
 }
@@ -304,8 +320,8 @@ pub fn run_with_exit(
     run_io(context, arguments, out, &mut err)
 }
 
-/// Runs `arguments` with explicit stdout and stderr sinks (used by [`run_with_exit`] and tests). The one
-/// that is handled first writes what it answers itself, failures included.
+/// Runs `arguments` with explicit stdout and stderr sinks (used by [`run_with_exit`] and tests). The two
+/// that are handled first write what they answer themselves, failures included.
 pub(super) fn run_io(
     context: &Context,
     arguments: &[String],
@@ -316,6 +332,8 @@ pub(super) fn run_io(
     match parsed.command {
         // `exec` bypasses `Plain`: live output streams raw bytes and `--json` writes raw JSON.
         Command::Exec(request) => exec::run(context, &request, out),
+        // `cp` bypasses `Plain`: `--json` writes raw JSON and text mode sanitizes its own output.
+        Command::Cp(request) => cp::run(context, &request, out),
         command => {
             let mut output = Output::new(parsed.json, out, err);
             let Err(failure) = dispatch(context, command, &mut output) else { return Ok(0) };
@@ -327,7 +345,7 @@ pub(super) fn run_io(
 
 fn dispatch(context: &Context, command: Command<'_>, out: &mut Output<'_>) -> Result<()> {
     match command {
-        Command::Exec(_) => unreachable!("handled in run_io"),
+        Command::Exec(_) | Command::Cp(_) => unreachable!("handled in run_io"),
         Command::Help => writeln!(out.plain(), "{USAGE}")?,
         Command::Plugins(change) => plugins::run(context, &change, out)?,
         Command::List => list(context, out)?,
