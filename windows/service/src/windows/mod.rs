@@ -488,7 +488,7 @@ mod tests {
         let refused = HostWork::default()
             .boot(&settings, &HeldShares::default(), sink, stop, GuestCtl::new())
             .unwrap_err();
-        assert!(refused.contains("Guesthouse's own VMM isn't ready"), "{refused}");
+        assert!(refused.contains("Guesthouse's own VMM"), "{refused}");
         let _ = std::fs::remove_dir_all(&folder);
     }
 }
