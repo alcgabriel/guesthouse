@@ -1,6 +1,7 @@
+use super::super::control::Input;
 use super::*;
 use guesthouse_guest_exec::v2::{DEFAULT_INITIAL_WINDOW, HelloV2, encode_open_v2};
-use guesthouse_guest_exec::{ExecResultPayload, Hello, encode_open};
+use guesthouse_guest_exec::{ExecOpen, ExecResultPayload, Hello, encode_open};
 
 const PLACES: u32 = 4;
 /// How long after its CANCEL a stream's frames are still sent in version 2.
@@ -18,7 +19,12 @@ fn link_of(protocol: Protocol) -> Arc<Link> {
 }
 
 fn open(link: &Arc<Link>, stream_id: u32) -> Result<Option<Ticket>, Broken> {
-    let open = OpenKind::Exec(super::super::test_host::exec_open("x", &[]));
+    open_with(link, stream_id, false)
+}
+
+fn open_with(link: &Arc<Link>, stream_id: u32, stdin: bool) -> Result<Option<Ticket>, Broken> {
+    let open = super::super::test_host::exec_open("x", &[]);
+    let open = OpenKind::Exec(ExecOpen { stdin, ..open });
     let payload = match link.protocol() {
         Protocol::V1 => encode_open(&open),
         Protocol::V2 => encode_open_v2(&open),
@@ -224,4 +230,32 @@ fn an_agent_that_ends_refuses_no_number_that_it_may_have() {
     assert_eq!(last_word(&[1, u32::MAX - 2]), [u32::MAX - 1, u32::MAX]);
     assert!(last_word(&[1, u32::MAX]).is_empty());
     assert!(last_word(&[u32::MAX, 1]).is_empty());
+}
+
+#[test]
+fn only_a_command_that_was_asked_for_with_an_input_gets_one() {
+    for protocol in [Protocol::V1, Protocol::V2] {
+        let link = link_of(protocol);
+        let with = open_with(&link, 1, true).unwrap().unwrap();
+        let without = open_with(&link, 2, false).unwrap().unwrap();
+        written(&link);
+        let data = |stream_id, payload: &[u8]| {
+            let frame = Frame { kind: FrameType::Data, stream_id, payload: payload.to_vec() };
+            assert!(link.receive(frame).unwrap().is_none());
+        };
+        for stream_id in [1, 2] {
+            data(stream_id, b"a\0");
+            data(stream_id, b"\xff");
+        }
+        let taken = |bytes: &[u8], is_whole| Input { bytes: bytes.to_vec(), is_whole };
+        assert_eq!(with.control().take_input(), taken(b"a\0\xff", false));
+        data(1, b"");
+        data(2, b"");
+        assert_eq!(with.control().take_input(), taken(b"", true));
+        assert_eq!(without.control().take_input(), Input::default());
+        with.grant(3);
+        assert_eq!(written(&link), [FrameType::Credit as u8]);
+        with.finish(&done());
+        without.finish(&done());
+    }
 }

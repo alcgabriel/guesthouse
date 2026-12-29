@@ -386,9 +386,11 @@ impl AgentOrFallback {
 
     /// The fallback finds the machine by itself, and that takes its time. So whoever answered there may be the
     /// guest of a later run, which nothing was sent to yet. If nobody did, that may be since the run is over.
-    fn connect_fallback(&self, unprivileged: bool) -> Result<Box<dyn GuestStream>, ConnectError> {
-        let answer =
-            if unprivileged { self.fallback.connect_unprivileged() } else { self.fallback.connect() };
+    fn connect_fallback(
+        &self,
+        via: impl FnOnce(&dyn GuestConnector) -> Result<Box<dyn GuestStream>, ConnectError>,
+    ) -> Result<Box<dyn GuestStream>, ConnectError> {
+        let answer = via(self.fallback.as_ref());
         let was_cancelled = answer.as_ref().is_err_and(|error| error.error == ExecError::Cancelled);
         let Err(changed) = self.primary.check_run() else { return answer };
         if let Ok(stream) = &answer {
@@ -401,15 +403,18 @@ impl AgentOrFallback {
         }
     }
 
-    fn try_primary(&self, unprivileged: bool) -> Result<Box<dyn GuestStream>, ConnectError> {
+    fn try_primary(
+        &self,
+        fallback: impl FnOnce(&dyn GuestConnector) -> Result<Box<dyn GuestStream>, ConnectError>,
+    ) -> Result<Box<dyn GuestStream>, ConnectError> {
         if self.on_fallback() {
-            return self.connect_fallback(unprivileged);
+            return self.connect_fallback(fallback);
         }
         match self.primary.connect_or_dead() {
             Ok(stream) => Ok(stream),
             Err(SocketConnectError::DeadSocket(_)) => {
                 self.use_fallback.store(true, Ordering::Release);
-                self.connect_fallback(unprivileged)
+                self.connect_fallback(fallback)
             }
             Err(SocketConnectError::Other(error)) => Err(error),
         }
@@ -418,11 +423,15 @@ impl AgentOrFallback {
 
 impl GuestConnector for AgentOrFallback {
     fn connect(&self) -> Result<Box<dyn GuestStream>, ConnectError> {
-        self.try_primary(false)
+        self.try_primary(|fallback| fallback.connect())
     }
 
     fn connect_unprivileged(&self) -> Result<Box<dyn GuestStream>, ConnectError> {
-        self.try_primary(true)
+        self.try_primary(|fallback| fallback.connect_unprivileged())
+    }
+
+    fn connect_v2(&self, refusal: &'static str) -> Result<Box<dyn GuestStream>, ConnectError> {
+        self.try_primary(|fallback| fallback.connect_v2(refusal))
     }
 
     fn path_style(&self) -> GuestPathStyle {

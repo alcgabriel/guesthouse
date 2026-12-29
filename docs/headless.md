@@ -26,7 +26,7 @@ guesthouse-vm launcher NAME add PROGRAM [--json]
 guesthouse-vm launcher NAME remove PROGRAM [--json]
 guesthouse-vm share [--json]
 guesthouse-vm host-ram [desktop|server] [--json]
-guesthouse-vm exec NAME [--timeout DUR] [--cwd DIR] [--env K|K=V] [--admin|--desktop] [--wait [DUR]] [--json] -- CMD [ARGS...]
+guesthouse-vm exec NAME [--timeout DUR] [--cwd DIR] [--env K|K=V] [--admin|--desktop] [--stdin] [--wait [DUR]] [--json] -- CMD [ARGS...]
 guesthouse-vm cp SRC DST [--wait [DUR]] [--json]
 guesthouse-vm mcp-agent NAME
 guesthouse-vm mcp-folder NAME list [--json]
@@ -418,6 +418,8 @@ Remote Desktop signs into the same session the machine's screen shows, so in the
 
 `--env K=V` sets an environment variable for the guest command, which places `V` in `guesthouse-vm`'s command line where other local users can read it from the process list. For secrets, set the variable in your own environment and pass `--env K` instead: `guesthouse-vm` reads `K` from its own environment and fails with an error if it is not set there.
 
+Without `--stdin`, the guest command gets immediate EOF on standard input and `guesthouse-vm` does not read its own standard input. With `--stdin`, `guesthouse-vm` streams raw binary standard input to the command over `agent.sock` v2 alongside `stdout` and `stderr`, using bounded buffers and backpressure, and marks end-of-file with an empty `DATA` frame. It works in both live and `--json` modes, finishes cleanly when a guest command exits early without reading all input, and requires a listening `agent.sock` with up-to-date Guesthouse Tools (older guests, older brokers, a dead `agent.sock`, and non-`agent.sock` v1 transports fail with `start_failed` before reading standard input or starting the command).
+
 When the machine is running and its run folder contains a listening `<run_dir>/agent.sock` — verified not to be a symbolic link, confirmed to be a Unix socket, and owned by the current user — both `exec` and `cp` connect over `agent.sock` using the v2 broker protocol for any machine kind (Windows, Linux, or plain). Otherwise — including when a dead `agent.sock` is left behind after the broker was killed, with no live broker waiting on it — they fall back to the verified loopback TCP agent forward on port 8765 (`frames1` upgrade) for Windows guests, or hardened SSH stdio (`guesthouse-exec-agent`) for Linux guests, without deleting the socket file.
 
 When the guest's agent ends, what ran through `agent.sock`, or may have been started, ends with `connection_lost`. Until the next agent is there, as after an update of Guesthouse Tools or a restart of the guest, `exec` and `cp` wait for it for up to 40 seconds, and a command no longer than its `--timeout`. They end with `agent_unreachable` if it doesn't come, which says that nothing was started, so asking again is safe. A command's time counts from when you ask, with the way to the guest and that wait in it, and the guest has what is left of it. If it is up before the command was sent, `exec` ends with `timeout` and the message says that nothing was started. Ctrl+C ends the wait at once. A machine whose agent hasn't been there since its start isn't waited for, unless you say so. The wait is for the machine as it runs when you ask: if it is turned off meanwhile, `exec` and `cp` end with `vm_not_running`, also if it has been started again or another machine has its name by then.
@@ -468,12 +470,13 @@ Any part of `host_path` that starts with `.` (such as `.env` or `.git/config`) i
 `mcp-agent NAME` is what `ruxn-mcp` starts. It reads one line of JSON of at most 256 KiB, does the one thing it asks for, and answers with one line:
 
 ```
-{"op": "exec", "command": "ls", "args": ["-l"], "cwd": "/tmp", "env": {"A": "1"}, "admin": false, "desktop": false, "timeout_ms": 600000, "wait_ms": 60000}
+{"op": "exec", "command": "ls", "args": ["-l"], "cwd": "/tmp", "env": {"A": "1"}, "admin": false, "desktop": false, "stdin_base64": "aGkK", "timeout_ms": 600000, "wait_ms": 60000}
 {"op": "cp_in", "folder": "project", "host_path": "src/main.c", "guest_path": "/tmp/main.c", "timeout_ms": 120000}
 {"op": "cp_out", "folder": "project", "host_path": "out.log", "guest_path": "/tmp/out.log"}
 ```
 
 - `cp_in` copies from this PC into the guest and `cp_out` the other way. `host_path` starts at the folder. A folder that isn't there isn't made, and a file that is there is replaced once the new one is whole.
+- `stdin_base64`, for `exec`, is optional standard RFC 4648 base64 (padded, no whitespace) holding at most 128 KiB (`131072` decoded bytes) to stream to the command's standard input (`""` sends explicit empty stdin and EOF; omitted or `null` keeps the default immediate EOF without requiring guest stdin support). Invalid base64 is refused with `invalid_argument` and decoded input above 128 KiB with `size_limit_exceeded`, without echoing input contents. An older guest, older broker, or non-`agent.sock` transport without `exec_stdin` answers with `{"ok": true, "result": {"error": "start_failed", ...}}` before starting the command (while missing `unprivileged` support still fails first with `permission_denied`).
 - A command without `admin` never has administrator rights. If the guest's user has nothing less, as in a Windows with UAC off or signed in as the built-in Administrator, it is refused with `permission_denied` before it starts. The guest has to promise that, which needs `agent.sock` or a Linux guest over SSH and up-to-date Guesthouse Tools. If the guest or the broker beside its VM is from an older Guesthouse, nothing is sent to it, and the message says what to update or restart. Your own `guesthouse-vm exec` without `--admin` runs with the rights that the guest's user has.
 - What the machine allows counts when the request comes and again each time that it is sent to the guest, as it may wait for the guest's agent in between. A permission or a folder that you take back meanwhile ends it with `permission_denied`, and nothing is sent.
 - `timeout_ms` is at most 600000. Without it a command has 600 seconds and a copy 120. It counts from when the request comes, and the answer is there at most 8 seconds after it is up. With `wait_ms` it counts from when the agent is there.

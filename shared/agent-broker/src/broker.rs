@@ -5,8 +5,8 @@ use crate::patient::Patient;
 use crate::scheduler::{RoundRobinQueue, StreamKey};
 use guesthouse_agent_proto::{
     CLIENT_STREAM_ID, DEFAULT_INITIAL_WINDOW, DEFAULT_MAX_STREAMS, ExecError, ExecResult,
-    FEATURE_EXEC_DESKTOP, FEATURE_EXEC_UNPRIVILEGED, FailureReason, Frame, FrameType, Hello, MAX_PAYLOAD,
-    OpenRequest, PROTOCOL_VERSION, STREAM_CONTROL, WireError, read_frame, write_frame,
+    FEATURE_EXEC_DESKTOP, FEATURE_EXEC_STDIN, FEATURE_EXEC_UNPRIVILEGED, FailureReason, Frame, FrameType,
+    Hello, MAX_PAYLOAD, OpenRequest, PROTOCOL_VERSION, STREAM_CONTROL, WireError, read_frame, write_frame,
 };
 use guesthouse_guest_exec::v2::NO_SESSION;
 use std::cell::Cell;
@@ -55,9 +55,10 @@ const CANCEL_WAIT: Duration = Duration::from_secs(5);
 const SILENCE_THAT_COUNTS: u32 = 20;
 const OWNER_ONLY_SOCKET_MODE: u32 = 0o600;
 /// What the broker knows of. A session has those of them that its guest names too.
-const FEATURES: [&str; 5] = ["exec", "cp_in", "cp_out", FEATURE_EXEC_UNPRIVILEGED, FEATURE_EXEC_DESKTOP];
+const FEATURES: [&str; 6] =
+    ["exec", "cp_in", "cp_out", FEATURE_EXEC_UNPRIVILEGED, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_STDIN];
 /// Those that a guest has to promise, as one that doesn't know them leaves their field of an OPEN unread.
-const PROMISES: [&str; 2] = [FEATURE_EXEC_UNPRIVILEGED, FEATURE_EXEC_DESKTOP];
+const PROMISES: [&str; 3] = [FEATURE_EXEC_UNPRIVILEGED, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_STDIN];
 
 #[derive(Debug, Clone)]
 pub struct BrokerConfig {
@@ -255,17 +256,34 @@ impl Shared {
     }
 
     /// Whether this session's guest promised what the OPEN needs of it, or what the client is to hear. A guest
-    /// that doesn't know `unprivileged` would run the command with whatever rights there are, and one that
-    /// doesn't know `desktop` without the desktop.
+    /// that doesn't know `unprivileged` would run the command with whatever rights there are, one that doesn't
+    /// know `desktop` without the desktop, and one that doesn't know `stdin` would silently drop standard input.
     fn check_promises(&self, open: &Frame) -> Result<(), ExecResult> {
         let promises = |name| self.agreed.features.iter().any(|feature| feature == name);
-        // One that can't be read is for the guest to refuse.
-        let Ok(OpenRequest::Exec { unprivileged, desktop, .. }) = open.decode_json() else { return Ok(()) };
-        if unprivileged && !promises(FEATURE_EXEC_UNPRIVILEGED) {
-            return Err(ExecResult::permission_denied());
-        }
-        if desktop && !promises(FEATURE_EXEC_DESKTOP) {
-            return Err(ExecResult::knows_no_desktop());
+        match open.decode_json::<OpenRequest>() {
+            Ok(OpenRequest::Exec { unprivileged, desktop, stdin, .. }) => {
+                if unprivileged && !promises(FEATURE_EXEC_UNPRIVILEGED) {
+                    return Err(ExecResult::permission_denied());
+                }
+                if desktop && !promises(FEATURE_EXEC_DESKTOP) {
+                    return Err(ExecResult::knows_no_desktop());
+                }
+                if stdin && !promises(FEATURE_EXEC_STDIN) {
+                    return Err(ExecResult::knows_no_stdin());
+                }
+            }
+            Ok(OpenRequest::CpIn { .. } | OpenRequest::CpOut { .. }) => {}
+            Err(_) => {
+                // Reject malformed `exec` OPENs right here so a bad field (such as non-boolean
+                // `stdin`) can never skip promise checks and reach an older guest that ignores it.
+                let is_exec = serde_json::from_slice::<serde_json::Value>(&open.payload)
+                    .ok()
+                    .and_then(|val| val.get("op")?.as_str().map(|op| op == "exec"))
+                    .unwrap_or(false);
+                if is_exec {
+                    return Err(ExecResult::failed(ExecError::StartFailed, 0));
+                }
+            }
         }
         Ok(())
     }

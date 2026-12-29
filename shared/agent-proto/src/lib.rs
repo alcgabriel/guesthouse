@@ -4,8 +4,8 @@ pub mod messages;
 pub mod wire;
 
 pub use messages::{
-    CpResult, ExecError, ExecResult, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_UNPRIVILEGED, FailureReason, Hello,
-    OpenRequest, cli_exit_code,
+    CpResult, ExecError, ExecResult, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_STDIN, FEATURE_EXEC_UNPRIVILEGED,
+    FailureReason, Hello, OpenRequest, cli_exit_code,
 };
 pub use wire::{
     CLIENT_STREAM_ID, DEFAULT_INITIAL_WINDOW, DEFAULT_MAX_STREAMS, Frame, FrameType, HEADER_LEN, MAX_PAYLOAD,

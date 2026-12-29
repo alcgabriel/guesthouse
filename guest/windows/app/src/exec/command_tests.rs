@@ -135,7 +135,17 @@ fn a_command_has_the_rights_it_was_asked_for_with() {
     let asked = |admin, unprivileged| {
         let args = Vec::new();
         let (command, cwd, env, timeout_ms) = ("whoami.exe".to_owned(), None, Vec::new(), None);
-        wanted(&ExecOpen { command, args, cwd, env, admin, unprivileged, desktop: false, timeout_ms })
+        wanted(&ExecOpen {
+            command,
+            args,
+            cwd,
+            env,
+            admin,
+            unprivileged,
+            desktop: false,
+            stdin: false,
+            timeout_ms,
+        })
     };
     assert_eq!(asked(false, false), Some(Wanted::Usual));
     assert_eq!(asked(true, false), Some(Wanted::Admin));

@@ -105,6 +105,10 @@ pub struct ExecOpen {
     /// Every command has that on Windows.
     #[serde(default, skip_serializing_if = "is_false")]
     pub desktop: bool,
+    /// Standard input is streamed in DATA frames (with an empty DATA frame for EOF). Without it, the command
+    /// receives immediate EOF. Only to be relied on with a guest that promises `exec_stdin`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stdin: bool,
     /// The guest stops the command after this long. `None` lets it run.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
@@ -134,6 +138,7 @@ impl fmt::Debug for ExecOpen {
             .field("admin", &self.admin)
             .field("unprivileged", &self.unprivileged)
             .field("desktop", &self.desktop)
+            .field("stdin", &self.stdin)
             .field("timeout_ms", &self.timeout_ms)
             .finish()
     }

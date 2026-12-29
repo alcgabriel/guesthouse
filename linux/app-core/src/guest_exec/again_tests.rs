@@ -212,7 +212,7 @@ fn a_request_that_the_broker_never_read_was_not_begun() {
             (copied.error, copied.message)
         } else {
             let options =
-                ExecOptions { cancel: options.cancel, timing: options.timing, wait: None, begun: None };
+                ExecOptions { cancel: options.cancel, timing: options.timing, ..ExecOptions::default() };
             let open = ExecOpen { unprivileged, ..command("a", &[]) };
             let ran = run_exec(&connector, open, Output::Kept { limit: 1024 }, &options);
             (ran.error(), ran.message)

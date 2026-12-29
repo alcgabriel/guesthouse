@@ -100,9 +100,10 @@ impl Child {
     /// The program has the account's environment, what is in `session` on top of that, and on top of both what the
     /// OPEN sets.
     ///
-    /// Answers with the other ends of the program's standard output and standard error too. Wakes
-    /// `control` whenever the state changes. An error means that nothing was started. Nor is anything if
-    /// the command has to end, or it is `time_up`, before its process is made.
+    /// Answers with the program's standard input write end (when `open.stdin` is set) and the read ends of
+    /// its standard output and standard error. Wakes `control` whenever the state changes. An error means
+    /// that nothing was started. Nor is anything if the command has to end, or it is `time_up`, before its
+    /// process is made.
     pub fn start(
         open: &ExecOpen,
         account: &Account,
@@ -110,8 +111,15 @@ impl Child {
         group: &Group,
         control: Arc<Control>,
         time_up: Option<Instant>,
-    ) -> Result<(Self, PipeReader, PipeReader), String> {
+    ) -> Result<(Self, Option<PipeWriter>, PipeReader, PipeReader), String> {
         let failed = |error: io::Error| format!("the command can't be started: {error}");
+        let (stdin_end, stdin) = if open.stdin {
+            let (read, write) = io::pipe().map_err(failed)?;
+            sys::set_nonblocking(write.as_fd()).map_err(failed)?;
+            (read.into(), Some(write))
+        } else {
+            (Stdio::null(), None)
+        };
         let (stdout, stdout_end) = io::pipe().map_err(failed)?;
         let (stderr, stderr_end) = io::pipe().map_err(failed)?;
         for pipe in [&stdout, &stderr] {
@@ -120,9 +128,9 @@ impl Child {
         let program = program_for(open, account, session)?;
         let folder = open.cwd.as_deref().map(CString::new).transpose();
         let folder = folder.map_err(|_| "the command's folder has a zero byte in its name")?;
-        let ends = [Stdio::null(), stdout_end.into(), stderr_end.into()];
+        let ends = [stdin_end, stdout_end.into(), stderr_end.into()];
         let child = Self::spawn(program, account.change_to.clone(), folder, ends, group, control, time_up);
-        Ok((child.map_err(failed)?, stdout, stderr))
+        Ok((child.map_err(failed)?, stdin, stdout, stderr))
     }
 
     /// Starts this program again, as the account's user, with `words` on its command line and `socket`
@@ -237,7 +245,7 @@ fn watch(mut command: Command, mut failed_step: PipeReader, time_up: Option<Inst
         return shared.set(State::Failed(error, NEVER_STARTED.to_owned()));
     }
     let spawned = command.spawn();
-    // It holds this end's copies of what the program writes to.
+    // It holds this end's copies of the child's standard pipes.
     drop(command);
     let mut child = match spawned {
         Ok(child) => child,

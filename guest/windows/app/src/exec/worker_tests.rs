@@ -43,6 +43,19 @@ fn plays_a_program() {
             eprint!("<to stderr>");
             finish(3);
         }
+        // Tells what it read by its length and by a sum in which every place counts.
+        "stdin" => {
+            let mut input = Vec::new();
+            std::io::stdin().read_to_end(&mut input).unwrap();
+            print!("<{}|{}>", input.len(), sum(&input));
+            finish(4);
+        }
+        // Reads a little, and ends with the rest still on its way.
+        "stdin-little" => {
+            std::io::stdin().read_exact(&mut [0; 3]).unwrap();
+            print!("<enough>");
+            finish(5);
+        }
         "crash" => finish(CRASH),
         "sleep" => {
             print!("<asleep>");
@@ -64,6 +77,10 @@ fn plays_a_program() {
     }
 }
 
+fn sum(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(7, |sum: u32, byte| sum.wrapping_mul(31).wrapping_add(u32::from(*byte)))
+}
+
 fn finish(code: i32) -> ! {
     std::io::stdout().flush().unwrap();
     std::process::exit(code)
@@ -82,6 +99,7 @@ fn play(part: &str) -> ExecOpen {
         admin: false,
         unprivileged: false,
         desktop: false,
+        stdin: false,
         timeout_ms: None,
     }
 }
@@ -201,6 +219,29 @@ impl Agent {
         }
     }
 
+    /// Sends all of it as the credit for it comes, and the end. Gives what the program said until then.
+    fn send_stdin(&mut self, input: &[u8]) -> String {
+        let (mut credit, mut left, mut said) = (INITIAL_CREDIT as usize, input, String::new());
+        while !left.is_empty() {
+            let length = MAX_PAYLOAD_LEN.min(credit).min(left.len());
+            if length > 0 {
+                self.send(FrameType::Data, &left[..length]);
+                (credit, left) = (credit - length, &left[length..]);
+                continue;
+            }
+            let Frame { kind, payload, .. } = self.next();
+            if kind == FrameType::Credit {
+                credit += CreditPayload::decode(&payload).unwrap().0 as usize;
+                assert!(credit <= INITIAL_CREDIT as usize, "more credit than was used");
+            } else {
+                assert_eq!(kind, FrameType::Stdout);
+                said.push_str(std::str::from_utf8(&payload).unwrap());
+            }
+        }
+        self.send(FrameType::Data, &[]);
+        said
+    }
+
     /// Reads to the RESULT, and gives credit for what comes.
     fn finish(mut self) -> Said {
         let mut said = Said::default();
@@ -209,7 +250,8 @@ impl Agent {
             let output = match kind {
                 FrameType::Stdout => &mut said.stdout,
                 FrameType::Stderr => &mut said.stderr,
-                FrameType::Data => continue,
+                // Only one that has an input says a CREDIT.
+                FrameType::Data | FrameType::Credit => continue,
                 FrameType::Result => {
                     let ResultPayload::Exec(result) = ResultPayload::decode(&payload).unwrap() else {
                         panic!("it is a command's");
@@ -256,6 +298,67 @@ fn a_program_gets_its_words_and_folder_and_no_input() {
     assert!(said.stderr.contains("<to stderr>"), "{}", said.stderr);
     assert_eq!((said.result.exit_code, said.result.error), (Some(3), None), "{:?}", said.result);
     assert!(!said.result.killed_children, "a console's own process counts for nothing");
+}
+
+fn play_with_stdin(part: &str) -> ExecOpen {
+    ExecOpen { stdin: true, ..play(part) }
+}
+
+#[test]
+fn a_program_reads_its_input_as_it_was_and_then_its_end() {
+    let long: Vec<u8> = (0..1_000_003_u32).map(|number| (number % 251) as u8).collect();
+    for input in [&long[..], b"\0\r\n\x1a\xff", b""] {
+        let mut agent = Agent::new(&play_with_stdin("stdin"));
+        let before = agent.send_stdin(input);
+        let said = agent.finish();
+        let all = before + &said.stdout;
+        assert!(all.contains(&format!("<{}|{}>", input.len(), sum(input))), "{all}");
+        assert_eq!((said.result.exit_code, said.result.error), (Some(4), None), "{:?}", said.result);
+    }
+}
+
+#[test]
+fn a_program_that_ends_before_its_input_does_holds_up_nothing() {
+    let begun = Instant::now();
+    let agent = Agent::new(&play_with_stdin("stdin-little"));
+    // All that there is credit for, and no end.
+    for _ in 0..INITIAL_CREDIT as usize / MAX_PAYLOAD_LEN {
+        agent.send(FrameType::Data, &[b'x'; MAX_PAYLOAD_LEN]);
+    }
+    let said = agent.finish();
+    assert!(said.stdout.contains("<enough>"), "{}", said.stdout);
+    assert_eq!((said.result.exit_code, said.result.error), (Some(5), None), "{:?}", said.result);
+    assert!(begun.elapsed() < LONG / 2);
+}
+
+#[test]
+fn a_program_that_never_reads_its_input_can_be_cancelled() {
+    let agent = Agent::new(&play_with_stdin("sleep"));
+    for _ in 0..INITIAL_CREDIT as usize / MAX_PAYLOAD_LEN {
+        agent.send(FrameType::Data, &[b'x'; MAX_PAYLOAD_LEN]);
+    }
+    agent.send(FrameType::Cancel, &[]);
+    // It ends whether or not the program came as far as to say something.
+    let result = agent.finish().result;
+    assert_eq!(result.error, Some(ExecError::Cancelled), "{result:?}");
+}
+
+#[test]
+fn an_input_for_a_program_that_doesnt_start_is_nothing() {
+    let agent = Agent::new(&ExecOpen {
+        command: "guesthouse-no-such-program".to_owned(),
+        ..play_with_stdin("stdin")
+    });
+    let result = agent.finish().result;
+    assert_eq!((result.exit_code, result.error), (None, Some(ExecError::StartFailed)));
+}
+
+#[test]
+fn a_worker_whose_command_has_no_input_takes_none() {
+    let mut agent = Agent::new(&play("sleep"));
+    agent.wait_for("<asleep>");
+    agent.send(FrameType::Data, b"not asked for");
+    assert_eq!(agent.working.join().unwrap(), None);
 }
 
 /// Its console's own process is on its way out by then, and is nothing that it left.

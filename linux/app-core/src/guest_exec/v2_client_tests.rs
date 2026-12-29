@@ -3,9 +3,10 @@ use super::copy::CpOptions;
 use super::mock::{MockStream, stream_pair};
 use super::tests::{command, quick};
 use super::{Output, Timing, run_exec};
-use guesthouse_guest_exec::frame::HEADER_LEN;
+use guesthouse_guest_exec::frame::{CONNECTION_STREAM, HEADER_LEN};
 use guesthouse_guest_exec::v2::{
-    CLIENT_STREAM_ID, OpenRequestV2, V2FrameDecoder, encode_exec_result_v2, encode_open_v2,
+    CLIENT_STREAM_ID, DEFAULT_INITIAL_WINDOW, HelloV2, OpenRequestV2, V2FrameDecoder, encode_exec_result_v2,
+    encode_open_v2,
 };
 use guesthouse_guest_exec::{
     CreditPayload, ExecError, ExecOpen, ExecResultPayload, Frame, FrameType, MAX_PAYLOAD_LEN, OpenKind,
@@ -40,10 +41,10 @@ pub(super) fn quick_cp() -> CpOptions {
 }
 
 #[derive(Clone, Default)]
-struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+pub(super) struct SharedBuf(Arc<Mutex<Vec<u8>>>);
 
 impl SharedBuf {
-    fn bytes(&self) -> Vec<u8> {
+    pub(super) fn bytes(&self) -> Vec<u8> {
         self.0.lock().unwrap().clone()
     }
 }
@@ -138,6 +139,26 @@ impl MockV2BrokerEnd {
         serde_json::from_slice(&frame.payload).expect("valid OpenRequestV2 JSON")
     }
 
+    pub(super) fn handshake_hello(&mut self, features: &[&str]) {
+        loop {
+            let mut left = &self.pending[..];
+            let frame = self.decoder.next_frame(&mut left).unwrap();
+            self.pending = left.to_vec();
+            if let Some(frame) = frame {
+                assert_eq!(frame.kind, FrameType::Hello, "expected promise HELLO");
+                assert_eq!(frame.stream_id, CONNECTION_STREAM);
+                let mut reply = HelloV2::new(1, DEFAULT_INITIAL_WINDOW);
+                reply.features = features.iter().map(|feature| (*feature).to_owned()).collect();
+                self.send_on(FrameType::Hello, CONNECTION_STREAM, &reply.encode().unwrap());
+                return;
+            }
+            let mut buf = [0u8; 4096];
+            let n = self.stream.read(&mut buf).expect("client closed before HELLO");
+            assert!(n > 0, "client closed before HELLO");
+            self.pending.extend_from_slice(&buf[..n]);
+        }
+    }
+
     pub(super) fn send(&mut self, kind: FrameType, payload: &[u8]) {
         self.send_on(kind, CLIENT_STREAM_ID, payload);
     }
@@ -230,6 +251,7 @@ fn v2_exec_live_and_kept_verify_open_json_binary_output_and_ignore_credit() {
         admin: true,
         unprivileged: false,
         desktop: false,
+        stdin: false,
         timeout_ms: Some(5000),
     };
 
@@ -251,6 +273,7 @@ fn v2_exec_live_and_kept_verify_open_json_binary_output_and_ignore_credit() {
                 admin: true,
                 unprivileged: false,
                 desktop: false,
+                stdin: false,
                 timeout_ms: Some(5000),
             }
         );

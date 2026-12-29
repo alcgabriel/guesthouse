@@ -11,6 +11,10 @@
 //! - The agent sends the OPEN, then CREDIT as the host gives it, and a CANCEL at most once.
 //! - The worker sends STDOUT and STDERR for which there is credit, an empty DATA once the program and all
 //!   it started are gone and only output may still wait for credit, and the RESULT at the end.
+//! - If the OPEN says that the command has an input, the agent sends that as DATA, with an empty one at its
+//!   end, and nothing of it after a CANCEL. The worker answers with CREDIT for what the program's pipe took,
+//!   which needs no credit itself. What the program never takes gets none, as nobody is to send more of it
+//!   then. Without an input, neither has a place here.
 //!
 //! With a copy it is a little different:
 //!

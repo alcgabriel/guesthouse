@@ -12,12 +12,12 @@ use crate::cgroup::{Group, Root};
 use crate::child::{Child, Environment, State};
 use crate::copy;
 use crate::desktop::Desktop;
-use crate::link::{Stop, Ticket};
-use crate::sys;
+use crate::link::{Control, Input, Stop, Ticket};
+use crate::sys::{self, For};
 use guesthouse_guest_exec::{
-    ExecError, ExecOpen, ExecResultPayload, FrameType, MAX_PAYLOAD_LEN, OpenKind, ResultPayload,
+    CreditReturn, ExecError, ExecOpen, ExecResultPayload, FrameType, MAX_PAYLOAD_LEN, OpenKind, ResultPayload,
 };
-use std::io::{ErrorKind, PipeReader, Read};
+use std::io::{ErrorKind, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -145,9 +145,20 @@ impl Runner {
         } else {
             Environment::new()
         };
-        let (child, stdout, stderr) = Child::start(open, &account, &session, &group, control, time_up)?;
+        let (child, stdin, stdout, stderr) =
+            Child::start(open, &account, &session, &group, control, time_up)?;
+        let stdin = stdin.map(|pipe| Stdin::new(pipe, ticket.window()));
         let outputs = vec![Output::new(FrameType::Stdout, stdout), Output::new(FrameType::Stderr, stderr)];
-        Ok(Running { ticket, group, child, outputs, started, time_up, piece: vec![0; MAX_PAYLOAD_LEN] })
+        Ok(Running {
+            ticket,
+            group,
+            child,
+            stdin,
+            outputs,
+            started,
+            time_up,
+            piece: vec![0; MAX_PAYLOAD_LEN],
+        })
     }
 }
 
@@ -191,6 +202,82 @@ impl Output {
     }
 }
 
+/// The pipe a command reads standard input from, while it is still open.
+struct Stdin {
+    pipe: PipeWriter,
+    /// Bytes from the host waiting to be written, starting at `written`. Strictly bounded by the
+    /// stream's credit window, since credit only comes back after bytes are written into the pipe.
+    buffer: Vec<u8>,
+    written: usize,
+    /// The host sent the empty DATA that marks EOF.
+    eof: bool,
+    back: CreditReturn,
+}
+
+impl Stdin {
+    fn new(pipe: PipeWriter, window: u32) -> Self {
+        Self { pipe, buffer: Vec::new(), written: 0, eof: false, back: CreditReturn::with_window(window) }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.written < self.buffer.len()
+    }
+
+    /// Appends what came from the host, compacting first so the buffer stays within the credit window.
+    fn take_from(&mut self, control: &Control) {
+        let Input { bytes, is_whole } = control.take_input();
+        if !bytes.is_empty() {
+            if !self.has_pending() {
+                self.buffer = bytes;
+                self.written = 0;
+            } else {
+                if self.written > 0 {
+                    self.buffer.drain(..self.written);
+                    self.written = 0;
+                }
+                self.buffer.extend_from_slice(&bytes);
+            }
+        }
+        if is_whole {
+            self.eof = true;
+        }
+    }
+
+    /// Pulls arriving input and writes as much as the pipe accepts without blocking. Returns `false`
+    /// when the pipe should be closed now (all bytes written up to EOF, or the reader closed/failed).
+    fn pump(&mut self, ticket: &Ticket) -> bool {
+        self.take_from(ticket.control());
+        let mut total_written = 0;
+        while self.written < self.buffer.len() {
+            match self.pipe.write(&self.buffer[self.written..]) {
+                Ok(0) => return false,
+                Ok(written) => {
+                    self.written += written;
+                    total_written += written;
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                // The child closed fd 0 or exited: drop the pipe and buffer without granting more credit.
+                Err(_) => return false,
+            }
+        }
+        if !self.has_pending() && !self.buffer.is_empty() {
+            self.buffer = Vec::new();
+            self.written = 0;
+        }
+        if self.eof && !self.has_pending() {
+            return false;
+        }
+        if !self.eof
+            && total_written > 0
+            && let Some(bytes) = self.back.dealt_with(total_written)
+        {
+            ticket.grant(bytes);
+        }
+        true
+    }
+}
+
 /// How a command's first process came to its end.
 enum End {
     Exited { exit_code: i64, at: Instant },
@@ -203,6 +290,8 @@ struct Running<'a> {
     /// Dropped with the rest at the end, which is before the RESULT, unless that says it can't be.
     group: Group,
     child: Child,
+    /// Present only while the program's stdin pipe is open.
+    stdin: Option<Stdin>,
     /// Those that can still bring something.
     outputs: Vec<Output>,
     started: Instant,
@@ -215,7 +304,10 @@ impl Running<'_> {
     fn see_through(mut self) -> (ExecResultPayload, Option<Self>) {
         let mut result = ExecResultPayload::default();
         let mut at = None;
-        let all_ended = match self.wait_for_end() {
+        let end = self.wait_for_end();
+        // Close stdin before ending leftovers and draining output so any child still reading fd 0 sees EOF.
+        self.stdin = None;
+        let all_ended = match end {
             End::Failed(error, why) => {
                 (result.error, result.message) = (Some(error), Some(why));
                 self.outputs.clear();
@@ -253,7 +345,7 @@ impl Running<'_> {
         (result, (!all_ended).then_some(self))
     }
 
-    /// Passes output on until the first process ends or has to.
+    /// Passes input and output on until the first process ends or has to.
     fn wait_for_end(&mut self) -> End {
         loop {
             // Before the look at what changed, so a change right after it ends the wait below.
@@ -266,7 +358,19 @@ impl Running<'_> {
             if let Some(error) = self.ticket.control().has_to_end(self.time_up) {
                 return End::Stopped(error);
             }
+            self.feed_stdin();
             self.pass_on(self.time_up);
+        }
+    }
+
+    /// Moves arriving host input into the child's stdin pipe, or discards leftovers once stdin is closed.
+    fn feed_stdin(&mut self) {
+        let Some(stdin) = &mut self.stdin else {
+            let _ = self.ticket.control().take_input();
+            return;
+        };
+        if !stdin.pump(self.ticket) {
+            self.stdin = None;
         }
     }
 
@@ -284,6 +388,7 @@ impl Running<'_> {
         let mut until = hurried.then(|| Instant::now() + LAST_OUTPUT_FOR);
         while !self.outputs.is_empty() {
             self.ticket.control().wake.clear();
+            let _ = self.ticket.control().take_input();
             match self.ticket.control().stopped() {
                 Some(Stop::SessionOver) => return false,
                 Some(Stop::Cancelled) if until.is_none() => until = Some(Instant::now() + LAST_OUTPUT_FOR),
@@ -298,14 +403,18 @@ impl Running<'_> {
     }
 
     /// Waits until something happens or it is `until`, and sends what output there is. Without room for
-    /// any, the pipes aren't looked at, so the program that fills them has to wait, and only that one.
+    /// any, the output pipes aren't looked at, so the program that fills them has to wait, and only that
+    /// one. Standard input is watched for writing only while unwritten bytes wait in its buffer.
     fn pass_on(&mut self, until: Option<Instant>) {
         let has_room = self.ticket.room() > 0;
-        let mut watched = vec![self.ticket.control().wake.as_fd()];
+        let mut watched = vec![(self.ticket.control().wake.as_fd(), For::Reading)];
         if has_room {
-            watched.extend(self.outputs.iter().map(|output| output.pipe.as_fd()));
+            watched.extend(self.outputs.iter().map(|output| (output.pipe.as_fd(), For::Reading)));
         }
-        let ready = sys::wait(&watched, until);
+        if let Some(stdin) = self.stdin.as_ref().filter(|stdin| stdin.has_pending()) {
+            watched.push((stdin.pipe.as_fd(), For::Writing));
+        }
+        let ready = sys::wait_for(&watched, until);
         if has_room {
             let mut ready = ready.into_iter().skip(1);
             self.outputs.retain_mut(|output| {

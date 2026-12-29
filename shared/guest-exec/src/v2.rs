@@ -55,6 +55,8 @@ pub const AGENT_SOCKET_NAME: &str = "agent.sock";
 pub const FEATURE_EXEC_UNPRIVILEGED: &str = "exec_unprivileged";
 /// The same for an exec's `desktop`.
 pub const FEATURE_EXEC_DESKTOP: &str = "exec_desktop";
+/// The same for an exec's `stdin`.
+pub const FEATURE_EXEC_STDIN: &str = "exec_stdin";
 
 /// No window is smaller, so a frame of the biggest size always fits one.
 const LEAST_WINDOW: u32 = MAX_PAYLOAD_LEN as u32;
@@ -96,9 +98,16 @@ impl HelloV2 {
     pub fn new(max_streams: u32, initial_window: u32) -> Self {
         Self {
             version: PROTOCOL_VERSION,
-            features: ["exec", "cp_in", "cp_out", FEATURE_EXEC_UNPRIVILEGED, FEATURE_EXEC_DESKTOP]
-                .map(str::to_owned)
-                .into(),
+            features: [
+                "exec",
+                "cp_in",
+                "cp_out",
+                FEATURE_EXEC_UNPRIVILEGED,
+                FEATURE_EXEC_DESKTOP,
+                FEATURE_EXEC_STDIN,
+            ]
+            .map(str::to_owned)
+            .into(),
             max_streams,
             initial_window,
             session: None,
@@ -148,6 +157,9 @@ pub enum OpenRequestV2 {
         /// See [`FEATURE_EXEC_DESKTOP`].
         #[serde(default, skip_serializing_if = "is_false")]
         desktop: bool,
+        /// See [`FEATURE_EXEC_STDIN`].
+        #[serde(default, skip_serializing_if = "is_false")]
+        stdin: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
     },
@@ -168,7 +180,7 @@ pub enum OpenRequestV2 {
 impl fmt::Debug for OpenRequestV2 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Exec { argv, cwd, env, admin, unprivileged, desktop, timeout_ms } => f
+            Self::Exec { argv, cwd, env, admin, unprivileged, desktop, stdin, timeout_ms } => f
                 .debug_struct("Exec")
                 .field("argv", &format_args!("<{} redacted>", argv.len()))
                 .field("cwd", &cwd.as_ref().map(|_| Redacted))
@@ -176,6 +188,7 @@ impl fmt::Debug for OpenRequestV2 {
                 .field("admin", admin)
                 .field("unprivileged", unprivileged)
                 .field("desktop", desktop)
+                .field("stdin", stdin)
                 .field("timeout_ms", timeout_ms)
                 .finish(),
             Self::CpIn { path: _, mode, size } => f
@@ -200,6 +213,7 @@ impl OpenRequestV2 {
                 admin: exec.admin,
                 unprivileged: exec.unprivileged,
                 desktop: exec.desktop,
+                stdin: exec.stdin,
                 timeout_ms: exec.timeout_ms,
             },
             OpenKind::CpPut(put) => {
@@ -212,12 +226,22 @@ impl OpenRequestV2 {
     /// Refuses an `argv` that names no command.
     pub fn into_open_kind(self) -> Result<OpenKind, MessageError> {
         Ok(match self {
-            Self::Exec { argv, cwd, env, admin, unprivileged, desktop, timeout_ms } => {
+            Self::Exec { argv, cwd, env, admin, unprivileged, desktop, stdin, timeout_ms } => {
                 let mut argv = argv.into_iter();
                 let command = argv.next().filter(|command| !command.is_empty());
                 let command = command.ok_or(MessageError::Malformed { what: FrameType::Open })?;
                 let (args, env) = (argv.collect(), env.into_iter().collect());
-                OpenKind::Exec(ExecOpen { command, args, cwd, env, admin, unprivileged, desktop, timeout_ms })
+                OpenKind::Exec(ExecOpen {
+                    command,
+                    args,
+                    cwd,
+                    env,
+                    admin,
+                    unprivileged,
+                    desktop,
+                    stdin,
+                    timeout_ms,
+                })
             }
             Self::CpIn { path, mode, size } => OpenKind::CpPut(CpPutOpen { path, size_hint: size, mode }),
             Self::CpOut { path } => OpenKind::CpGet(CpOpen { path }),

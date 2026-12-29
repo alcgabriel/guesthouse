@@ -600,7 +600,7 @@ fn write_patterned_file(path: &Path, size: usize, seed: u8) -> Vec<u8> {
     hasher.finalize().to_vec()
 }
 
-fn wait_for_pid_file(path: &Path) -> u32 {
+pub(super) fn wait_for_pid_file(path: &Path) -> u32 {
     for _ in 0..200 {
         if let Ok(text) = fs::read_to_string(path)
             && let Ok(pid) = text.trim().parse::<u32>()
@@ -612,7 +612,7 @@ fn wait_for_pid_file(path: &Path) -> u32 {
     panic!("pid file {path:?} did not appear");
 }
 
-fn wait_for_pid_exit(pid: u32) {
+pub(super) fn wait_for_pid_exit(pid: u32) {
     let proc_path = PathBuf::from(format!("/proc/{pid}"));
     for _ in 0..200 {
         if !proc_path.exists() {
@@ -677,6 +677,7 @@ fn live_real_broker_interop() {
         },
         wait: None,
         begun: None,
+        stdin_frame_wait: None,
     };
 
     // 1. exec: stdout/stderr split, cwd, env, and exit codes 0, 7, 122, 123 (guest 200).
@@ -688,6 +689,7 @@ fn live_real_broker_interop() {
         admin: false,
         unprivileged: false,
         desktop: false,
+        stdin: false,
         timeout_ms: Some(10_000),
     };
     let res = run_exec(
@@ -725,6 +727,7 @@ fn live_real_broker_interop() {
         admin: false,
         unprivileged: false,
         desktop: false,
+        stdin: false,
         timeout_ms: Some(500),
     };
     let timeout_res = run_exec(
@@ -748,6 +751,7 @@ fn live_real_broker_interop() {
         admin: false,
         unprivileged: false,
         desktop: false,
+        stdin: false,
         timeout_ms: Some(30_000),
     };
     let c_sock = sock.clone();

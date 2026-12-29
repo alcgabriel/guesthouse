@@ -16,6 +16,7 @@ fn exec() -> ExecOpen {
         admin: true,
         unprivileged: false,
         desktop: false,
+        stdin: false,
         timeout_ms: Some(10_000),
     }
 }
@@ -50,16 +51,18 @@ fn a_hello_is_the_json_the_host_reads_and_is_read_back() {
     assert_eq!(HelloV2::decode(&payload), Ok(hello));
     assert_eq!(
         text(payload),
-        r#"{"version":2,"features":["exec","cp_in","cp_out","exec_unprivileged","exec_desktop"],"max_streams":32,"initial_window":262144}"#
+        r#"{"version":2,"features":["exec","cp_in","cp_out","exec_unprivileged","exec_desktop","exec_stdin"],"max_streams":32,"initial_window":262144}"#
     );
     // The features may be left out, and a newer end may say more than this one knows.
     let short = HelloV2::decode(br#" {"version":2,"max_streams":1,"initial_window":65536,"new":[1]}"#);
     let expected =
         HelloV2 { version: 2, features: vec![], max_streams: 1, initial_window: KIB_64, session: None };
     assert_eq!(short, Ok(expected.clone()));
-    for (feature, name) in
-        [(FEATURE_EXEC_UNPRIVILEGED, "exec_unprivileged"), (FEATURE_EXEC_DESKTOP, "exec_desktop")]
-    {
+    for (feature, name) in [
+        (FEATURE_EXEC_UNPRIVILEGED, "exec_unprivileged"),
+        (FEATURE_EXEC_DESKTOP, "exec_desktop"),
+        (FEATURE_EXEC_STDIN, "exec_stdin"),
+    ] {
         assert!(!expected.has(feature) && HelloV2::new(1, KIB_64).has(name));
     }
 }
@@ -113,8 +116,12 @@ fn an_open_is_the_json_the_host_writes() {
             r#"{"op":"exec","argv":["build.exe"],"admin":false,"unprivileged":true}"#,
         ),
         (
-            OpenKind::Exec(ExecOpen { desktop: true, ..bare }),
+            OpenKind::Exec(ExecOpen { desktop: true, ..bare.clone() }),
             r#"{"op":"exec","argv":["build.exe"],"admin":false,"desktop":true}"#,
+        ),
+        (
+            OpenKind::Exec(ExecOpen { stdin: true, ..bare }),
+            r#"{"op":"exec","argv":["build.exe"],"admin":false,"stdin":true}"#,
         ),
         (put(), r#"{"op":"cp_in","path":"/tmp/a","mode":420,"size":4096}"#),
         (OpenKind::CpPut(bare_put), r#"{"op":"cp_in","path":"a"}"#),
@@ -175,12 +182,13 @@ fn debug_shows_no_text_of_an_open() {
         admin: true,
         unprivileged: false,
         desktop: false,
+        stdin: false,
         timeout_ms: Some(5000),
     };
     assert_eq!(
         format!("{exec:?}"),
         "Exec { argv: <3 redacted>, cwd: Some(<redacted>), env: <2 redacted>, admin: true, \
-         unprivileged: false, desktop: false, timeout_ms: Some(5000) }"
+         unprivileged: false, desktop: false, stdin: false, timeout_ms: Some(5000) }"
     );
     let cp_in = OpenRequestV2::CpIn { path: secret(), mode: Some(8), size: Some(5) };
     assert_eq!(format!("{cp_in:?}"), "CpIn { path: <redacted>, mode: Some(8), size: Some(5) }");

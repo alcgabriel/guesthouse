@@ -448,12 +448,13 @@ impl Asking<'_> {
             admin: false,
             unprivileged: false,
             desktop: false,
+            stdin: false,
             timeout_ms: None,
         };
         let control = self.control.clone();
         let started = Child::start(&open, self.account, environment, self.group, control, self.time_up);
         // Its errors aren't read, as the exit code says enough.
-        let (child, mut stdout, _stderr) = started?;
+        let (child, _stdin, mut stdout, _stderr) = started?;
         let said = self.listen(&child, &mut stdout);
         let first = child.first_process();
         if said.is_err() || self.group.has_leftovers(first) {

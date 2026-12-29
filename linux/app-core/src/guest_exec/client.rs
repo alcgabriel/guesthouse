@@ -11,7 +11,8 @@ use crate::guest_exec::connect::{
     AGENT_BACK_WITHIN, GuestConnector, GuestPathStyle, GuestStream, Patience, WireMode, ask_until_there,
 };
 use crate::guest_exec::live::{LiveOutput, LiveWriter, NotWritten};
-use crate::guest_exec::promise::{Promises, ask_broker, knows_no_desktop};
+use crate::guest_exec::promise::{NO_STDIN_SOCKET, Promises, ask_broker, knows_no_desktop, no_stdin_socket};
+use crate::guest_exec::stdin::{StdinPump, StdinSource};
 use crate::guest_exec::v2_client::{encode_open_for_mode, run_exec_v2};
 use crate::random::random_bytes;
 use guesthouse_guest_exec::frame::encode_hello;
@@ -66,6 +67,8 @@ pub struct ExecOptions {
     pub wait: Option<Duration>,
     /// When the command was asked for, which its time counts from. Without it that is when the client gets it.
     pub begun: Option<Instant>,
+    /// Override for the remainder of a stdin `DATA` frame when cancelling over `agent.sock`.
+    pub(crate) stdin_frame_wait: Option<Duration>,
 }
 
 /// Where the command's output goes.
@@ -83,10 +86,27 @@ pub enum Output {
 /// that is none of it.
 pub fn run_exec(
     connector: &dyn GuestConnector,
-    mut command: ExecOpen,
+    command: ExecOpen,
     output: Output,
     options: &ExecOptions,
 ) -> ExecResult {
+    run_exec_with_stdin(connector, command, StdinSource::None, output, options)
+}
+
+/// Same as [`run_exec`], optionally streaming standard input to the guest command over `agent.sock` v2.
+pub fn run_exec_with_stdin(
+    connector: &dyn GuestConnector,
+    mut command: ExecOpen,
+    mut stdin: StdinSource,
+    output: Output,
+    options: &ExecOptions,
+) -> ExecResult {
+    match stdin {
+        StdinSource::None if command.stdin => stdin = StdinSource::Bytes(Arc::from([])),
+        StdinSource::None => {}
+        StdinSource::Bytes(_) | StdinSource::Fd(_) | StdinSource::Stream(_) => command.stdin = true,
+    }
+    let mut stdin_pump = StdinPump::new(stdin);
     // Every command has it there, whatever the agent knows of the field.
     command.desktop &= connector.path_style() != GuestPathStyle::Windows;
     let (promises, unprivileged) = (Promises::of(&command), command.unprivileged);
@@ -98,7 +118,15 @@ pub fn run_exec(
     };
     let patience =
         Patience::of(options.wait, time.left().map_or(AGENT_BACK_WITHIN, |left| left.min(AGENT_BACK_WITHIN)));
+    let mut attempt = 0usize;
     let mut result = ask_until_there(connector, &options.cancel, patience, || {
+        if attempt > 0 && !stdin_pump.rewind_for_retry() {
+            return ExecResult::failed(
+                ExecError::ConnectionLost,
+                "The connection was lost after standard input began streaming, so the command cannot be retried without losing input.",
+            );
+        }
+        attempt += 1;
         let initial_mode = connector.wire_mode();
         // Before anything is sent, so a command that is too long never bothers the guest.
         if let Err(error) = encode_open_for_mode(initial_mode, &whole) {
@@ -108,7 +136,13 @@ pub fn run_exec(
             Ok(this_try) => this_try,
             Err(result) => return result,
         };
-        let connected = if unprivileged { connector.connect_unprivileged() } else { connector.connect() };
+        let connected = if unprivileged {
+            connector.connect_unprivileged()
+        } else if promises.stdin {
+            connector.connect_v2(NO_STDIN_SOCKET)
+        } else {
+            connector.connect()
+        };
         let mut stream = match connected {
             Ok(stream) => stream,
             Err(error) => return this_try.end(ExecResult::failed(error.error, error.message)),
@@ -123,13 +157,16 @@ pub fn run_exec(
         }
         let result = match wire_mode {
             WireMode::V1Direct if promises.desktop && !connector.knows_desktop() => knows_no_desktop(),
+            WireMode::V1Direct if promises.stdin => no_stdin_socket(),
             WireMode::V1Direct => Client::new(&mut *stream, &mut sink, options).run(&mut this_try),
             WireMode::V2Broker => {
                 // The word of an agent before this one is worth nothing.
                 let promised =
                     if promises.is_any() { ask_broker(&mut *stream, promises, options) } else { Ok(()) };
                 match promised.and_then(|()| this_try.open()) {
-                    Ok((open, timeout)) => run_exec_v2(&mut *stream, &open, timeout, &mut sink, options),
+                    Ok((open, timeout)) => {
+                        run_exec_v2(&mut *stream, &open, timeout, &mut stdin_pump, &mut sink, options)
+                    }
                     Err(result) => result,
                 }
             }
@@ -138,6 +175,13 @@ pub fn run_exec(
         let _ = stream.shutdown_both();
         this_try.end(result)
     });
+    // If `--wait` expired while only a v1 transport ever appeared, report the documented refusal.
+    if promises.stdin
+        && result.error() == Some(ExecError::AgentUnreachable)
+        && result.message.as_deref() == Some(NO_STDIN_SOCKET)
+    {
+        result = no_stdin_socket();
+    }
     // Its last try may have ended right before the clock.
     if result.error() == Some(ExecError::AgentUnreachable) && time.left().is_some_and(|left| left.is_zero()) {
         result = up_before_start();
@@ -186,6 +230,35 @@ impl Sink {
                 if is_stderr { stderr } else { stdout }.push(&bytes);
                 Ok(())
             }
+        }
+    }
+
+    pub(crate) fn start_write(
+        &mut self,
+        is_stderr: bool,
+        bytes: Vec<u8>,
+        until: Option<Instant>,
+    ) -> Result<(), NotWritten> {
+        match self {
+            Self::Live(output) => output.start_write(is_stderr, bytes, until),
+            Self::Kept { stdout, stderr } => {
+                if is_stderr { stderr } else { stdout }.push(&bytes);
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn is_writing(&self) -> bool {
+        match self {
+            Self::Live(output) => output.is_writing(),
+            Self::Kept { .. } => false,
+        }
+    }
+
+    pub(crate) fn poll_written(&mut self) -> Option<Result<(), NotWritten>> {
+        match self {
+            Self::Live(output) => output.poll_written(),
+            Self::Kept { .. } => None,
         }
     }
 }

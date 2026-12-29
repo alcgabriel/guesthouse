@@ -8,7 +8,7 @@ use crate::context::Context;
 use crate::guest_exec::connect::{
     ConnectError, GuestConnector, GuestPathStyle, GuestStream, WireMode, is_worth_the_wait,
 };
-use crate::guest_exec::ended_since;
+use crate::guest_exec::{ended_since, not_running_message};
 use crate::machine::{Kind, Machine};
 use crate::process_stat::Seen;
 use crate::tasks::{State, status_looking};
@@ -78,6 +78,26 @@ impl GuestConnector for AwaitedConnector<'_> {
             ExecError::PermissionDenied => ConnectError { error: ExecError::AgentUnreachable, ..refused },
             _ => refused,
         })
+    }
+
+    /// Before `agent.sock` appears on a starting machine, `way` can temporarily be a v1 fallback.
+    /// Translate that into a retryable [`ExecError::AgentUnreachable`] while waiting, while still
+    /// refusing stopped machines, dead sockets, or machines that can never have an agent at once.
+    fn connect_v2(&self, refusal: &'static str) -> Stream {
+        let state = self.state().ok_or_else(|| ended_since(&self.machine.name))?;
+        if self.way().wire_mode() != WireMode::V2Broker {
+            if self.can_have_agent() && matches!(state, State::Starting | State::Running) {
+                return Err(ConnectError { error: ExecError::AgentUnreachable, message: refusal.into() });
+            }
+            if state != State::Running {
+                return Err(ConnectError {
+                    error: ExecError::VmNotRunning,
+                    message: not_running_message(&self.machine.name, state),
+                });
+            }
+            return Err(ConnectError { error: ExecError::StartFailed, message: refusal.into() });
+        }
+        self.around(|| self.way().connect_v2(refusal))
     }
 
     fn path_style(&self) -> GuestPathStyle {

@@ -2,13 +2,22 @@
 //! as a VM's does.
 
 use super::tests::{A_WHILE, GAVE_WAY, Scratch, exec, send, start_program};
-use crate::sys::{self, tests::Device};
-use crate::test_host::PATIENCE;
+use crate::cgroup::tests::{Pretend, can_make_groups};
+use crate::exec::Runner;
+use crate::sys::{self, Asked, tests::Device};
+use crate::test_host::{PATIENCE, exec_open};
 use crate::test_host_v2::HostV2;
+use crate::wire::Protocol;
 use guesthouse_agent_broker::{Broker, BrokerConfig};
 use guesthouse_guest_exec::start::HELLO_WITHIN;
-use guesthouse_guest_exec::v2::decode_exec_result_v2;
-use guesthouse_guest_exec::{CreditPayload, ExecError, ExecResultPayload, Frame, FrameType, encode_frame};
+use guesthouse_guest_exec::v2::{
+    CLIENT_STREAM_ID, DEFAULT_INITIAL_WINDOW, FEATURE_EXEC_STDIN, HelloV2, V2FrameDecoder,
+    decode_exec_result_v2, encode_open_v2,
+};
+use guesthouse_guest_exec::{
+    CreditPayload, ExecError, ExecOpen, ExecResultPayload, Frame, FrameType, MAX_PAYLOAD_LEN, OpenKind,
+    encode_frame,
+};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
@@ -361,4 +370,167 @@ fn what_an_agent_that_ends_never_read_was_not_started_and_is_safe_to_ask_again()
         assert_eq!(client.finish(), (Vec::new(), Some(ExecError::AgentUnreachable)));
     }
     assert_eq!(running.finish().1, Some(ExecError::ConnectionLost));
+}
+
+/// Real `Broker` + real `guesthouse-exec-agent` (`port::serve` + `Runner`) streaming binary stdin
+/// larger than the initial window alongside concurrent stdout/stderr output.
+#[test]
+fn broker_and_real_agent_stream_binary_stdin_over_window_with_parallel_output() {
+    let pc = Pc::new();
+    let asked = Asked::new().unwrap();
+    let agent_asked = asked.clone();
+    let port = pc.port.clone();
+    let pretend = (!can_make_groups()).then(|| Pretend::new(false));
+    let group = pretend.as_ref().map(Pretend::opener);
+    let runner = Runner::new(None, (sys::effective_uid() == 0).then(|| "daemon".to_owned()));
+    let agent = thread::spawn(move || {
+        super::serve(&port, Protocol::V2, 4, &agent_asked, move |ticket, open| match (&group, &open) {
+            (None, open) => runner.serve_any(ticket, open),
+            (Some(group), OpenKind::Exec(open)) => {
+                runner.serve_in(Ok(group()), ticket, open, Instant::now());
+            }
+            (Some(group), open) => crate::copy::serve(&runner, Ok(group()), ticket, open),
+        })
+    });
+    pc.wait_for_session(1);
+
+    // Connect a real client to the broker's socket and negotiate HELLO first to check `exec_stdin`.
+    let mut client = UnixStream::connect(pc.clients()).unwrap();
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    client.set_write_timeout(Some(PATIENCE)).unwrap();
+    let client_hello = HelloV2::new(1, DEFAULT_INITIAL_WINDOW).encode().unwrap();
+    client.write_all(&encode_frame(FrameType::Hello, 0, &client_hello).unwrap()).unwrap();
+
+    let mut decoder = V2FrameDecoder::new();
+    let mut buf = vec![0u8; MAX_PAYLOAD_LEN];
+    let mut pending = Vec::new();
+    let mut next_frame = |stream: &mut UnixStream| -> Frame {
+        loop {
+            let mut slice = &pending[..];
+            let frame = decoder.next_frame(&mut slice).unwrap();
+            let consumed = pending.len() - slice.len();
+            pending.drain(..consumed);
+            if let Some(frame) = frame {
+                return frame;
+            }
+            let read = stream.read(&mut buf).unwrap();
+            assert!(read > 0, "broker closed client socket early");
+            pending.extend_from_slice(&buf[..read]);
+        }
+    };
+
+    let reply = next_frame(&mut client);
+    assert_eq!((reply.kind, reply.stream_id), (FrameType::Hello, 0));
+    let negotiated = HelloV2::decode(&reply.payload).unwrap();
+    assert!(negotiated.has(FEATURE_EXEC_STDIN), "broker did not advertise {FEATURE_EXEC_STDIN}");
+
+    // Payload > DEFAULT_INITIAL_WINDOW (256 KiB) containing NULs and every byte 0x00..=0xFF.
+    let total_len = DEFAULT_INITIAL_WINDOW as usize * 2 + 37;
+    let mut payload = Vec::with_capacity(total_len);
+    payload.extend_from_slice(&[0u8, 0, 0x03, 0x04, 0xFF, 0]);
+    payload.extend(0u8..=255);
+    let mut state = 0xD1B5_4A32_D192_ED03_u64;
+    while payload.len() < total_len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        payload.push(state as u8);
+    }
+    payload.truncate(total_len);
+
+    let open = OpenKind::Exec(ExecOpen {
+        stdin: true,
+        ..exec_open("sh", &["-c", "head -c 300000 /dev/zero </dev/null >&2 & cat; wait"])
+    });
+    let open_frame =
+        encode_frame(FrameType::Open, CLIENT_STREAM_ID, &encode_open_v2(&open).unwrap()).unwrap();
+    client.write_all(&open_frame).unwrap();
+
+    let mut writer = client.try_clone().unwrap();
+    let (stdout, stderr, result) = thread::scope(|scope| {
+        let send_payload = &payload;
+        let sender = scope.spawn(move || {
+            // Mix full MAX_PAYLOAD_LEN chunks and small odd chunks, then send 0-byte DATA EOF.
+            let mut offset = 0;
+            let mut toggle = false;
+            while offset < send_payload.len() {
+                let want = if toggle { MAX_PAYLOAD_LEN } else { 7_919 };
+                toggle = !toggle;
+                let end = (offset + want).min(send_payload.len());
+                let frame =
+                    encode_frame(FrameType::Data, CLIENT_STREAM_ID, &send_payload[offset..end]).unwrap();
+                writer.write_all(&frame).unwrap();
+                offset = end;
+            }
+            let eof = encode_frame(FrameType::Data, CLIENT_STREAM_ID, &[]).unwrap();
+            writer.write_all(&eof).unwrap();
+        });
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let result = loop {
+            let frame = next_frame(&mut client);
+            assert_eq!(frame.stream_id, CLIENT_STREAM_ID);
+            match frame.kind {
+                FrameType::Stdout => stdout.extend_from_slice(&frame.payload),
+                FrameType::Stderr => stderr.extend_from_slice(&frame.payload),
+                FrameType::Result => break decode_exec_result_v2(&frame.payload).unwrap().payload,
+                other => panic!("unexpected frame from broker: {other:?}"),
+            }
+        };
+        sender.join().unwrap();
+        (stdout, stderr, result)
+    });
+
+    assert_eq!((result.exit_code, result.error), (Some(0), None));
+    assert!(stdout == payload, "binary stdin/stdout mismatch over broker");
+    assert_eq!(stderr.len(), 300_000);
+    assert!(stderr.iter().all(|byte| *byte == 0));
+
+    // A running stdin stream ends with ConnectionLost when the agent leaves, so it is never retried.
+    let mut active = UnixStream::connect(pc.clients()).unwrap();
+    active.set_read_timeout(Some(PATIENCE)).unwrap();
+    active.set_write_timeout(Some(PATIENCE)).unwrap();
+    let stay_open =
+        OpenKind::Exec(ExecOpen { stdin: true, ..exec_open("sh", &["-c", "printf ready; exec cat"]) });
+    active
+        .write_all(
+            &encode_frame(FrameType::Open, CLIENT_STREAM_ID, &encode_open_v2(&stay_open).unwrap()).unwrap(),
+        )
+        .unwrap();
+    active.write_all(&encode_frame(FrameType::Data, CLIENT_STREAM_ID, b"partial").unwrap()).unwrap();
+    let mut active_dec = V2FrameDecoder::new();
+    let mut active_pending = Vec::new();
+    let mut active_out = Vec::new();
+    while !active_out.starts_with(b"ready") {
+        let read = active.read(&mut buf).unwrap();
+        assert!(read > 0);
+        active_pending.extend_from_slice(&buf[..read]);
+        let mut slice = &active_pending[..];
+        while let Some(frame) = active_dec.next_frame(&mut slice).unwrap() {
+            if frame.kind == FrameType::Stdout {
+                active_out.extend_from_slice(&frame.payload);
+            }
+        }
+        let consumed = active_pending.len() - slice.len();
+        active_pending.drain(..consumed);
+    }
+    asked.stop.raise();
+    let active_res = loop {
+        let mut slice = &active_pending[..];
+        if let Some(frame) = active_dec.next_frame(&mut slice).unwrap() {
+            let consumed = active_pending.len() - slice.len();
+            active_pending.drain(..consumed);
+            if frame.kind == FrameType::Result {
+                break decode_exec_result_v2(&frame.payload).unwrap().payload;
+            }
+            continue;
+        }
+        let read = active.read(&mut buf).unwrap();
+        assert!(read > 0, "expected ConnectionLost RESULT on agent farewell");
+        active_pending.extend_from_slice(&buf[..read]);
+    };
+    assert_eq!(active_res.error, Some(ExecError::ConnectionLost), "{active_res:?}");
+
+    agent.join().unwrap().unwrap();
 }
