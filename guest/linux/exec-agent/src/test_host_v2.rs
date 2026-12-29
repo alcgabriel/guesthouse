@@ -31,6 +31,8 @@ pub struct Stream {
     pub is_whole: bool,
     /// The RESULT, as it came.
     pub result: Option<Vec<u8>>,
+    /// Total credit granted by the agent for DATA sent to this stream.
+    pub credit_received: usize,
     /// What of a file is to go to the agent, and how much of it went.
     input: Option<(Vec<u8>, usize)>,
     may_send: usize,
@@ -110,6 +112,13 @@ impl HostV2 {
         self.write(&encode_frame(kind, stream_id, payload).unwrap());
     }
 
+    /// Sends one DATA frame and accounts for its bytes against this stream's send window.
+    pub fn send_data(&mut self, stream_id: u32, payload: &[u8]) {
+        let stream = self.streams.get_mut(&stream_id).expect("a stream that never was");
+        stream.may_send = stream.may_send.checked_sub(payload.len()).expect("more data than credit");
+        self.send(FrameType::Data, stream_id, payload);
+    }
+
     pub fn open(&mut self, stream_id: u32, open: &OpenKind) {
         let books = Stream { may_send: self.window, may_come: self.window, ..Default::default() };
         self.streams.insert(stream_id, books);
@@ -174,10 +183,15 @@ impl HostV2 {
         assert!(stream.result.is_none(), "a frame after the RESULT");
         match kind {
             FrameType::Credit => {
-                stream.may_send += CreditPayload::decode(&payload).unwrap().0 as usize;
+                let granted = CreditPayload::decode(&payload).unwrap().0 as usize;
+                stream.may_send += granted;
+                stream.credit_received += granted;
                 assert!(stream.may_send <= self.window, "more credit than was used");
             }
-            FrameType::Result => stream.result = Some(payload),
+            FrameType::Result => {
+                stream.result = Some(payload);
+                stream.input = None;
+            }
             FrameType::Data if payload.is_empty() => stream.is_whole = true,
             _ => {
                 let length = payload.len();

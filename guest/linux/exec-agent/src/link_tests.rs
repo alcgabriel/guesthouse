@@ -1,6 +1,6 @@
 use super::*;
 use guesthouse_guest_exec::v2::{DEFAULT_INITIAL_WINDOW, HelloV2, encode_open_v2};
-use guesthouse_guest_exec::{ExecResultPayload, Hello, encode_open};
+use guesthouse_guest_exec::{CpOpen, CpPutOpen, ExecOpen, ExecResultPayload, Hello, encode_open};
 
 const PLACES: u32 = 4;
 /// How long after its CANCEL a stream's frames are still sent in version 2.
@@ -335,4 +335,40 @@ fn an_agent_that_ends_refuses_no_number_that_it_may_have() {
     assert_eq!(last_word(&[1, u32::MAX - 2]), [u32::MAX - 1, u32::MAX]);
     assert!(last_word(&[1, u32::MAX]).is_empty());
     assert!(last_word(&[u32::MAX, 1]).is_empty());
+}
+
+fn open_kind(link: &Arc<Link>, stream_id: u32, open: &OpenKind) -> Ticket {
+    let payload = match link.protocol() {
+        Protocol::V1 => encode_open(open),
+        Protocol::V2 => encode_open_v2(open),
+    };
+    let frame = Frame { kind: FrameType::Open, stream_id, payload: payload.unwrap() };
+    link.receive(frame).unwrap().unwrap().0
+}
+
+#[test]
+fn data_reaches_copies_in_and_commands_with_stdin_only() {
+    for protocol in [Protocol::V1, Protocol::V2] {
+        let link = link_of(protocol);
+        let cases = [
+            (1, OpenKind::Exec(ExecOpen { stdin: true, ..crate::test_host::exec_open("cat", &[]) }), true),
+            (2, OpenKind::Exec(crate::test_host::exec_open("cat", &[])), false),
+            (3, OpenKind::CpPut(CpPutOpen { path: "/tmp/in".to_owned(), size_hint: None, mode: None }), true),
+            (4, OpenKind::CpGet(CpOpen { path: "/tmp/out".to_owned() }), false),
+        ];
+        for (stream_id, kind, expects_input) in cases {
+            let ticket = open_kind(&link, stream_id, &kind);
+            for payload in [b"abc\0def".to_vec(), Vec::new()] {
+                let frame = Frame { kind: FrameType::Data, stream_id, payload };
+                assert!(link.receive(frame).unwrap().is_none());
+            }
+            let input = ticket.control().take_input();
+            if expects_input {
+                assert_eq!((input.bytes.as_slice(), input.is_whole), (&b"abc\0def"[..], true));
+            } else {
+                assert_eq!((input.bytes.as_slice(), input.is_whole), (&b""[..], false));
+            }
+            ticket.finish(&done());
+        }
+    }
 }

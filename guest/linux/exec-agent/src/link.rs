@@ -12,8 +12,9 @@
 //! - The streams that have any by their places. A stream keeps its own until its RESULT is written, and
 //!   not only until the command is over, so nothing waits here for a stream without a place.
 //! - What is refused, as it never has a place, by [`MOST_ANSWERS_QUEUED`].
-//! - A copy's bytes from the host by the credit it was given for them, which only comes back once they
-//!   are written. So the CREDITs that wait are few too: the host has to use one up before the next.
+//! - A copy's or command's input bytes from the host by the credit it was given for them, which only comes
+//!   back once they are written. So the CREDITs that wait are few too: the host has to use one up before the
+//!   next.
 //!
 //! No thread waits for the host to read, so a CANCEL and the connection's end always get through.
 //!
@@ -75,19 +76,19 @@ impl Stop {
     }
 }
 
-/// What came from the host for a copy and wasn't taken yet.
+/// What came from the host for a copy or a command's standard input and wasn't taken yet.
 #[derive(Debug, Default)]
 pub struct Input {
     /// Never more than there was credit for.
     pub bytes: Vec<u8>,
-    /// The file ends with these bytes. It is only said once.
+    /// The input ends with these bytes. It is only said once.
     pub is_whole: bool,
 }
 
 #[derive(Default)]
 struct Arriving {
     input: Input,
-    /// The file's end was here.
+    /// The input's end was here.
     is_over: bool,
 }
 
@@ -110,7 +111,12 @@ impl Control {
         std::mem::take(&mut self.arriving.lock().unwrap_or_else(PoisonError::into_inner).input)
     }
 
-    /// What a host says after its file's end belongs to nothing.
+    /// Whether the host already sent the empty DATA frame that marks the end of input.
+    pub fn is_input_over(&self) -> bool {
+        self.arriving.lock().unwrap_or_else(PoisonError::into_inner).is_over
+    }
+
+    /// What a host says after its input's end belongs to nothing.
     fn give(&self, bytes: &[u8]) {
         let mut arriving = self.arriving.lock().unwrap_or_else(PoisonError::into_inner);
         if !arriving.is_over {
@@ -157,7 +163,9 @@ enum Phase {
 /// What a stream is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Job {
-    Exec,
+    Exec {
+        stdin: bool,
+    },
     /// A copy out of the guest.
     Get,
     /// A copy into it.
@@ -167,15 +175,19 @@ enum Job {
 impl Job {
     fn of(open: &OpenKind) -> Self {
         match open {
-            OpenKind::Exec(_) => Self::Exec,
+            OpenKind::Exec(open) => Self::Exec { stdin: open.stdin },
             OpenKind::CpGet(_) => Self::Get,
             OpenKind::CpPut(_) => Self::Put,
         }
     }
 
+    fn takes_input(self) -> bool {
+        matches!(self, Self::Exec { stdin: true } | Self::Put)
+    }
+
     fn failed(self, error: ExecError, why: &str) -> ResultPayload {
         match self {
-            Self::Exec => ResultPayload::failed_exec(error, why),
+            Self::Exec { .. } => ResultPayload::failed_exec(error, why),
             Self::Get | Self::Put => {
                 let (error, message) = (Some(error), Some(why.to_owned()));
                 ResultPayload::Cp(CpResultPayload { error, message, ..Default::default() })
@@ -449,9 +461,9 @@ impl Link {
                 }
             }
             Event::Data { stream_id, bytes } => {
-                // A command has no input in this version, and neither has a copy out of the guest. What
-                // comes for one gets no new credit, so it ends by itself.
-                if let Some(work) = state.work.get(&stream_id).filter(|work| work.job == Job::Put) {
+                // Only a copy into the guest and a command with `stdin` take DATA. What comes for
+                // another gets no new credit, so it ends by itself.
+                if let Some(work) = state.work.get(&stream_id).filter(|work| work.job.takes_input()) {
                     work.control.give(&bytes);
                 }
             }
@@ -715,7 +727,12 @@ impl Ticket {
         let credit = encode_frame(FrameType::Credit, self.stream_id, &CreditPayload(bytes).encode())
             .expect("a CREDIT is four bytes");
         let mut state = self.link.state();
-        if state.work_of(self.stream_id, self.number).is_none() {
+        let Some(work) = state.work_of(self.stream_id, self.number) else {
+            return;
+        };
+        // Checked under `link.state()`, which serializes `Link::receive` setting `is_over`, so no
+        // credit goes out after a concurrent EOF frame arrived for this stream.
+        if work.control.is_input_over() {
             return;
         }
         // Otherwise the session is over, and so will this work be.

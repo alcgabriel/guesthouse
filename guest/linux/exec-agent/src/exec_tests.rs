@@ -3,6 +3,7 @@
 use super::*;
 use crate::cgroup::tests::{Pretend, can_make_groups};
 use crate::test_host::{Host, exec_open};
+use crate::test_host_v2::HostV2;
 use guesthouse_guest_exec::{ClientEvent, INITIAL_CREDIT, OpenKind};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
@@ -478,5 +479,333 @@ fn a_root_agent_runs_nothing_for_a_user_with_roots_number() {
         let (said, result) = host.finish_exec(stream_id);
         assert_eq!((result.exit_code, result.error), (None, Some(error)));
         assert!(said.stdout.is_empty());
+    }
+}
+
+/// The smallest legal V2 window: forces frequent DATA/CREDIT roundtrips.
+const SMALL_WINDOW: u32 = 65_536;
+
+/// V2 host backed by real cgroups where available, or a pretend cgroup otherwise, so stdin tests run everywhere.
+fn host_v2(window: u32) -> (HostV2, Option<Pretend>) {
+    let (runner, pretend) = (runner(), (!can_make_groups()).then(|| Pretend::new(false)));
+    let group = pretend.as_ref().map(Pretend::opener);
+    let mut host = HostV2::with_agent(4, move |ticket, open| match (&group, &open) {
+        (None, open) => runner.serve_any(ticket, open),
+        (Some(group), OpenKind::Exec(open)) => {
+            runner.serve_in(Ok(group()), ticket, open, Instant::now());
+        }
+        (Some(group), open) => copy::serve(&runner, Ok(group()), ticket, open),
+    })
+    .0;
+    assert_eq!(host.connect(32, window).initial_window, window);
+    (host, pretend)
+}
+
+fn exec_stdin(command: &str, args: &[&str]) -> OpenKind {
+    OpenKind::Exec(ExecOpen { stdin: true, ..exec_open(command, args) })
+}
+
+/// Binary payload with all 0x00..=0xFF values, explicit NUL and control runs, and non-repeating tail.
+fn binary_bytes(length: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(length);
+    let special = [0u8, 0, 0, b'\r', b'\n', 0x03, 0x04, 0x1A, 0x7F, 0x80, 0xFE, 0xFF, 0];
+    out.extend_from_slice(&special);
+    out.extend(0u8..=255);
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    while out.len() < length {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.push(state as u8);
+    }
+    out.truncate(length);
+    out
+}
+
+#[test]
+fn stdin_false_gives_immediate_eof_and_neither_mode_leaks_extra_fds() {
+    let (mut host, _group) = host_v2(SMALL_WINDOW);
+    let script = "cat; ls /proc/self/fd";
+    // With stdin: false, cat gets immediate EOF, DATA is ignored without credit, and only fds 0..=3 exist.
+    host.open(1, &OpenKind::Exec(exec_open("sh", &["-c", script])));
+    host.send_data(1, b"ignored");
+    host.send_data(1, &[]);
+    let said = host.finish(1);
+    assert_eq!(said.exec_result().exit_code, Some(0));
+    assert_eq!(said.stdout, b"0\n1\n2\n3\n");
+    assert_eq!(said.credit_received, 0);
+
+    // With stdin: true, stdin_write is CLOEXEC so the child also only sees fds 0..=3.
+    host.open_with_file(2, &exec_stdin("sh", &["-c", script]), b"hi\n".to_vec());
+    let said = host.finish(2);
+    assert_eq!(said.exec_result().exit_code, Some(0));
+    assert_eq!(said.stdout, b"hi\n0\n1\n2\n3\n");
+}
+
+#[test]
+fn stdin_binary_roundtrip_preserves_nul_and_all_byte_values() {
+    let (mut host, _group) = host_v2(SMALL_WINDOW);
+    let payload = binary_bytes(4096 + 137);
+    host.open_with_file(1, &exec_stdin("cat", &[]), payload.clone());
+    let said = host.finish(1);
+    assert_eq!((said.exec_result().exit_code, said.exec_result().error), (Some(0), None));
+    assert!(said.stderr.is_empty());
+    assert_eq!(said.stdout, payload);
+
+    host.open_with_file(2, &exec_stdin("wc", &["-c"]), payload.clone());
+    let said = host.finish(2);
+    assert_eq!(said.exec_result().exit_code, Some(0));
+    assert_eq!(String::from_utf8(said.stdout).unwrap().trim(), payload.len().to_string());
+
+    // Also verify V1 wire protocol carries binary stdin.
+    let group = Pretend::new(false);
+    let mut host_v1 = host_in(&group, |_| {});
+    let stream_id = host_v1.open(&exec_stdin("cat", &[]));
+    host_v1.send_data(stream_id, &payload);
+    host_v1.send(FrameType::Data, stream_id, &[]);
+    let (said_v1, result_v1) = host_v1.finish_exec(stream_id);
+    assert_eq!((result_v1.exit_code, result_v1.error), (Some(0), None));
+    assert_eq!(said_v1.stdout, payload);
+}
+
+#[test]
+fn stdin_large_stream_over_small_window_uses_credit_flow_control() {
+    let (mut host, _group) = host_v2(SMALL_WINDOW);
+    let payload = binary_bytes(1024 * 1024 + 137);
+    host.open_with_file(1, &exec_stdin("cat", &[]), payload.clone());
+    let said = host.finish(1);
+    assert_eq!((said.exec_result().exit_code, said.exec_result().error), (Some(0), None));
+    assert!(said.stderr.is_empty());
+    assert!(said.stdout == payload, "binary mismatch over 1 MiB roundtrip");
+    assert!(said.credit_received > 0);
+
+    // Slow reader: backpressure holds back credit until the child drains the pipe, then completes cleanly.
+    let half_mib = binary_bytes(512 * 1024 + 29);
+    host.open_with_file(2, &exec_stdin("sh", &["-c", "sleep 0.1; wc -c"]), half_mib.clone());
+    let said = host.finish(2);
+    assert_eq!((said.exec_result().exit_code, said.exec_result().error), (Some(0), None));
+    assert_eq!(String::from_utf8(said.stdout).unwrap().trim(), half_mib.len().to_string());
+    assert!(said.credit_received > 0);
+}
+
+#[test]
+fn stdin_buffer_compacts_within_window_and_drops_on_broken_pipe() {
+    use crate::link::{Broken, Link};
+    use crate::wire::Protocol;
+    use guesthouse_guest_exec::Frame;
+    use guesthouse_guest_exec::SessionError;
+    use guesthouse_guest_exec::v2::{HelloV2, encode_open_v2};
+
+    let link = Link::new(Protocol::V2, 2).unwrap();
+    let hello = HelloV2::new(2, SMALL_WINDOW).encode().unwrap();
+    link.receive(Frame { kind: FrameType::Hello, stream_id: 0, payload: hello }).unwrap();
+    let open_payload = encode_open_v2(&exec_stdin("cat", &[])).unwrap();
+    let (ticket, _) =
+        link.receive(Frame { kind: FrameType::Open, stream_id: 1, payload: open_payload }).unwrap().unwrap();
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    sys::set_nonblocking(writer.as_fd()).unwrap();
+    let mut stdin = Stdin::new(writer, ticket.window());
+
+    // Fill the kernel pipe so the next chunk stays buffered in `stdin.buffer`.
+    let mut sent = Vec::new();
+    let mut read_back = Vec::new();
+    for round in 0u8..4 {
+        let chunk = vec![round; SMALL_WINDOW as usize];
+        link.receive(Frame { kind: FrameType::Data, stream_id: 1, payload: chunk.clone() }).unwrap();
+        sent.extend_from_slice(&chunk);
+        assert!(stdin.pump(&ticket));
+        assert!(stdin.buffer.len() <= SMALL_WINDOW as usize);
+        if stdin.has_pending() {
+            break;
+        }
+    }
+    assert!(stdin.has_pending(), "kernel pipe never filled");
+
+    // Repeatedly read small slices and feed equal slices back: compaction must keep buffer <= window.
+    let mut scratch = vec![0u8; 4096];
+    for step in 0u8..32 {
+        let n = reader.read(&mut scratch).unwrap();
+        read_back.extend_from_slice(&scratch[..n]);
+        assert!(stdin.pump(&ticket));
+        assert!(stdin.buffer.len() <= SMALL_WINDOW as usize);
+        let more = vec![0x80 | step; n];
+        link.receive(Frame { kind: FrameType::Data, stream_id: 1, payload: more.clone() }).unwrap();
+        sent.extend_from_slice(&more);
+        assert!(stdin.pump(&ticket));
+        assert!(stdin.buffer.len() <= SMALL_WINDOW as usize);
+    }
+
+    // Drain everything buffered so far and verify exact byte ordering across compactions.
+    while stdin.has_pending() {
+        let n = reader.read(&mut scratch).unwrap();
+        read_back.extend_from_slice(&scratch[..n]);
+        assert!(stdin.pump(&ticket));
+        assert!(stdin.buffer.len() <= SMALL_WINDOW as usize);
+    }
+    assert!(stdin.buffer.is_empty());
+    while read_back.len() < sent.len() {
+        let n = reader.read(&mut scratch).unwrap();
+        read_back.extend_from_slice(&scratch[..n]);
+    }
+    assert_eq!(read_back, sent);
+
+    // Close the read end to trigger BrokenPipe: pump returns false and grants no credit.
+    drop(reader);
+    link.receive(Frame { kind: FrameType::Data, stream_id: 1, payload: vec![0xCD; SMALL_WINDOW as usize] })
+        .unwrap();
+    assert!(!stdin.pump(&ticket));
+    // Sending another byte must exceed the exhausted window because BrokenPipe granted zero credit.
+    let over = link.receive(Frame { kind: FrameType::Data, stream_id: 1, payload: vec![1] });
+    assert!(matches!(over, Err(Broken::Session(SessionError::Credit { stream_id: 1, .. }))));
+
+    ticket.finish(&ResultPayload::Exec(ExecResultPayload { exit_code: Some(0), ..Default::default() }));
+}
+
+#[test]
+fn stdin_stdout_stderr_run_full_duplex_without_deadlock() {
+    let (mut host, _group) = host_v2(SMALL_WINDOW);
+    // Simultaneous stdin (> window), stdout (> window), and stderr (> window).
+    let payload = binary_bytes(512 * 1024 + 19);
+    let script = "head -c 300000 /dev/zero </dev/null >&2 & cat; wait";
+    host.open_with_file(1, &exec_stdin("sh", &["-c", script]), payload.clone());
+    let said = host.finish(1);
+    assert_eq!((said.exec_result().exit_code, said.exec_result().error), (Some(0), None));
+    assert!(said.stdout == payload);
+    assert_eq!(said.stderr.len(), 300_000);
+    assert!(said.stderr.iter().all(|byte| *byte == 0));
+
+    // Child emits > window on both stdout and stderr BEFORE reading stdin while stdin window is full.
+    let second = binary_bytes(256 * 1024 + 13);
+    let script = "head -c 200000 /dev/zero </dev/null; head -c 200000 /dev/zero </dev/null >&2; cat";
+    host.open_with_file(2, &exec_stdin("sh", &["-c", script]), second.clone());
+    let said = host.finish(2);
+    assert_eq!((said.exec_result().exit_code, said.exec_result().error), (Some(0), None));
+    assert_eq!(said.stdout.len(), 200_000 + second.len());
+    assert!(said.stdout[..200_000].iter().all(|byte| *byte == 0));
+    assert!(said.stdout[200_000..] == second);
+    assert_eq!(said.stderr.len(), 200_000);
+}
+
+#[test]
+fn stdin_empty_eof_ends_cat_cleanly() {
+    let (mut host, _group) = host_v2(SMALL_WINDOW);
+    // Immediate 0-byte DATA EOF.
+    host.open_with_file(1, &exec_stdin("cat", &[]), Vec::new());
+    let said = host.finish(1);
+    assert_eq!((said.exec_result().exit_code, said.exec_result().error), (Some(0), None));
+    assert!(said.stdout.is_empty() && said.stderr.is_empty());
+    assert_eq!(said.credit_received, 0);
+
+    // Delayed 0-byte DATA EOF: cat waits until the empty DATA frame arrives.
+    host.open(2, &exec_stdin("cat", &[]));
+    host.assert_silent_for(Duration::from_millis(80));
+    host.send_data(2, &[]);
+    let said = host.finish(2);
+    assert_eq!((said.exec_result().exit_code, said.exec_result().error), (Some(0), None));
+    assert!(said.stdout.is_empty() && said.stderr.is_empty());
+}
+
+#[test]
+fn stdin_early_exit_and_closed_fd_do_not_hang_or_grant_credit_after_epipe() {
+    let (mut host, _group) = host_v2(SMALL_WINDOW);
+    let large = binary_bytes(512 * 1024);
+
+    // head -c 16 exits right after reading 16 bytes while 512 KiB of stdin is pending.
+    host.open_with_file(1, &exec_stdin("head", &["-c", "16"]), large.clone());
+    let said = host.finish(1);
+    assert_eq!((said.exec_result().exit_code, said.exec_result().error), (Some(0), None));
+    assert_eq!(said.stdout, large[..16]);
+    assert!(said.credit_received < large.len(), "granted {} bytes after early exit", said.credit_received);
+
+    // true exits without reading stdin at all.
+    host.open_with_file(2, &exec_stdin("true", &[]), large.clone());
+    let said = host.finish(2);
+    assert_eq!((said.exec_result().exit_code, said.exec_result().error), (Some(0), None));
+    assert!(said.stdout.is_empty());
+
+    // Program closes fd 0 early and keeps running before printing output.
+    host.open_with_file(3, &exec_stdin("sh", &["-c", "exec 0<&-; sleep 0.15; echo ok"]), large.clone());
+    let said = host.finish(3);
+    assert_eq!((said.exec_result().exit_code, said.exec_result().error), (Some(0), None));
+    assert_eq!(said.stdout, b"ok\n");
+    assert!(said.credit_received < large.len(), "granted {} bytes after closing fd 0", said.credit_received);
+
+    // Deterministic EPIPE check: send chunks only AFTER the child closed fd 0 -> zero credit granted,
+    // and leftover in-window DATA arriving after PipeWriter was dropped is discarded cleanly.
+    host.open(4, &exec_stdin("sh", &["-c", "exec 0<&-; echo closed; sleep 0.2; echo ok"]));
+    while host.streams[&4].stdout != b"closed\n" {
+        host.step();
+    }
+    let half = SMALL_WINDOW as usize / 2;
+    host.send_data(4, &vec![b'z'; half]);
+    thread::sleep(Duration::from_millis(40));
+    host.send_data(4, &vec![b'y'; half]);
+    let said = host.finish(4);
+    assert_eq!((said.exec_result().exit_code, said.exec_result().error), (Some(0), None));
+    assert_eq!(said.stdout, b"closed\nok\n");
+    assert_eq!(said.credit_received, 0, "no credit may be granted after EPIPE");
+
+    // The agent stays alive and serves subsequent commands normally.
+    host.open(5, &OpenKind::Exec(exec_open("echo", &["still-alive"])));
+    let said = host.finish(5);
+    assert_eq!((said.exec_result().exit_code, said.stdout), (Some(0), b"still-alive\n".to_vec()));
+}
+
+#[test]
+fn stdin_cancel_and_timeout_end_waiting_command_cleanly() {
+    let (mut host, _group) = host_v2(SMALL_WINDOW);
+
+    // Cancel while cat is actively blocked waiting for more stdin (no EOF sent).
+    host.open(1, &exec_stdin("sh", &["-c", "echo $$; exec cat"]));
+    host.send_data(1, b"partial\n");
+    while !host.streams[&1].stdout.ends_with(b"partial\n") {
+        host.step();
+    }
+    let begun = Instant::now();
+    host.cancel(1);
+    let said = host.finish(1);
+    assert_eq!((said.exec_result().exit_code, said.exec_result().error), (None, Some(ExecError::Cancelled)));
+    assert!(begun.elapsed() < Duration::from_secs(3), "cancel took {:?}", begun.elapsed());
+    let pid = String::from_utf8(said.stdout).unwrap().lines().next().unwrap().to_owned();
+    assert!(!is_alive(&pid), "cat pid {pid} is still alive after cancel");
+
+    // Timeout while cat waits on stdin without EOF.
+    let timed = OpenKind::Exec(ExecOpen {
+        stdin: true,
+        timeout_ms: Some(300),
+        ..exec_open("sh", &["-c", "echo $$; exec cat"])
+    });
+    let begun = Instant::now();
+    host.open(2, &timed);
+    let said = host.finish(2);
+    let result = said.exec_result();
+    assert_eq!((result.exit_code, result.error), (None, Some(ExecError::Timeout)));
+    assert!(result.duration_ms >= 300, "{result:?}");
+    assert!(begun.elapsed() < Duration::from_secs(3), "timeout took {:?}", begun.elapsed());
+    let pid = String::from_utf8(said.stdout).unwrap().lines().next().unwrap().to_owned();
+    assert!(!is_alive(&pid), "cat pid {pid} is still alive after timeout");
+
+    // When real cgroups are available, verify an entire process tree waiting on stdin is killed too.
+    if can_make_groups() {
+        let tree_script =
+            "sleep 600 </dev/null & echo $! $$; setsid sh -c 'echo $$; exec sleep 600' </dev/null & exec cat";
+        host.open(3, &exec_stdin("sh", &["-c", tree_script]));
+        while host.streams[&3].stdout.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty()).count() < 3 {
+            host.step();
+        }
+        host.cancel(3);
+        let said = host.finish(3);
+        assert_eq!(said.exec_result().error, Some(ExecError::Cancelled));
+        assert_all_dead(&said.stdout, 3);
+
+        let timed_tree = OpenKind::Exec(ExecOpen {
+            stdin: true,
+            timeout_ms: Some(300),
+            ..exec_open("sh", &["-c", tree_script])
+        });
+        host.open(4, &timed_tree);
+        let said = host.finish(4);
+        assert_eq!(said.exec_result().error, Some(ExecError::Timeout));
+        assert_all_dead(&said.stdout, 3);
     }
 }
