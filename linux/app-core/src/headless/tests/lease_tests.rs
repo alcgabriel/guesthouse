@@ -211,8 +211,8 @@ fn a_chosen_lease_or_a_new_one_goes_to_the_task_and_is_said() {
                 .is_ok_and(|text| text == format!("duplicate copy Next throwaway lease={said}\n"))
         });
         assert!(told, "{given}");
-        // The next one waits for the slot.
-        std::thread::sleep(Duration::from_millis(50));
+        // The next one is refused until this one is over.
+        wait_for_the_task(&context);
         before = said;
     }
 }
