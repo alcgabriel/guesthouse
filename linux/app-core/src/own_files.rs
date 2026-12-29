@@ -41,10 +41,13 @@ pub struct FileId {
 impl FileId {
     /// The file `path` leads to.
     pub(crate) fn of(path: &Path) -> io::Result<Self> {
-        let found = fs::metadata(path)?;
+        Ok(Self::of_found(&fs::metadata(path)?))
+    }
+
+    fn of_found(found: &fs::Metadata) -> Self {
         let born = found.created().ok().and_then(|at| at.duration_since(UNIX_EPOCH).ok());
         let born = born.and_then(|since| u64::try_from(since.as_nanos()).ok());
-        Ok(Self { inode: found.ino(), born, device: found.dev(), size: found.len() })
+        Self { inode: found.ino(), born, device: found.dev(), size: found.len() }
     }
 
     /// Whether `path` leads to this file, whatever was written to it since.
@@ -60,6 +63,31 @@ impl FileId {
     fn is_same(&self, other: &Self) -> bool {
         let drive = if self.born.is_some() { self.born == other.born } else { self.device == other.device };
         self.inode == other.inode && drive
+    }
+}
+
+/// A file as it was when it was read: which one, and when it was last changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    file: FileId,
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    pub(crate) fn of(path: &Path) -> io::Result<Self> {
+        Ok(Self::of_found(&fs::metadata(path)?))
+    }
+
+    fn of_found(found: &fs::Metadata) -> Self {
+        Self { file: FileId::of_found(found), changed: (found.ctime(), found.ctime_nsec()) }
+    }
+
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        self.changed == other.changed && self.file.is_same(&other.file) && self.file.size == other.file.size
+    }
+
+    pub(crate) fn is_at(&self, path: &Path) -> bool {
+        Self::of(path).is_ok_and(|now| self.is_same(&now))
     }
 }
 

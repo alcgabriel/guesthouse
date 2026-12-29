@@ -27,6 +27,7 @@ use crate::settings::{max_vram_gib_for, write_json};
 use crate::snapshots::{files_of_others, list_snapshots, raw::DISK_SUFFIX, snapshot_file};
 use crate::tasks::{State, status};
 use crate::token_change::{next_token_file_at, plan_token_change_at};
+use crate::which_machine::ReadFrom;
 use rustix::fs::{FlockOperation, flock, ioctl_ficlone};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -309,6 +310,7 @@ fn copy_of(context: &Context, source: &Machine, name: &str, throwaway: bool) -> 
         .collect();
     Machine {
         id,
+        read_from: ReadFrom::default(),
         name: name.trim().to_owned(),
         disk,
         disk_folder,
@@ -517,6 +519,9 @@ fn other_drive_staging(copy: &Machine) -> Option<PathBuf> {
 /// goes with it. One already moved into place there, whose machine never came, stays: by now it can hold
 /// disks of the user's or of another machine, and nothing in there says whose they are.
 pub fn sweep_abandoned(context: &Context) {
+    if let Err(why) = crate::library::put_back_undecided(context) {
+        let _ = write_log(context, &why.0);
+    }
     let root = staging_root(context);
     for id in sorted_names(&root) {
         let place = root.join(&id);

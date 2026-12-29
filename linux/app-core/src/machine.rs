@@ -6,8 +6,7 @@ use crate::disk_image::backing::BackingFile;
 use crate::failure::{Failure, Result};
 use crate::gpu_maker::GpuMaker;
 use crate::network::{self, Forward, Mode};
-use crate::own_files;
-use crate::settings::write_json;
+use crate::which_machine::{FolderId, ReadFrom};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
@@ -144,6 +143,8 @@ impl ExtraDisk {
 pub struct Machine {
     #[serde(skip)]
     pub id: String,
+    #[serde(skip)]
+    pub read_from: ReadFrom,
     pub name: String,
     pub disk: String,
     pub vars: String,
@@ -400,6 +401,7 @@ impl Machine {
     pub fn new(id: &str, name: &str, disk: &str, vars: &str) -> Self {
         Self {
             id: id.to_owned(),
+            read_from: ReadFrom::default(),
             name: name.to_owned(),
             disk: disk.to_owned(),
             vars: vars.to_owned(),
@@ -690,60 +692,6 @@ impl Machine {
         };
         self.with_throwaway(summary)
     }
-
-    /// Replaces the file in one step, so a crash can't leave half of it. Which controller the disk is
-    /// on is kept as the file has it: only a start moves the disk, with [`Machine::save_disk_place`],
-    /// and the app holds its own copy of each machine from when it opened, which a setting changed
-    /// there saves.
-    pub fn save(&self, context: &Context) -> Result<()> {
-        let mut saving = self.clone();
-        if let Some(nvme) = self.saved_switch(context, "nvme") {
-            saving.nvme = nvme;
-        }
-        if let Some(virtio_disk) = self.saved_switch(context, "virtio_disk") {
-            saving.virtio_disk = virtio_disk;
-        }
-        // A Windows machine's network card is moved by a start too, as Windows has the driver.
-        if self.kind == Kind::Windows
-            && let Some(virtio_net) = self.saved_switch(context, "virtio_net")
-        {
-            saving.virtio_net = virtio_net;
-        }
-        saving.write(context)
-    }
-
-    /// Saves the machine with its disk on the controller this copy says, and a Windows machine's network
-    /// card as this copy has it.
-    pub fn save_disk_place(&self, context: &Context) -> Result<()> {
-        self.write(context)
-    }
-
-    /// The same, for a save that names other disks than before: once this returns, a power cut can't take
-    /// it back, and before that it leaves the settings that name the old ones.
-    pub(crate) fn save_disks(&self, context: &Context) -> Result<()> {
-        self.check_to_save(context)?;
-        let text = serde_json::to_string_pretty(self).map_err(|error| Failure(error.to_string()))?;
-        own_files::replace(context, self, &self.folder(context).join(MACHINE_FILE), |new| {
-            Ok(fs::write(new, text + "\n")?)
-        })
-    }
-
-    /// Whether the saved file has the switch `name` on, or nothing if there's no file to say.
-    fn saved_switch(&self, context: &Context, name: &str) -> Option<bool> {
-        let text = fs::read_to_string(self.folder(context).join(MACHINE_FILE)).ok()?;
-        let saved: serde_json::Value = serde_json::from_str(&text).ok()?;
-        Some(saved.get(name).and_then(serde_json::Value::as_bool).unwrap_or(false))
-    }
-
-    pub(crate) fn check_to_save(&self, context: &Context) -> Result<()> {
-        let found = self.problems(crate::settings::max_vram_gib_for(context, self)).into_iter().next();
-        found.map_or(Ok(()), |problem| Err(Failure(problem)))
-    }
-
-    fn write(&self, context: &Context) -> Result<()> {
-        self.check_to_save(context)?;
-        write_json(&self.folder(context).join(MACHINE_FILE), self)
-    }
 }
 
 pub fn valid_id(id: &str) -> bool {
@@ -802,12 +750,16 @@ pub fn id_from_argument(context: &Context, given: &str) -> Result<String> {
 }
 
 pub fn load(context: &Context, id: &str) -> Result<Machine> {
-    let path = context.paths.machines.join(id).join(MACHINE_FILE);
+    let folder = context.paths.machines.join(id);
+    // Before the file, so that a machine that takes its place in between is not taken for this one.
+    let read_from = ReadFrom(FolderId::of(&folder));
+    let path = folder.join(MACHINE_FILE);
     let could_not_read =
         |error: &dyn std::fmt::Display| Failure(format!("Could not read {}: {error}", path.display()));
     let text = fs::read_to_string(&path).map_err(|error| could_not_read(&error))?;
     let mut machine: Machine = serde_json::from_str(&text).map_err(|error| could_not_read(&error))?;
     machine.id = id.to_owned();
+    machine.read_from = read_from;
     match machine.problems(crate::settings::max_vram_gib_for(context, &machine)).first() {
         Some(problem) => Err(Failure(format!("{}: {problem}", path.display()))),
         None => Ok(machine),
@@ -831,13 +783,20 @@ pub fn load_all(context: &Context) -> (Vec<Machine>, Vec<String>) {
 
 /// The names in a folder in order, which is none if there is no folder.
 pub fn sorted_names(folder: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(folder)
-        .map(|entries| {
-            entries.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect()
-        })
-        .unwrap_or_default();
+    names_in(folder).unwrap_or_default()
+}
+
+/// The same, and why a folder that is there could not be read.
+pub(crate) fn names_in(folder: &Path) -> std::io::Result<Vec<String>> {
+    let entries = match fs::read_dir(folder) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let mut names: Vec<String> = entries
+        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+        .collect::<std::io::Result<_>>()?;
     names.sort();
-    names
+    Ok(names)
 }
 
 /// Fields a machine has from how it's made, which settings chosen before it's made don't replace.
@@ -884,6 +843,7 @@ impl Machine {
         let mut changed: Machine = serde_json::from_value(serde_json::Value::Object(map))
             .map_err(|error| Failure(format!("The settings chosen could not be applied: {error}")))?;
         changed.id.clone_from(&self.id);
+        changed.read_from = self.read_from;
         Ok(changed)
     }
 }
