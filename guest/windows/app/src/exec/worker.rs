@@ -58,7 +58,8 @@ fn work(pipe: Arc<SessionPipe>) -> Option<()> {
     let Asked::Open(OpenKind::Exec(open)) = asked else { return copy(&pipe, frames, &asked, window) };
     let flow = Arc::new(Flow::with_window(window));
     let (listening, writing) = ((pipe.clone(), flow.clone()), (pipe, flow.clone()));
-    thread::Builder::new().spawn(move || listen(&listening.0, frames, &listening.1)).ok()?;
+    let takes_stdin = open.stdin;
+    thread::Builder::new().spawn(move || listen(&listening.0, frames, &listening.1, takes_stdin)).ok()?;
     thread::Builder::new().spawn(move || write(&writing.0, &writing.1)).ok()?;
     let result = see_through(&open, &flow, started)?;
     let result = Protocol::V1.result_frame(STREAM, &ResultPayload::Exec(result));
@@ -128,8 +129,8 @@ fn over(talk: &Talk) -> Failure {
     talk.goes_on().err().unwrap_or(Failure::Cancelled)
 }
 
-/// Takes what the agent says until it is gone.
-fn listen(pipe: &SessionPipe, mut frames: Frames, flow: &Flow) {
+/// Takes what the agent says until it is gone. It never waits for the program, so a CANCEL always gets through.
+fn listen(pipe: &SessionPipe, mut frames: Frames, flow: &Flow, takes_stdin: bool) {
     while let Ok(Some(frame)) = frames.next(|buffer| pipe.read(buffer)) {
         match frame.kind {
             FrameType::Cancel => flow.cancel(),
@@ -139,6 +140,7 @@ fn listen(pipe: &SessionPipe, mut frames: Frames, flow: &Flow) {
                     break;
                 }
             }
+            FrameType::Data if takes_stdin => flow.push_stdin(&frame.payload),
             _ => break,
         }
     }
@@ -171,6 +173,7 @@ fn see_through(open: &ExecOpen, flow: &Arc<Flow>, started: Instant) -> Option<Ex
     match end {
         End::Unheard => {
             child.end_all();
+            flow.stop_stdin();
             return None;
         }
         End::Stopped(error) => {
@@ -188,6 +191,8 @@ fn see_through(open: &ExecOpen, flow: &Arc<Flow>, started: Instant) -> Option<Ex
     }
     result.killed_children = child.has_left_something();
     let all_ended = child.end_all();
+    // Nobody reads it any more, so the thread that writes it ends too.
+    flow.stop_stdin();
     // Of one that ended by itself, that is when its first process did, and of any other when all did.
     let ended = if end == End::Ended { ended } else { Instant::now() };
     result.duration_ms = milliseconds(ended.duration_since(started));

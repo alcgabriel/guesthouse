@@ -1,10 +1,10 @@
-//! Starts a command's program in the worker's job, and reads what it writes.
+//! Starts a command's program in the worker's job, reads what it writes, and writes what it is to read.
 //!
 //! No shell is ever in between. The program is looked for with the user's rights and in the user's own
 //! `PATH`, and a batch file, which only `cmd.exe` could run, is refused with a hint.
 //!
-//! The new process inherits three handles and no other: its input, which is empty, and the ends of its
-//! two outputs. Its first instruction runs inside the job.
+//! The new process inherits three handles and no other: its input, which is empty unless the host has one
+//! for it, and the ends of its two outputs. Its first instruction runs inside the job.
 
 use super::command::{
     Environment, environment_block, from_folder, merged_environment, path_ext, program_message,
@@ -27,7 +27,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
+    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
@@ -58,16 +58,23 @@ impl Child {
     ) -> std::result::Result<Self, Refusal> {
         let failed = |error: Error| Refusal::from_windows("the command can't be started", &error);
         let start = Start::new(open)?;
-        let (stdout, stdout_end) = pipe().map_err(failed)?;
-        let (stderr, stderr_end) = pipe().map_err(failed)?;
+        let (stdout, stdout_end) = output_pipe().map_err(failed)?;
+        let (stderr, stderr_end) = output_pipe().map_err(failed)?;
         let job = Job::create_kill_on_close().map_err(failed)?;
-        let input = empty_input().map_err(failed)?;
-        let made = start.suspended([input.raw(), stdout_end.raw(), stderr_end.raw()]);
+        let (stdin_end, stdin) = if open.stdin {
+            let (end, stdin) = input_pipe().map_err(failed)?;
+            (end, Some(stdin))
+        } else {
+            (empty_input().map_err(failed)?, None)
+        };
+        let made = start.suspended([stdin_end.raw(), stdout_end.raw(), stderr_end.raw()]);
         let (process, thread, id) = made.map_err(|error| start_refusal(&error))?;
-        // The program has its own ends now. With these open, its outputs would never come to their end.
-        drop((input, stdout_end, stderr_end));
+        // The program has its own ends now. With these open, its outputs would never come to their end, and a
+        // write to its input would wait for ever once it is gone.
+        drop((stdin_end, stdout_end, stderr_end));
         let child = Self { process: Arc::new(process), id, job };
-        let ready = child.job.assign(child.process.raw()).and_then(|()| child.watch(flow, stdout, stderr));
+        let ready = child.job.assign(child.process.raw());
+        let ready = ready.and_then(|()| child.watch(flow, stdin, stdout, stderr));
         let stopped = flow.has_to_end(time_up);
         let goes = match (ready, stopped) {
             (Err(error), _) => Err(failed(error)),
@@ -85,12 +92,18 @@ impl Child {
             // It may not be in the job, and would stay as it is for ever.
             // SAFETY: the handle is open.
             unsafe { TerminateProcess(child.process.raw(), 1) };
+            flow.stop_stdin();
         }
         goes.map(|()| child)
     }
 
-    /// Reads the outputs and waits for the program's end, on a thread for each.
-    fn watch(&self, flow: &Arc<Flow>, stdout: Owned, stderr: Owned) -> Result<()> {
+    /// Reads the outputs, writes the input if there is one, and waits for the program's end, on a thread for
+    /// each.
+    fn watch(&self, flow: &Arc<Flow>, stdin: Option<Owned>, stdout: Owned, stderr: Owned) -> Result<()> {
+        if let Some(stdin) = stdin {
+            let flow = flow.clone();
+            thread::Builder::new().spawn(move || write_input(stdin, &flow))?;
+        }
         for (kind, output) in [(FrameType::Stdout, stdout), (FrameType::Stderr, stderr)] {
             let flow = flow.clone();
             thread::Builder::new().spawn(move || {
@@ -152,6 +165,28 @@ fn read_output(output: &Owned, kind: FrameType, flow: &Flow) {
         let read = &piece[..read as usize];
         if !read.is_empty() && !flow.push(kind, read) {
             return;
+        }
+    }
+}
+
+/// Passes the input on until its end, or until the program takes none any more. This has the only handle for
+/// this end of the pipe, so the program reads the input's end once it is closed here.
+fn write_input(input: Owned, flow: &Flow) {
+    while let Some(piece) = flow.next_stdin() {
+        let mut left = &piece[..];
+        while !left.is_empty() {
+            let mut written = 0;
+            // SAFETY: the handle is open, and the buffer has the length given and outlives the call, which
+            // only comes back when it is over.
+            let is_written = unsafe {
+                WriteFile(input.raw(), left.as_ptr(), left.len() as u32, &mut written, std::ptr::null_mut())
+            };
+            // The error is that nobody has the other end any more, as with a program that ended early.
+            if is_written == 0 || written == 0 {
+                return flow.stop_stdin();
+            }
+            flow.stdin_written(written);
+            left = &left[written as usize..];
         }
     }
 }
@@ -296,14 +331,31 @@ impl Drop for Attributes<'_> {
 
 /// A pipe for an output: the end to read, which nobody inherits, and the one to write, which the new
 /// process does.
+fn output_pipe() -> Result<(Owned, Owned)> {
+    let (read, write) = pipe()?;
+    let_inherit(&write)?;
+    Ok((read, write))
+}
+
+/// A pipe for the input: the end to read, which the new process inherits, and the one to write, which nobody
+/// does. If the program had that too, its input would never come to an end.
+fn input_pipe() -> Result<(Owned, Owned)> {
+    let (read, write) = pipe()?;
+    let_inherit(&read)?;
+    Ok((read, write))
+}
+
+fn let_inherit(handle: &Owned) -> Result<()> {
+    // SAFETY: the handle is open.
+    done(unsafe { SetHandleInformation(handle.raw(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })
+}
+
+/// The end to read and the one to write, neither of which a new process inherits.
 fn pipe() -> Result<(Owned, Owned)> {
     let (mut read, mut write): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
     // SAFETY: both handles are written during the call.
     done(unsafe { CreatePipe(&mut read, &mut write, std::ptr::null(), MAX_PAYLOAD_LEN as u32) })?;
-    let (read, write) = (Owned::new(read)?, Owned::new(write)?);
-    // SAFETY: the handle is open.
-    done(unsafe { SetHandleInformation(write.raw(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })?;
-    Ok((read, write))
+    Ok((Owned::new(read)?, Owned::new(write)?))
 }
 
 /// An input that is at its end from the start.

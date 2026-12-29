@@ -6,7 +6,7 @@
 //! its own, and its own job object around the worker, which ends all of it.
 
 use super::command::not_connected;
-use super::control::Stop;
+use super::control::{Input, Stop, WithWorker};
 use super::copy_run;
 use super::frames::{Frames, window_frame};
 use super::handover::{give_folder, take_folder};
@@ -18,8 +18,10 @@ use super::{Handed, control::lock};
 use crate::broker::windows::launch::Environment;
 use crate::broker::windows::sys::{Owned, wide};
 use guesthouse_guest_exec::{
-    CreditPayload, ExecError, ExecOpen, ExecResultPayload, FrameType, OpenKind, ResultPayload, encode_open,
+    CreditPayload, CreditReturn, ExecError, ExecOpen, ExecResultPayload, FrameType, MAX_PAYLOAD_LEN,
+    OpenKind, ResultPayload, encode_open,
 };
+use std::collections::VecDeque;
 use std::io::Error;
 use std::os::windows::io::OwnedHandle;
 use std::sync::Mutex;
@@ -54,6 +56,8 @@ const TRY_FOR: Duration = Duration::from_secs(1);
 const NOT_ALL_ENDED: &str = "some of what the command started can't be ended and may still run";
 const WORKER_NOT_ENDED: &str = "the command's worker can't be started, and can't be ended either";
 const NEVER_STARTED: &str = "the command was to end before it started, so it didn't";
+const NOT_TAKEN: &str = "the command's worker didn't take the command's input";
+const NOT_HEARD: &str = "the command's worker stopped taking frames";
 
 /// Sees one command or copy through, on a thread of its own.
 pub fn serve(ticket: Ticket, open: OpenKind) {
@@ -244,18 +248,28 @@ struct Heard {
 /// How the listening ended: the worker's RESULT, or why there is none.
 type Last = Result<ExecResultPayload, String>;
 
+/// The DATA that says an input to the worker, which ends with an empty one.
+fn payloads(Input { bytes, is_whole }: Input) -> VecDeque<Vec<u8>> {
+    let end = is_whole.then(Vec::new);
+    bytes.chunks(MAX_PAYLOAD_LEN).map(<[u8]>::to_vec).chain(end).collect()
+}
+
 impl Running {
     /// Has the worker run the command, and passes on what is said until there is nothing more.
     fn talk(&self, ticket: &Ticket, open: ExecOpen, started: Instant) -> Outcome {
         let (heard, last) = (Mutex::new(Heard::default()), Handed::new());
+        // There is one for a command with an input, along with shared credit accounting.
+        let input = open
+            .stdin
+            .then(|| (WithWorker::default(), Mutex::new(CreditReturn::with_window(ticket.window()))));
         thread::scope(|scope| {
             let listening = thread::Builder::new().name("exec listener".to_owned());
             let listener = listening.spawn_scoped(scope, || {
-                last.give(self.listen(ticket, &heard));
+                last.give(self.listen(ticket, input.as_ref(), &heard));
                 ticket.control().wake.raise();
             });
             let outcome = match listener {
-                Ok(_) => self.see_through(ticket, open, started, &heard, &last),
+                Ok(_) => self.see_through(ticket, open, started, input.as_ref(), &heard, &last),
                 Err(error) => Outcome::Over(ExecError::StartFailed, error.to_string()),
             };
             // The listener ends with this, wherever it is.
@@ -275,8 +289,13 @@ impl Running {
         })
     }
 
-    /// Reads all that the worker says, and passes its output on.
-    fn listen(&self, ticket: &Ticket, heard: &Mutex<Heard>) -> Last {
+    /// Reads all that the worker says, and passes its output on, and the credit for the command's `input`.
+    fn listen(
+        &self,
+        ticket: &Ticket,
+        input: Option<&(WithWorker, Mutex<CreditReturn>)>,
+        heard: &Mutex<Heard>,
+    ) -> Last {
         let mut frames = Frames::new();
         self.accept(&mut frames)?;
         lock(heard).connected = true;
@@ -295,6 +314,17 @@ impl Running {
                     lock(heard).ended = true;
                     ticket.control().wake.raise();
                 }
+                FrameType::Credit if let Some((input, back)) = input => {
+                    let bytes = CreditPayload::decode(&frame.payload).map_or(0, |CreditPayload(bytes)| bytes);
+                    let Some(ready) = input.dealt_with(bytes) else {
+                        return Err("the command's worker took more input than it was sent".to_owned());
+                    };
+                    if ready > 0
+                        && let Some(grant) = lock(back).dealt_with(ready as usize)
+                    {
+                        ticket.grant(grant);
+                    }
+                }
                 FrameType::Result => {
                     return match ResultPayload::decode(&frame.payload) {
                         Ok(ResultPayload::Exec(result)) => Ok(result),
@@ -306,13 +336,14 @@ impl Running {
         }
     }
 
-    /// Waits for whatever comes first: the worker's last word, credit, the time limit, a CANCEL or the
-    /// session's end.
+    /// Waits for whatever comes first: the worker's last word, credit, a piece of the command's `input`, the
+    /// time limit, a CANCEL or the session's end.
     fn see_through(
         &self,
         ticket: &Ticket,
         mut open: ExecOpen,
         started: Instant,
+        input: Option<&(WithWorker, Mutex<CreditReturn>)>,
         heard: &Mutex<Heard>,
         last: &Handed<Last>,
     ) -> Outcome {
@@ -322,13 +353,19 @@ impl Running {
         let connect_by = Instant::now() + CONNECT_FOR;
         // When the OPEN went out, and by when the RESULT has to be here after a CANCEL.
         let (mut asked, mut cancelled): (Option<Instant>, Option<Instant>) = (None, None);
+        // What is still to go to the worker of the input that was taken. The host gets no credit for it before
+        // that, so it is never more than a window.
+        let mut waiting = VecDeque::new();
+        // The worker of a command with an input didn't take a frame. Some of that may be with it, so whatever
+        // came next would be read as the rest. And by when it has to be gone then.
+        let (mut is_cut, mut stuck): (bool, Option<Instant>) = (false, None);
         loop {
             let stop = control.stopped();
             if stop == Some(Stop::SessionOver) {
                 return Outcome::Over(ExecError::ConnectionLost, "the connection is over".to_owned());
             }
             let now = Instant::now();
-            let is_late = |limit: Option<Instant>| limit.is_some_and(|limit| now >= limit);
+            let is_late = |limit: Option<Instant>| limit.is_some_and(|limit| Instant::now() >= limit);
             if let Some(last) = last.take() {
                 return match (last, asked, stop) {
                     (Ok(result), Some(asked), _) => Outcome::Said(result, asked.duration_since(started)),
@@ -368,9 +405,13 @@ impl Running {
                 continue;
             };
             if stop.is_some() && cancelled.is_none() {
-                cancelled = Some(now + AFTER_CANCEL);
-                // One that can't be told is ended from here all the same.
-                let _ = self.pipe.send(FrameType::Cancel, &[], now + AFTER_CANCEL);
+                let deadline = Instant::now() + AFTER_CANCEL;
+                cancelled = Some(deadline);
+                // One that can't be told is ended from here all the same; stop further writes if it fails.
+                if !is_cut && self.pipe.send(FrameType::Cancel, &[], deadline).is_err() {
+                    is_cut = true;
+                    stuck.get_or_insert_with(|| Instant::now() + LEAVE_FOR);
+                }
             }
             if is_late(cancelled) {
                 return Outcome::Over(ExecError::Cancelled, "the command was cancelled".to_owned());
@@ -380,11 +421,54 @@ impl Running {
             if is_late(backup) {
                 return Outcome::Over(ExecError::Timeout, "the command's time was up".to_owned());
             }
-            match control.take_credit() {
-                0 => control.wake.wait([cancelled, backup].into_iter().flatten().min()),
-                // If it fails, the worker is gone or stands still, which shows in the ways above.
-                bytes => {
-                    let _ = self.pipe.send(FrameType::Credit, &CreditPayload(bytes).encode(), now + TAKE_FOR);
+            if is_late(stuck) {
+                if self.is_alive() {
+                    let error = stop.map_or(ExecError::ConnectionLost, Stop::error);
+                    let why = if input.is_some() { NOT_TAKEN } else { NOT_HEARD };
+                    return Outcome::Over(error, why.to_owned());
+                }
+                // It left by itself, and its word may still wait behind output that the host is slow to read.
+                stuck = None;
+            }
+            if is_cut {
+                control.wake.wait([cancelled, backup, stuck].into_iter().flatten().min());
+                continue;
+            }
+            let credit = control.take_credit();
+            // One piece at a time, so that whatever else happened is seen between two.
+            let mut piece = None;
+            if input.is_some() && stop.is_none() && !ended {
+                if waiting.is_empty() {
+                    waiting = payloads(control.take_input());
+                }
+                piece = waiting.pop_front();
+            }
+            if credit == 0 && piece.is_none() {
+                control.wake.wait([cancelled, backup, stuck].into_iter().flatten().min());
+                continue;
+            }
+            if credit > 0 {
+                let payload = CreditPayload(credit).encode();
+                if self.pipe.send(FrameType::Credit, &payload, Instant::now() + TAKE_FOR).is_err() {
+                    is_cut = true;
+                    stuck.get_or_insert_with(|| Instant::now() + LEAVE_FOR);
+                    continue;
+                }
+            }
+            if let (Some((input, back)), Some(piece)) = (input, piece) {
+                let len = piece.len();
+                input.begin_sending(len);
+                if self.pipe.send(FrameType::Data, &piece, Instant::now() + TAKE_FOR).is_ok() {
+                    let released = input.finish_sending(len);
+                    if released > 0
+                        && let Some(grant) = lock(back).dealt_with(released as usize)
+                    {
+                        ticket.grant(grant);
+                    }
+                } else {
+                    input.abort_sending(len);
+                    is_cut = true;
+                    stuck.get_or_insert_with(|| Instant::now() + LEAVE_FOR);
                 }
             }
         }

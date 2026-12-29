@@ -11,8 +11,8 @@
 //! - The streams that have any by their places. A stream keeps its own until its RESULT is written, and
 //!   not only until the command is over, so nothing waits here for a stream without a place.
 //! - What is refused, as it never has a place, by [`MOST_ANSWERS_QUEUED`].
-//! - A copy's bytes from the host by the credit it was given for them, which only comes back once they
-//!   are written. So the CREDITs that wait are few too: the host has to use one up before the next.
+//! - A copy's or a command's bytes from the host by the credit it was given for them, which only comes back
+//!   once they are written. So the CREDITs that wait are few too: the host has to use one up before the next.
 //!
 //! Only the thread that passes a command's output on waits for the host to read. So a CANCEL and the
 //! connection's end always get through.
@@ -67,7 +67,10 @@ enum Phase {
 /// What a stream is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Job {
-    Exec,
+    Exec {
+        /// Its input comes from the host. Otherwise it has none.
+        stdin: bool,
+    },
     /// A copy out of the guest.
     Get,
     /// A copy into it.
@@ -77,15 +80,20 @@ enum Job {
 impl Job {
     fn of(open: &OpenKind) -> Self {
         match open {
-            OpenKind::Exec(_) => Self::Exec,
+            OpenKind::Exec(open) => Self::Exec { stdin: open.stdin },
             OpenKind::CpGet(_) => Self::Get,
             OpenKind::CpPut(_) => Self::Put,
         }
     }
 
+    /// Whether what the host sends is for it.
+    fn takes_input(self) -> bool {
+        matches!(self, Self::Exec { stdin: true } | Self::Put)
+    }
+
     fn failed(self, error: ExecError, why: &str) -> ResultPayload {
         match self {
-            Self::Exec => ResultPayload::failed_exec(error, why),
+            Self::Exec { .. } => ResultPayload::failed_exec(error, why),
             Self::Get | Self::Put => {
                 let (error, message) = (Some(error), Some(why.to_owned()));
                 ResultPayload::Cp(CpResultPayload { error, message, ..Default::default() })
@@ -350,9 +358,9 @@ impl Link {
                 }
             }
             Event::Data { stream_id, bytes } => {
-                // A command has no input in this version, and neither has a copy out of the guest. What
-                // comes for one gets no new credit, so it ends by itself.
-                if let Some(work) = state.work.get(&stream_id).filter(|work| work.job == Job::Put) {
+                // A command that wasn't asked for with an input has none, and neither has a copy out of the
+                // guest. What comes for one gets no new credit, so it ends by itself.
+                if let Some(work) = state.work.get(&stream_id).filter(|work| work.job.takes_input()) {
                     work.control.give(&bytes);
                 }
             }

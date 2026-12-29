@@ -1,13 +1,19 @@
 //! What a command's worker passes on to the agent, and when, with no I/O.
 //!
-//! The program's two outputs are read by a thread each, one thread writes to the agent, one listens to
-//! it, one waits for the program's end, and the worker's first thread sees the command through. They
-//! meet here. Of the output no more than [`MOST_QUEUED`] waits here, so a program whose reader stands
-//! still has to wait, and it is the only one that does.
+//! The program's two outputs are read by a thread each, one thread writes its input if it has one, one
+//! writes to the agent, one listens to it, one waits for the program's end, and the worker's first thread
+//! sees the command through. They meet here. Of the output no more than [`MOST_QUEUED`] waits here, so a
+//! program whose reader stands still has to wait, and it is the only one that does.
+//!
+//! Of the input no more waits here than the host has credit for, which only comes back once the program's
+//! pipe took a piece. So the thread that listens never waits for a place, and a program that doesn't read
+//! holds up neither a CANCEL nor its own output.
 
 use super::control::lock;
 use super::frames::STREAM;
-use guesthouse_guest_exec::{CreditError, CreditWindow, ExecError, FrameType, MAX_PAYLOAD_LEN, encode_frame};
+use guesthouse_guest_exec::{
+    CreditError, CreditPayload, CreditWindow, ExecError, FrameType, MAX_PAYLOAD_LEN, encode_frame,
+};
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -68,6 +74,14 @@ struct State {
     lost: bool,
     cancelled: bool,
     unheard: bool,
+    /// What came for the program's input and wasn't taken by the thread that writes it.
+    stdin: VecDeque<Vec<u8>>,
+    /// Nothing comes after what is there of the input.
+    stdin_eof: bool,
+    /// No input is wanted any more.
+    stdin_closed: bool,
+    /// How much of the input was written since the agent was last told.
+    stdin_credit: u32,
     /// Whether to say that only output is left.
     says_ended: bool,
     /// No output is taken any more.
@@ -76,6 +90,16 @@ struct State {
     writing: bool,
     result: Option<Vec<u8>>,
     result_taken: bool,
+}
+
+impl State {
+    /// Drops what is left of the input. What is dropped gets no credit, and neither does what was written
+    /// and not said yet: nobody is to send more.
+    fn close_stdin(&mut self) {
+        self.stdin_closed = true;
+        self.stdin.clear();
+        self.stdin_credit = 0;
+    }
 }
 
 #[derive(Default)]
@@ -124,6 +148,52 @@ impl Flow {
         is_wanted
     }
 
+    /// Takes a piece of the program's input, or its end if it is empty. It never waits, and what comes after
+    /// the end or once no input is wanted is dropped.
+    pub fn push_stdin(&self, bytes: &[u8]) {
+        self.change(|state| {
+            if state.stdin_closed || state.stdin_eof {
+                return;
+            }
+            if bytes.is_empty() {
+                state.stdin_eof = true;
+            } else {
+                state.stdin.push_back(bytes.to_vec());
+            }
+        });
+    }
+
+    /// The next piece to write to the program, once there is one. `None` is the end of its input.
+    pub fn next_stdin(&self) -> Option<Vec<u8>> {
+        let mut state = lock(&self.state);
+        loop {
+            if state.stdin_closed || state.unheard {
+                return None;
+            }
+            if let Some(piece) = state.stdin.pop_front() {
+                return Some(piece);
+            }
+            if state.stdin_eof {
+                return None;
+            }
+            state = self.wait(state, None);
+        }
+    }
+
+    /// So much of the input went to the program, so the host may send as much again.
+    pub fn stdin_written(&self, bytes: u32) {
+        self.change(|state| {
+            if !state.deaf && !state.stdin_closed && !state.unheard {
+                state.stdin_credit = state.stdin_credit.saturating_add(bytes);
+            }
+        });
+    }
+
+    /// The program takes no input any more. Whoever waits to write some to it goes on.
+    pub fn stop_stdin(&self) {
+        self.change(State::close_stdin);
+    }
+
     /// One of the outputs came to its end.
     pub fn output_ended(&self) {
         self.change(|state| state.outputs_ended += 1);
@@ -149,7 +219,10 @@ impl Flow {
 
     /// The agent is gone.
     pub fn unheard(&self) {
-        self.change(|state| state.unheard = true);
+        self.change(|state| {
+            state.unheard = true;
+            state.close_stdin();
+        });
     }
 
     /// Why the command has to end now, if it does. One that didn't start by then doesn't start.
@@ -186,6 +259,7 @@ impl Flow {
         let mut until = hurried.then(|| gone + LAST_OUTPUT_FOR);
         let mut state = lock(&self.state);
         state.says_ended = true;
+        state.close_stdin();
         self.changed.notify_all();
         loop {
             let now = Instant::now();
@@ -215,6 +289,7 @@ impl Flow {
         let mut state = lock(&self.state);
         state.deaf = true;
         state.output.clear();
+        state.close_stdin();
         state.result = Some(result);
         self.changed.notify_all();
         loop {
@@ -269,11 +344,15 @@ fn has_to_end(state: &State, time_up: Option<Instant>) -> Option<End> {
     }
 }
 
-/// The word that needs no credit first, and the RESULT last.
+/// The words that need no credit first, so that neither waits behind output that does, and the RESULT last.
 fn take_next(state: &mut State) -> Option<Vec<u8>> {
     let frame = |kind, bytes: &[u8]| encode_frame(kind, STREAM, bytes).expect("it is no more than a frame's");
     if std::mem::take(&mut state.says_ended) {
         return Some(frame(FrameType::Data, &[]));
+    }
+    if state.stdin_credit > 0 {
+        let credit = CreditPayload(std::mem::take(&mut state.stdin_credit));
+        return Some(frame(FrameType::Credit, &credit.encode()));
     }
     let State { window, output, queued, result, result_taken, .. } = state;
     let Some(piece) = output.front_mut() else {

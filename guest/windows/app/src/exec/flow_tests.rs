@@ -274,3 +274,121 @@ fn no_more_goes_out_than_the_window_the_agent_said() {
         filler.join().unwrap();
     }
 }
+
+/// The credit in a frame that has to be one.
+fn credit(frame: (FrameType, Vec<u8>)) -> u32 {
+    assert_eq!(frame.0, FrameType::Credit);
+    CreditPayload::decode(&frame.1).unwrap().0
+}
+
+/// A thread that waits for a piece of the input in vain.
+fn waiting_for_stdin(flow: &Arc<Flow>) -> thread::JoinHandle<Option<Vec<u8>>> {
+    let waiting = thread::spawn({
+        let flow = flow.clone();
+        move || flow.next_stdin()
+    });
+    thread::sleep(Duration::from_millis(50));
+    assert!(!waiting.is_finished());
+    waiting
+}
+
+#[test]
+fn an_input_comes_as_it_was_and_then_its_end() {
+    let flow = Arc::new(Flow::default());
+    let waiting = waiting_for_stdin(&flow);
+    let all: Vec<u8> = (0..=255).cycle().take(MAX_PAYLOAD_LEN).collect();
+    flow.push_stdin(&all);
+    assert!(waiting.join().unwrap() == Some(all));
+    flow.push_stdin(b"\0\r\n\x1a");
+    flow.push_stdin(b"\xff");
+    flow.push_stdin(b"");
+    // Nothing comes after the end.
+    flow.push_stdin(b"late");
+    assert_eq!(flow.next_stdin().unwrap(), b"\0\r\n\x1a");
+    assert_eq!(flow.next_stdin().unwrap(), b"\xff");
+    assert_eq!((flow.next_stdin(), flow.next_stdin()), (None, None));
+    // The last of it was written all the same, and the host hears of that at once and in one word.
+    flow.stdin_written(4);
+    flow.stdin_written(1);
+    assert_eq!(credit(read(flow.next_to_write())), 5);
+    assert_eq!(take_next(&mut lock(&flow.state)), None);
+}
+
+#[test]
+fn an_empty_input_ends_whoever_waits_for_it() {
+    let flow = Arc::new(Flow::default());
+    let waiting = waiting_for_stdin(&flow);
+    flow.push_stdin(b"");
+    assert_eq!(waiting.join().unwrap(), None);
+}
+
+#[test]
+fn credit_for_the_input_doesnt_wait_behind_output_that_does() {
+    let flow = stalled();
+    assert_eq!(take_next(&mut lock(&flow.state)), None);
+    let writing = {
+        let flow = flow.clone();
+        thread::spawn(move || read(flow.next_to_write()))
+    };
+    flow.push_stdin(b"abc");
+    assert_eq!(flow.next_stdin().unwrap(), b"abc");
+    flow.stdin_written(3);
+    assert_eq!(credit(writing.join().unwrap()), 3);
+    // Nor is it taken from the output's.
+    flow.grant(4).unwrap();
+    flow.stdin_written(7);
+    assert_eq!(credit(read(flow.next_to_write())), 7);
+    assert_eq!(read(flow.next_to_write()), (FrameType::Stdout, b"more".to_vec()));
+}
+
+#[test]
+fn an_input_that_nobody_takes_is_dropped_and_gets_no_credit() {
+    let flow = Arc::new(Flow::default());
+    flow.push_stdin(b"written");
+    flow.push_stdin(b"left");
+    flow.next_stdin().unwrap();
+    flow.stdin_written(7);
+    flow.stop_stdin();
+    assert_eq!(flow.next_stdin(), None);
+    // What was on its way.
+    flow.push_stdin(b"late");
+    flow.stdin_written(4);
+    let state = &mut lock(&flow.state);
+    assert!(state.stdin.is_empty() && state.stdin_credit == 0);
+    assert_eq!(take_next(state), None);
+}
+
+type Ending = fn(&Flow);
+
+#[test]
+fn whoever_waits_for_the_input_goes_on_however_the_command_ends() {
+    let endings: [Ending; 4] = [
+        Flow::stop_stdin,
+        Flow::unheard,
+        // An output that nobody ends counts as held open, after a moment.
+        |flow| assert_eq!(flow.send_rest(true), Rest::HeldOpen),
+        |flow| assert!(!flow.finish(result(b"end"), Instant::now())),
+    ];
+    for ending in endings {
+        let flow = Arc::new(Flow::default());
+        let waiting = waiting_for_stdin(&flow);
+        ending(&flow);
+        assert_eq!(waiting.join().unwrap(), None);
+        flow.push_stdin(b"late");
+        flow.stdin_written(1);
+        let state = lock(&flow.state);
+        assert!(state.stdin.is_empty() && state.stdin_credit == 0);
+    }
+}
+
+#[test]
+fn an_input_that_isnt_read_holds_up_neither_a_cancel_nor_the_output() {
+    let flow = Arc::new(Flow::default());
+    // All that a host has credit for, and the end of it.
+    (0..INITIAL_CREDIT as usize / MAX_PAYLOAD_LEN).for_each(|_| flow.push_stdin(&[0; MAX_PAYLOAD_LEN]));
+    flow.push_stdin(b"");
+    assert!(flow.push(FrameType::Stdout, b"out"));
+    assert_eq!(read(flow.next_to_write()), (FrameType::Stdout, b"out".to_vec()));
+    flow.cancel();
+    assert_eq!(flow.wait_for_end(None), End::Stopped(ExecError::Cancelled));
+}

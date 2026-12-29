@@ -8,7 +8,8 @@ use super::test_host::{PATIENCE, exec_open};
 use super::test_host_v2::{End, HostV2, PretendPort};
 use guesthouse_guest_exec::start::HELLO_WITHIN;
 use guesthouse_guest_exec::v2::{
-    DEFAULT_MAX_STREAMS, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_UNPRIVILEGED, HelloV2, NO_SESSION,
+    DEFAULT_MAX_STREAMS, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_UNPRIVILEGED, HelloV2,
+    NO_SESSION,
 };
 use guesthouse_guest_exec::{
     CpOpen, CpPutOpen, CpResultPayload, CreditPayload, CreditReturn, ExecError, ExecOpen, ExecResultPayload,
@@ -45,14 +46,47 @@ fn send(ticket: &Ticket, kind: FrameType, mut left: usize) -> bool {
     false
 }
 
+/// Sends back what comes for the command's input, until that ends, and says whether it was stopped before.
+/// Only what went out again gets new credit.
+fn echo(ticket: &Ticket) -> bool {
+    let (control, mut waiting, mut is_over) = (ticket.control(), Vec::new(), false);
+    let (mut credit, mut back) = (ticket.window() as usize, CreditReturn::with_window(ticket.window()));
+    loop {
+        credit += control.take_credit() as usize;
+        let Input { bytes, is_whole } = control.take_input();
+        waiting.extend(bytes);
+        is_over |= is_whole;
+        assert!(waiting.len() <= ticket.window() as usize);
+        let room = credit.min(waiting.len()).min(MAX_PAYLOAD_LEN);
+        if room > 0 {
+            let piece: Vec<u8> = waiting.drain(..room).collect();
+            ticket.send(FrameType::Stdout, &piece).unwrap();
+            credit -= room;
+            if let Some(bytes) = back.dealt_with(room) {
+                ticket.grant(bytes);
+            }
+        } else if is_over && waiting.is_empty() {
+            return false;
+        } else if control.stopped().is_some() {
+            return true;
+        } else {
+            control.wake.wait(Some(Instant::now() + PATIENCE));
+        }
+    }
+}
+
 /// `print N` sends that many bytes. `sleep N` goes on until it is told to stop, and then for as many
-/// milliseconds. A copy out of the guest has as many bytes as its path says, and one into it is counted.
+/// milliseconds. `echo N` sends its input back and ends with that code. A copy out of the guest has as many bytes as its path says, and one into it is counted.
 fn pretend(ticket: Ticket, open: OpenKind) {
     let control = ticket.control().clone();
     let result = match open {
-        OpenKind::Exec(ExecOpen { command, args, .. }) => {
+        OpenKind::Exec(ExecOpen { command, args, stdin, .. }) => {
             let number: usize = args[0].parse().unwrap();
-            if command == "print" {
+            let mut code = 0;
+            if command == "echo" {
+                echo(&ticket);
+                code = number as i64;
+            } else if command == "print" {
                 send(&ticket, FrameType::Stdout, number);
             } else {
                 while control.stopped().is_none() {
@@ -61,7 +95,9 @@ fn pretend(ticket: Ticket, open: OpenKind) {
                 thread::sleep(Duration::from_millis(number as u64));
             }
             let error = control.stopped().map(|stop| stop.error());
-            let exit_code = error.is_none().then_some(0);
+            let exit_code = error.is_none().then_some(code);
+            // It ends without a RESULT of its own otherwise.
+            assert!(stdin || control.take_input() == Input::default(), "nobody asked for an input");
             ResultPayload::Exec(ExecResultPayload { exit_code, error, ..Default::default() })
         }
         OpenKind::CpGet(open) => {
@@ -98,6 +134,10 @@ fn pretend(ticket: Ticket, open: OpenKind) {
 
 fn exec(command: &str, number: usize) -> OpenKind {
     OpenKind::Exec(exec_open(command, &[&number.to_string()]))
+}
+
+fn exec_with_stdin(command: &str, number: usize) -> OpenKind {
+    OpenKind::Exec(ExecOpen { stdin: true, ..exec_open(command, &[&number.to_string()]) })
 }
 
 fn get(length: usize) -> OpenKind {
@@ -183,6 +223,41 @@ fn a_command_and_copies_both_ways_run_at_once_through_every_window() {
         assert_eq!((copied_out.file.len(), copied_out.is_whole), (2_000_003, true));
         assert_eq!(copied_out.cp_result().files, 1);
     }
+}
+
+#[test]
+fn a_commands_input_gets_there_whole_through_every_window() {
+    let input: Vec<u8> = (0..1_000_003_u32).map(|at| (at % 251) as u8).collect();
+    for window in [LEAST_WINDOW, LEAST_WINDOW + 1, 100_000, WINDOW] {
+        let mut host = host_with(2, window);
+        // The host's books call credit that it didn't use up an error, and wait for what never comes.
+        host.open_with_file(1, &exec_with_stdin("echo", 7), input.clone());
+        host.open_with_file(2, &exec_with_stdin("echo", 0), Vec::new());
+        let (long, empty) = (host.finish(1), host.finish(2));
+        assert!(long.stdout == input, "with a window of {window}");
+        assert_eq!((long.exec_result().exit_code, long.exec_result().error), (Some(7), None));
+        assert_eq!((empty.stdout.len(), empty.exec_result().exit_code), (0, Some(0)));
+    }
+}
+
+#[test]
+fn a_command_whose_input_stands_still_can_be_cancelled() {
+    let mut host = host(1);
+    // It takes none of it, so the host has no credit left and never gets to the end.
+    host.open_with_file(1, &exec_with_stdin("sleep", 0), vec![b'y'; 2 * WINDOW as usize]);
+    host.cancel(1);
+    assert_eq!(host.finish(1).exec_result().error, Some(ExecError::Cancelled));
+    host.open_with_file(2, &exec_with_stdin("echo", 0), b"x".to_vec());
+    assert_eq!(host.finish(2).stdout, b"x");
+}
+
+#[test]
+fn what_comes_for_a_command_without_an_input_never_gets_to_it() {
+    let mut host = host(1);
+    host.open_with_file(1, &exec("sleep", 0), b"not asked for".to_vec());
+    host.assert_silent_for(Duration::from_millis(50));
+    host.cancel(1);
+    assert_eq!(host.finish(1).exec_result().error, Some(ExecError::Cancelled));
 }
 
 #[test]

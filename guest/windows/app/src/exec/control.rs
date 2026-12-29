@@ -54,16 +54,16 @@ impl Wake {
     }
 }
 
-/// What came for a copy into the guest and wasn't taken yet.
+/// What came for a copy into the guest, or for a command's input, and wasn't taken yet.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Input {
     /// Never more than there was credit for.
     pub bytes: Vec<u8>,
-    /// The file ends with these bytes. It is only said once.
+    /// The file or the input ends with these bytes. It is only said once.
     pub is_whole: bool,
 }
 
-/// Gathers a file's bytes until they are taken.
+/// Gathers a file's or an input's bytes until they are taken.
 #[derive(Default)]
 pub struct Arriving {
     input: Input,
@@ -84,6 +84,68 @@ impl Arriving {
     /// All that came since the last call.
     pub fn take(&mut self) -> Input {
         std::mem::take(&mut self.input)
+    }
+}
+
+/// How much of a command's input is with its worker, which says when it is dealt with. The worker is the
+/// user's, so its word only counts for what it was sent.
+#[derive(Default)]
+pub struct WithWorker(Mutex<WorkerBytes>);
+
+#[derive(Default)]
+struct WorkerBytes {
+    /// Bytes whose DATA send to the worker already completed, awaiting acknowledgement.
+    confirmed: usize,
+    /// Bytes currently in flight in `pipe.send(Data)`, awaiting acknowledgement.
+    sending: usize,
+    /// Bytes acknowledged while `pipe.send(Data)` was still in flight; released to the host only
+    /// once `finish_sending` confirms the send succeeded.
+    deferred: usize,
+}
+
+impl WithWorker {
+    /// Reserves bytes immediately before sending a DATA frame to the worker so a fast worker can
+    /// acknowledge them before `send` returns, while keeping host credit withheld until `send` succeeds.
+    pub fn begin_sending(&self, bytes: usize) {
+        lock(&self.0).sending += bytes;
+    }
+
+    /// Commits a reservation after `send` succeeded and returns any deferred bytes that were already
+    /// acknowledged while `send` was in flight.
+    pub fn finish_sending(&self, bytes: usize) -> u32 {
+        let mut there = lock(&self.0);
+        let unacked = there.sending.min(bytes);
+        there.sending -= unacked;
+        there.confirmed += unacked;
+        let release = std::mem::take(&mut there.deferred);
+        u32::try_from(release).unwrap_or(u32::MAX)
+    }
+
+    /// Discards a reservation and any unconfirmed acknowledgements after `send` failed.
+    pub fn abort_sending(&self, bytes: usize) {
+        let mut there = lock(&self.0);
+        there.sending = there.sending.saturating_sub(bytes);
+        there.deferred = 0;
+    }
+
+    /// The worker says that it dealt with so many. Returns `None` on protocol violation, or
+    /// `Some(grantable_now)` with only the already-confirmed portion ready for host credit.
+    pub fn dealt_with(&self, bytes: u32) -> Option<u32> {
+        if bytes == 0 {
+            return None;
+        }
+        let mut there = lock(&self.0);
+        let n = bytes as usize;
+        let total = there.confirmed.saturating_add(there.sending);
+        if n > total {
+            return None;
+        }
+        let from_confirmed = n.min(there.confirmed);
+        let from_sending = n - from_confirmed;
+        there.confirmed -= from_confirmed;
+        there.sending -= from_sending;
+        there.deferred += from_sending;
+        Some(from_confirmed as u32)
     }
 }
 
@@ -121,13 +183,13 @@ impl Control {
         self.wake.raise();
     }
 
-    /// The host sent a piece of a copy's file, or its end.
+    /// The host sent a piece of a copy's file or of a command's input, or the end of it.
     pub fn give(&self, bytes: &[u8]) {
         lock(&self.arriving).add(bytes);
         self.wake.raise();
     }
 
-    /// What came of the file since the last call.
+    /// What came of the file or the input since the last call.
     pub fn take_input(&self) -> Input {
         lock(&self.arriving).take()
     }
@@ -181,6 +243,41 @@ mod tests {
         assert_eq!(control.take_input(), taken(b"d", true));
         control.give(b"");
         assert_eq!(control.take_input(), taken(b"", false));
+    }
+
+    #[test]
+    fn a_worker_has_dealt_with_no_more_than_it_was_sent() {
+        let there = WithWorker::default();
+        assert_eq!(there.dealt_with(1), None);
+        there.begin_sending(5);
+        assert_eq!(there.finish_sending(5), 0);
+        there.begin_sending(3);
+        assert_eq!(there.finish_sending(3), 0);
+        assert_eq!(there.dealt_with(0), None);
+        assert_eq!(there.dealt_with(9), None);
+        assert_eq!(there.dealt_with(u32::MAX), None);
+        assert_eq!(there.dealt_with(6), Some(6));
+        assert_eq!(there.dealt_with(3), None);
+        assert_eq!(there.dealt_with(2), Some(2));
+        assert_eq!(there.dealt_with(1), None);
+
+        // Ack arriving during a send that later aborts releases only the already-confirmed part.
+        there.begin_sending(4);
+        assert_eq!(there.finish_sending(4), 0);
+        there.begin_sending(10);
+        assert_eq!(there.dealt_with(12), Some(4));
+        there.abort_sending(10);
+        assert_eq!(there.dealt_with(1), None);
+
+        // Fast worker acknowledging mid-send gets the deferred portion once finish_sending runs.
+        there.begin_sending(4);
+        assert_eq!(there.finish_sending(4), 0);
+        there.begin_sending(6);
+        assert_eq!(there.dealt_with(7), Some(4));
+        assert_eq!(there.finish_sending(6), 3);
+        assert_eq!(there.dealt_with(4), None);
+        assert_eq!(there.dealt_with(3), Some(3));
+        assert_eq!(there.dealt_with(1), None);
     }
 
     #[test]
