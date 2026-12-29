@@ -180,13 +180,17 @@ fn tightens_existing_regular_file_mode_and_rejects_symlink_hardlink_and_fifo() {
 #[test]
 fn enforces_max_bytes_across_multiple_writers_and_line_cap() {
     let dir = temp_dir("cap");
-    let mut w1 = LensLog::open(&dir, "vm", 200).unwrap();
-    let mut w2 = LensLog::open(&dir, "vm", 200).unwrap();
+    // Big enough for one `vm.pause` (~150 B) plus the reserved `log.full` closing line (~190 B),
+    // not enough for a second `vm.pause`.
+    let mut w1 = LensLog::open(&dir, "vm", 420).unwrap();
+    let mut w2 = LensLog::open(&dir, "vm", 420).unwrap();
     assert!(w1.write_event(StampedEvent { ts_ns: 1, event: LensEvent::VmPaused }));
-    // Second writer observes the real file length via `lseek` and stops cleanly before 200 B.
+    // Second writer observes the real file length via `lseek`, emits `log.full`, and stops cleanly.
     assert!(!w2.write_event(StampedEvent { ts_ns: 2, event: LensEvent::VmPaused }));
-    let meta = fs::metadata(dir.join(LENS_EVENTS_FILE)).unwrap();
-    assert!(meta.len() <= 200, "len={}", meta.len());
+    let text = fs::read_to_string(dir.join(LENS_EVENTS_FILE)).unwrap();
+    assert!(text.len() <= 420, "len={}", text.len());
+    assert_eq!(text.matches("\"kind\":\"vm.pause\"").count(), 1, "{text}");
+    assert_eq!(text.matches("\"kind\":\"log.full\"").count(), 1, "{text}");
 
     // Overlong VM name pushing the serialized line past 4096 bytes is dropped cleanly.
     let dir2 = temp_dir("longline");
@@ -221,8 +225,8 @@ fn reserves_headroom_for_diagnostic_events_past_high_rate_budget_without_duplica
         }
     }
     assert!((1..20).contains(&presents), "presents={presents}");
-    // Periodic VRAM snapshots also respect the high-rate budget so they cannot starve faults.
-    assert!(!log.write_event(StampedEvent {
+    // Periodic VRAM snapshots stay enabled past the gpu.present budget (matching Linux #1675).
+    assert!(log.write_event(StampedEvent {
         ts_ns: 50,
         event: LensEvent::GpuVram {
             used_bytes: Some(1024),
@@ -263,7 +267,9 @@ fn reserves_headroom_for_diagnostic_events_past_high_rate_budget_without_duplica
     let text = fs::read_to_string(dir.join(LENS_EVENTS_FILE)).unwrap();
     assert!(text.len() <= 2048, "len={}", text.len());
     assert_unique_ids(&text);
-    assert_eq!(text.matches("\"layer\":\"truncated\"").count(), 1, "{text}");
+    assert_eq!(text.matches("\"kind\":\"log.reduced\"").count(), 1, "{text}");
+    assert_eq!(text.matches("\"left_out\":[\"gpu.present\"]").count(), 1, "{text}");
+    assert_eq!(text.matches("\"kind\":\"gpu.vram\"").count(), 1, "{text}");
     assert_eq!(text.matches("\"kind\":\"gpu.fault\"").count(), 1, "{text}");
     assert_eq!(text.matches("\"kind\":\"vm.pause\"").count(), 1, "{text}");
     fs::remove_dir_all(dir).unwrap();
@@ -414,7 +420,7 @@ fn truncation_marker_boundary_cases_emit_once_across_reopen_and_ordinary_crossin
         },
     }));
     let text_a = fs::read_to_string(dir_a.join(LENS_EVENTS_FILE)).unwrap();
-    assert_eq!(text_a.matches("\"layer\":\"truncated\"").count(), 1, "{text_a}");
+    assert_eq!(text_a.matches("\"kind\":\"log.reduced\"").count(), 1, "{text_a}");
     assert_unique_ids(&text_a);
 
     // Case B: ordinary vm.pause events cross high_rate_cap before any present arrives.
@@ -437,7 +443,7 @@ fn truncation_marker_boundary_cases_emit_once_across_reopen_and_ordinary_crossin
         },
     }));
     let text_b = fs::read_to_string(dir_b.join(LENS_EVENTS_FILE)).unwrap();
-    assert_eq!(text_b.matches("\"layer\":\"truncated\"").count(), 1, "{text_b}");
+    assert_eq!(text_b.matches("\"kind\":\"log.reduced\"").count(), 1, "{text_b}");
     assert_unique_ids(&text_b);
 
     // Case C: simulated process restart (clearing the in-process inode coordinator) after > 64 KiB
@@ -488,7 +494,7 @@ fn truncation_marker_boundary_cases_emit_once_across_reopen_and_ordinary_crossin
         },
     }));
     let text_c = fs::read_to_string(dir_c.join(LENS_EVENTS_FILE)).unwrap();
-    assert_eq!(text_c.matches("\"layer\":\"truncated\"").count(), 1, "{text_c}");
+    assert_eq!(text_c.matches("\"kind\":\"log.reduced\"").count(), 1, "{text_c}");
     assert_unique_ids(&text_c);
 
     // Case D: open-time flock timeout leaves marker state unknown; subsequent locked write retries
@@ -518,12 +524,68 @@ fn truncation_marker_boundary_cases_emit_once_across_reopen_and_ordinary_crossin
         },
     }));
     let text_d = fs::read_to_string(dir_c.join(LENS_EVENTS_FILE)).unwrap();
-    assert_eq!(text_d.matches("\"layer\":\"truncated\"").count(), 1, "{text_d}");
+    assert_eq!(text_d.matches("\"kind\":\"log.reduced\"").count(), 1, "{text_d}");
+    assert_eq!(text_d.matches("\"kind\":\"log.full\"").count(), 0, "{text_d}");
     assert_unique_ids(&text_d);
+
+    // Filling the log emits exactly one closing `log.full` line and stays within `max_bytes`.
+    let dir_e = temp_dir("log-full-marker");
+    let mut log_e = LensLog::open(&dir_e, "vm", 1024).unwrap();
+    let mut emitted_faults = 0u64;
+    for i in 1..=20u64 {
+        if log_e.write_event(StampedEvent {
+            ts_ns: i,
+            event: LensEvent::GpuFault {
+                space: Some(i),
+                stopped: false,
+                reason: "metal_page_fault",
+                code: Some(1),
+            },
+        }) {
+            emitted_faults += 1;
+        }
+    }
+    assert!(emitted_faults >= 1, "expected at least one fault before log.full");
+    let next_e = log_e.next_id();
+    drop(log_e);
+    let mut reopened_e = LensLog::open_from_seq(&dir_e, "vm", 1024, next_e).unwrap();
+    assert!(!reopened_e.write_event(StampedEvent { ts_ns: 99, event: LensEvent::VmPaused }));
+    let text_e = fs::read_to_string(dir_e.join(LENS_EVENTS_FILE)).unwrap();
+    assert!(text_e.len() <= 1024, "len={}", text_e.len());
+    assert_eq!(text_e.matches("\"kind\":\"log.full\"").count(), 1, "{text_e}");
+    assert!(text_e.trim_end().ends_with("\"data\":{\"max_bytes\":1024}}"), "{text_e}");
+    assert_unique_ids(&text_e);
+
+    // Legacy `"layer":"truncated"` markers prevent duplicate `log.reduced` emission on reopen.
+    let dir_f = temp_dir("legacy-truncated-marker");
+    fs::write(
+        dir_f.join(LENS_EVENTS_FILE),
+        "{\"id\":\"h1-1\",\"ts_ns\":1,\"guest_ts_ns\":null,\"source\":\"host\",\"vm\":\"vm\",\"kind\":\"gpu.present\",\"pid\":null,\"proc\":null,\"data\":{\"layer\":\"truncated\",\"reason\":\"present_budget_reached\",\"present_budget_bytes\":120,\"max_file_bytes\":2048}}\n",
+    )
+    .unwrap();
+    fs::set_permissions(dir_f.join(LENS_EVENTS_FILE), fs::Permissions::from_mode(0o600)).unwrap();
+    let mut log_f = LensLog::open_from_seq(&dir_f, "vm", 2048, 2).unwrap().with_present_cap(120);
+    assert!(!log_f.write_event(StampedEvent {
+        ts_ns: 2,
+        event: LensEvent::GpuPresent {
+            seq: 1,
+            present_time: 1,
+            slot: Some(0),
+            width: 640,
+            height: 360,
+            zero_copy: true,
+            gpu_ns: None,
+        },
+    }));
+    let text_f = fs::read_to_string(dir_f.join(LENS_EVENTS_FILE)).unwrap();
+    assert_eq!(text_f.matches("\"kind\":\"log.reduced\"").count(), 0, "{text_f}");
+    assert_eq!(text_f.matches("\"layer\":\"truncated\"").count(), 1, "{text_f}");
 
     fs::remove_dir_all(dir_a).unwrap();
     fs::remove_dir_all(dir_b).unwrap();
     fs::remove_dir_all(dir_c).unwrap();
+    fs::remove_dir_all(dir_e).unwrap();
+    fs::remove_dir_all(dir_f).unwrap();
 }
 
 #[test]

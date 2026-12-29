@@ -13,7 +13,7 @@
 use guesthouse_core::{SessionEvent, StampedEvent, VideoUse};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -185,10 +185,10 @@ fn open_fresh_file(run_folder: &Path) -> io::Result<File> {
     match options.open(&path) {
         Ok(earlier) => {
             let metadata = earlier.metadata()?;
-            if !metadata.file_type().is_file() {
+            if !metadata.file_type().is_file() || metadata.nlink() != 1 {
                 return Err(io::Error::new(
                     ErrorKind::InvalidInput,
-                    "lens event log path must be a regular file",
+                    "lens event log path must be a regular file with a single link",
                 ));
             }
             earlier.set_permissions(Permissions::from_mode(OWNER_ONLY))?;
@@ -923,6 +923,22 @@ mod tests {
 
                 assert!(LensLog::open(&dir, "vm", DEFAULT_MAX_FILE_BYTES).is_err());
                 assert!(!fs::symlink_metadata(&log_path).unwrap().is_file());
+                fs::remove_dir_all(dir).unwrap();
+            }
+
+            // Hardlink at `lens-events.jsonl` is refused without changing its permissions.
+            {
+                let dir = temp_dir("hardlink-at-log");
+                let target = dir.join("other.jsonl");
+                let log_path = dir.join(LENS_EVENTS_FILE);
+                fs::write(&target, "keep\n").unwrap();
+                fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+                fs::hard_link(&target, &log_path).unwrap();
+
+                let err = LensLog::open(&dir, "vm", DEFAULT_MAX_FILE_BYTES).err().expect("hardlink rejected");
+                assert_eq!(err.kind(), ErrorKind::InvalidInput);
+                assert_eq!(mode_of(&target), 0o644);
+                assert_eq!(fs::read_to_string(&target).unwrap(), "keep\n");
                 fs::remove_dir_all(dir).unwrap();
             }
         }
