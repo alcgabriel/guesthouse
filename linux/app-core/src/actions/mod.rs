@@ -46,6 +46,7 @@ mod sign_in;
 mod ubuntu;
 mod virtio_disk;
 mod virtio_net;
+mod virtio_serial;
 mod window_speed;
 
 use crate::auto_snapshot::{self, AutoStart};
@@ -379,12 +380,14 @@ fn tell_what_is_left(task: &mut Task) {
 }
 
 /// Brings what Guesthouse keeps in Windows to this app's version and this PC's driver: the rights on its
-/// folder first, as the rest goes into it, and the driver last, as that may restart Windows, which is
-/// only free to happen while nothing here uses the GPU.
+/// folder first, as the rest goes into it, then the tools and the driver of their port for the host's
+/// commands, and the GPU's driver last, as that may restart Windows, which is only free to happen while
+/// nothing here uses the GPU.
 fn keep_guest_current(task: &mut Task) -> Result<()> {
     install::keep_guest_folder(task);
     // A machine starts with older tools too. The task has a note of it, for the start to tell.
     let _ = guest_tools::keep_guest_tools(task);
+    virtio_serial::keep_driver(task);
     nv_store::refresh_driver_store(task)
 }
 

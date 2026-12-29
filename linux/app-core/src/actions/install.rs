@@ -6,7 +6,7 @@ use super::display;
 use super::identity::set_up_identity;
 use super::native_after_install;
 use super::recipe;
-use super::{KEY_POLL, Task, guest_tools, plan_for, start_if_there_is_room};
+use super::{KEY_POLL, Task, guest_tools, plan_for, start_if_there_is_room, virtio_serial};
 use crate::agent::{QUICK_SECONDS, guest_script, make_password, make_token};
 use crate::context::Context;
 use crate::disk_image::disk_size_gib;
@@ -244,6 +244,14 @@ fn fill_answer_disc(context: &Context, machine: &Machine, files: &Path) -> Resul
     }
     if access.is_on(Service::Ssh) {
         copy_writable(context.paths.openssh_installer(), files.join(INSTALLER_ON_DISC))?;
+    }
+    // Setup puts it in, so the host's commands have their port from the first start on.
+    if let Some(folder) = virtio_serial::driver_folder(context) {
+        let on_disc = files.join(virtio_serial::ON_DISC);
+        fs::create_dir_all(&on_disc)?;
+        for name in virtio_serial::DRIVER_FILES {
+            copy_writable(folder.join(name), on_disc.join(name))?;
+        }
     }
     let zone = zones::host_zone(zones::HOST_ZONE_LINK);
     let mut answers = if let Some(server) = &machine.windows_server {

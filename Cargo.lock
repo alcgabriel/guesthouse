@@ -2664,7 +2664,9 @@ dependencies = [
 name = "guesthouse-guest"
 version = "0.26.0"
 dependencies = [
+ "guesthouse-agent-broker",
  "guesthouse-basics",
+ "guesthouse-guest-exec",
  "sha2",
  "windows-sys 0.61.2",
 ]

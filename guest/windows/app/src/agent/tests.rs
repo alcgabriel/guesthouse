@@ -1,5 +1,6 @@
 use super::door::{Door, End, LINE_TIME, Line, MOST_WAITING, has_token, read_line};
 use super::shell::{Shell, answer_in};
+use super::turn::Way;
 use super::*;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -7,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{JoinHandle, sleep, spawn};
 
-const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+pub(super) const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 const HERE: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 fn parse(words: &[&str]) -> Result<Options, String> {
@@ -15,10 +16,10 @@ fn parse(words: &[&str]) -> Result<Options, String> {
 }
 
 /// A folder of the test's own, gone with it.
-struct Folder(PathBuf);
+pub(super) struct Folder(PathBuf);
 
 impl Folder {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let name =
             format!("guesthouse-agent-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
@@ -33,7 +34,7 @@ impl Folder {
         file
     }
 
-    fn token(&self) -> Token {
+    pub(super) fn token(&self) -> Token {
         Token::read(&self.file("token.txt", format!("{TOKEN}\r\n"))).unwrap()
     }
 }
@@ -211,6 +212,10 @@ struct Agent {
     serving: JoinHandle<End>,
 }
 
+fn way(is_other: &AtomicBool) -> Way {
+    if is_other.load(Ordering::Relaxed) { Way::WhenIdle } else { Way::Stay }
+}
+
 impl Agent {
     fn start(host: IpAddr, line_time: Duration) -> Self {
         let folder = Folder::new();
@@ -232,7 +237,7 @@ impl Agent {
             }
             _ => Some(script.to_owned()),
         };
-        let serving = spawn(move || door.serve(run, || other.load(Ordering::Relaxed)));
+        let serving = spawn(move || door.serve(run, || way(&other), || true));
         Self { address, folder, is_other, serving }
     }
 
@@ -253,7 +258,7 @@ impl Agent {
     }
 }
 
-fn rest(mut stream: TcpStream) -> String {
+pub(super) fn rest(mut stream: TcpStream) -> String {
     let mut said = String::new();
     stream.read_to_string(&mut said).unwrap();
     said
@@ -451,4 +456,89 @@ fn a_program_left_running_holds_up_nothing() {
     assert_eq!(shell.run("exit"), None);
     assert!(begun.elapsed() < Duration::from_secs(4), "{:?}", begun.elapsed());
     assert_eq!(shell.run("'next'").unwrap().trim_end(), "next");
+}
+
+/// The bytes that are there, once so many came.
+fn some(stream: &mut TcpStream, length: usize) -> Vec<u8> {
+    let mut said = vec![0; length];
+    stream.read_exact(&mut said).unwrap();
+    said
+}
+
+/// Asks for frames, and reads the answer to that and no more.
+fn with_frames(agent: &Agent, line: &str) -> TcpStream {
+    let mut stream = agent.connect();
+    stream.write_all(line.as_bytes()).unwrap();
+    assert_eq!(some(&mut stream, 11), b"OK frames1\n");
+    stream
+}
+
+/// The first bytes of a HELLO's frame, up to its version.
+const HELLO_START: [u8; 10] = [21, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+
+#[test]
+fn a_line_for_frames_is_told_from_a_script() {
+    let folder = Folder::new();
+    let token = folder.token();
+    let asks = |script: &str| {
+        let line = format!("{TOKEN} {script}\n");
+        read_line(&mut line.as_bytes(), &token).unwrap().asks_for_frames()
+    };
+    assert!(asks("frames1") && asks("frames1\r"));
+    for script in
+        ["", "YQ==", "frames", "frames2", "frames12", "Frames1", " frames1", "frames1 ", "frames1\r\r"]
+    {
+        assert!(!asks(script), "{script:?}");
+    }
+    assert_eq!(read_line(&mut &b"wrong frames1\n"[..], &token), None);
+    // What makes an agent that doesn't know the word close the connection.
+    assert!(!"frames1".len().is_multiple_of(4));
+}
+
+#[test]
+fn a_connection_goes_on_with_frames_beside_the_scripts() {
+    let agent = Agent::start(HERE, LINE_TIME);
+    let slow = agent.send(TOKEN, "slow");
+    sleep(Duration::from_millis(100));
+    let begun = Instant::now();
+    let mut stream = with_frames(&agent, &format!("{TOKEN} frames1\r\n"));
+    assert_eq!(some(&mut stream, 10), HELLO_START);
+    assert!(begun.elapsed() < Duration::from_millis(500), "it waited for the script");
+    assert_eq!(rest(slow), "slow");
+    // It takes none of the places of those who still have to say what they want.
+    let silent: Vec<TcpStream> = (0..MOST_WAITING + 1).map(|_| agent.connect()).collect();
+    sleep(Duration::from_millis(200));
+    drop(silent);
+    assert_eq!(agent.ask(TOKEN, "a"), "a");
+    stream.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(some(&mut stream, 20).len(), 20, "the rest of the HELLO");
+    assert_eq!(stream.read(&mut [0; 10]).unwrap(), 0);
+}
+
+#[test]
+fn frames_need_the_token_in_force() {
+    let agent = Agent::start(HERE, LINE_TIME);
+    let ask = |token: &str| {
+        let mut stream = agent.connect();
+        writeln!(stream, "{token} frames1").unwrap();
+        rest(stream)
+    };
+    assert_eq!(ask("wrong"), "");
+    assert_eq!(agent.ask(TOKEN, "new token"), "changed");
+    assert_eq!(ask(TOKEN), "");
+    with_frames(&agent, "new frames1\n");
+}
+
+/// Longer than a line's time, as a command may run silently for hours.
+#[test]
+fn a_connection_with_frames_has_no_end_of_its_own_and_keeps_the_agent() {
+    let agent = Agent::start(HERE, Duration::from_millis(300));
+    let mut stream = with_frames(&agent, &format!("{TOKEN} frames1\n"));
+    some(&mut stream, 30);
+    agent.is_other.store(true, Ordering::Relaxed);
+    sleep(Duration::from_millis(1500));
+    assert!(!agent.serving.is_finished(), "it gave way to another with a command running");
+    assert_eq!(agent.ask(TOKEN, "a"), "a");
+    drop(stream);
+    assert_eq!(agent.serving.join().unwrap(), End::Changed);
 }

@@ -262,6 +262,26 @@ fn the_answer_disc_holds_this_machines_token_and_is_private() {
 }
 
 #[test]
+fn the_answer_disc_has_the_serial_driver_when_the_program_folder_has_it() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    with_install_files(&scratch, &context);
+    let vm = machine(&context);
+    let made = || {
+        make_answer_disc(&context, &vm).unwrap();
+        answer_disc_path(&context, &vm)
+    };
+    let on_the_disc = |name: &str| on_disc(&made(), &format!("/windows-serial-driver/{name}"));
+    assert!(on_the_disc("vioser.inf").is_empty(), "a build from source may have none");
+    for name in ["vioser.inf", "vioser.sys", "vioser.cat", "virtio-win_license.txt"] {
+        scratch.write(&format!("program/windows-virtio-drivers/{name}"), name);
+    }
+    for name in ["vioser.inf", "vioser.sys", "vioser.cat", "virtio-win_license.txt"] {
+        assert_eq!(on_the_disc(name), name.as_bytes(), "{name}");
+    }
+}
+
+#[test]
 fn the_answer_disc_always_has_the_tools_setup_and_setup_runs_it_signed_or_not() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
