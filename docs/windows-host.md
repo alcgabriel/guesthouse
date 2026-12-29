@@ -452,7 +452,7 @@ That goes by the files beside the disk and by the machine's record, and not by t
 
 ### Moving a machine from Hyper-V to the own VMM
 
-This is written and not offered yet: neither the app nor the service asks for it. `windows/host/src/moving_over.rs` does it, for a machine that is off and set up:
+The service and the app's Hardware page offer Move to Native Backend, Move Back to Hyper-V, and Keep on Native. `windows/host/src/moving_over.rs` does the disk work, for a machine that is off and set up:
 
 1. Whatever keeps the machine from being moved is said, before anything is changed.
 2. The machine gets a snapshot, "Before moving to Guesthouse's own VMM", with its disk, its record and Hyper-V's file as they are.

@@ -44,6 +44,8 @@ fn machine() -> Machine {
         drive: None,
         needs_owner: false,
         allow_mcp: false,
+        can_move_to_native: false,
+        can_move_back_to_hyper_v: false,
     }
 }
 
@@ -501,6 +503,7 @@ fn test_main(machines: Vec<Machine>) -> Main {
         pending_fwd_guest: String::new(),
         bridge_ask: false,
         feature_ask: None,
+        vmm_move_ask: None,
         feature_asking: None,
         assigning: None,
         watch_waits_for_owner: false,

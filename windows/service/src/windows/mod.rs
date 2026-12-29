@@ -210,6 +210,10 @@ impl Work for HostWork {
         &host_work::RealDisks
     }
 
+    fn move_to_native(&self, settings: &BootSettings, is_ready: bool, now: u64) -> Result<u64, String> {
+        guesthouse_host_windows::windows::native_vmm::move_over::move_over(settings, is_ready, now)
+    }
+
     fn report_parts(&self) -> Vec<(String, Result<String, String>)> {
         let mut parts = Vec::new();
         let service_log = LOG
