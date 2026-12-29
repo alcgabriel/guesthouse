@@ -39,7 +39,7 @@ fn said(context: &Context, command: &str) -> (String, std::result::Result<(), Pr
 fn said_io(context: &Context, command: &str) -> (String, String, std::result::Result<(), Problem>) {
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let result = run_io(context, &words(command), &mut out, &mut err);
+    let result = run_io(context, &words(command), &mut out, &mut err).map(|code| assert_eq!(code, 0));
     (String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap(), result)
 }
 
@@ -47,7 +47,7 @@ fn said_args(context: &Context, arguments: &[&str]) -> (String, String, std::res
     let args: Vec<String> = arguments.iter().map(|word| (*word).to_owned()).collect();
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let result = run_io(context, &args, &mut out, &mut err);
+    let result = run_io(context, &args, &mut out, &mut err).map(|code| assert_eq!(code, 0));
     (String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap(), result)
 }
 
@@ -353,6 +353,8 @@ fn the_log_command_says_where_the_log_is_and_shows_its_end() {
 mod apps_page_tests;
 mod copies_tests;
 mod drive_tests;
+mod exec_io_tests;
+mod exec_tests;
 mod host_ram_tests;
 mod idle_tests;
 mod json_tests;
@@ -368,4 +370,5 @@ mod settings_tests;
 mod share_tests;
 mod snapshots_tests;
 mod standalone_tests;
+mod wait_tests;
 mod windows_tests;

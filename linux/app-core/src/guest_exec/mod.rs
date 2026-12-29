@@ -1,0 +1,68 @@
+//! Running a command in a guest from this PC, over whatever leads to the guest's agent.
+//!
+//! [`connect`] is that way as a trait: bytes in, bytes out. [`client`] runs one command over it, by
+//! the rules of `guesthouse-guest-exec`, which the guest and the broker between them go by too, and
+//! [`live`] writes the command's output on.
+//! Nothing here knows whether a socket, a broker or a port of the VM is at the other end.
+
+#[cfg(test)]
+mod again_tests;
+pub mod agent_sock;
+#[cfg(test)]
+mod agent_sock_race_tests;
+#[cfg(test)]
+mod agent_sock_tests;
+#[cfg(test)]
+pub(crate) mod another_run_tests;
+pub mod client;
+pub(crate) mod clock;
+pub mod connect;
+#[cfg(test)]
+mod hello_tests;
+pub mod live;
+#[cfg(test)]
+mod live_tests;
+#[cfg(test)]
+mod mock;
+#[cfg(test)]
+mod mock_guest;
+pub(crate) mod promise;
+#[cfg(test)]
+mod promise_tests;
+pub mod ssh;
+#[cfg(test)]
+mod ssh_tests;
+pub mod tcp;
+#[cfg(test)]
+mod tcp_tests;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod time_tests;
+mod v2_client;
+#[cfg(test)]
+mod v2_client_tests;
+#[cfg(test)]
+mod wait_tests;
+
+pub use agent_sock::AgentSockConnector;
+pub use client::{ExecOptions, Output, Timing, run_exec};
+pub use connect::{ConnectError, GuestConnector, GuestPathStyle, GuestStream, WireMode};
+pub use live::LiveWriter;
+pub use ssh::{SshExecConnector, SshStream};
+pub use tcp::{TcpExecConnector, TcpGuestStream};
+
+/// For what was asked of a machine that has ended since, or of a run of it. Whatever runs under its name or at its
+/// place now is not to hear of it.
+pub(crate) fn ended_since(name: &str) -> ConnectError {
+    let message = format!("{name} was turned off after it was asked. Nothing was started.");
+    ConnectError { error: guesthouse_guest_exec::ExecError::VmNotRunning, message }
+}
+
+pub(crate) fn not_running_message(name: &str, state: crate::tasks::State) -> String {
+    match state {
+        crate::tasks::State::Off | crate::tasks::State::Failed => format!("{name} is not running."),
+        crate::tasks::State::Paused => format!("{name} is paused."),
+        other => format!("{name} is {}.", other.name().to_lowercase()),
+    }
+}

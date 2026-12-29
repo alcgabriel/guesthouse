@@ -4,11 +4,13 @@
 mod app;
 mod apps_page;
 mod args;
+mod awaited;
 mod backend;
 mod change;
 mod copies;
 mod disks;
 mod drive;
+pub mod exec;
 mod host_ram;
 mod idle;
 mod json_out;
@@ -46,7 +48,7 @@ use crate::network_settings::network_in_use;
 use crate::setup::checks::machine_gpu_warning;
 use crate::slots;
 use crate::tasks::{State, Status, launch, status, still_working};
-use args::{Command, Parsed, parse};
+use args::{Command, parse};
 use json_out::{Output, non_empty};
 use pick::find;
 use serde_json::{Value, json};
@@ -94,6 +96,13 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
   continue MACHINE           let a paused machine go on
   log MACHINE                where the log is, and the end of it
   command MACHINE            what would start it beside your own QEMU or libvirt, printed
+  exec MACHINE [--timeout DUR] [--cwd DIR] [--env K|K=V]... [--admin|--desktop]
+       [--wait [DUR]] [--json] -- CMD [ARGS...]
+                             run a command in a running guest without a shell, streaming its output
+                             or returning one JSON object with --json. Pass --env K to take the
+                             value from this environment (use this for secrets). --desktop runs
+                             it as a program of the user's desktop, and --wait waits for the agent
+                             of a machine that is starting, for 2 minutes at most unless told
   snapshots MACHINE          its snapshots, and which ones Guesthouse took by itself
   take-snapshot MACHINE NAME keep its disk and firmware settings as they are now, by that name
   go-back MACHINE [SNAPSHOT] [--yes]
@@ -232,29 +241,93 @@ impl From<io::Error> for Problem {
     }
 }
 
-/// Runs what the words ask, writing what a person should read to `out`, or with `--json` only that.
+/// Runs the full CLI entry point for `guesthouse-vm`, including signal setup and process
+/// context loading.
+pub fn run_cli(arguments: &[String]) -> u8 {
+    let mut stdout = io::stdout();
+    run_cli_with_out(arguments, &mut stdout)
+}
+
+/// Same as [`run_cli`], directing stdout writes into `out` so tests can inspect exact stdout
+/// bytes while exercising the real process context.
+pub fn run_cli_with_out(arguments: &[String], out: &mut dyn Write) -> u8 {
+    if arguments.first().is_some_and(|command| command == "exec") {
+        let _ = guesthouse_relay::signal::watch_for_end();
+    }
+    let context = match Context::from_process() {
+        Ok(context) => context,
+        Err(error) => {
+            if exec::wants_json(arguments) {
+                let result = guesthouse_guest_exec::ExecResult::failed(
+                    guesthouse_guest_exec::ExecError::StartFailed,
+                    error.to_string(),
+                );
+                if let Ok(json) = serde_json::to_string(&result) {
+                    let _ = writeln!(out, "{json}");
+                    let _ = out.flush();
+                }
+                return guesthouse_guest_exec::ExecError::StartFailed.cli_exit_code();
+            }
+            eprintln!("{error}");
+            return 1;
+        }
+    };
+    context.keep_private();
+    match run_with_exit(&context, arguments, out) {
+        Ok(code) => code,
+        Err(problem @ Problem::Usage(_)) => {
+            eprintln!("{problem}");
+            2
+        }
+        Err(problem) => {
+            eprintln!("{problem}");
+            1
+        }
+    }
+}
+
+/// Runs what the words ask, writing what a person should read to `out`.
 pub fn run(context: &Context, arguments: &[String], out: &mut dyn Write) -> std::result::Result<(), Problem> {
+    match run_with_exit(context, arguments, out)? {
+        0 => Ok(()),
+        code => Err(Problem::Failed(Failure(format!("Command exited with status {code}.")))),
+    }
+}
+
+/// Runs what the words ask and returns the process exit code to report to the caller.
+pub fn run_with_exit(
+    context: &Context,
+    arguments: &[String],
+    out: &mut dyn Write,
+) -> std::result::Result<u8, Problem> {
     let mut err = io::stderr();
     run_io(context, arguments, out, &mut err)
 }
 
-/// The same with a stderr of its own, for tests too.
-fn run_io(
+/// Runs `arguments` with explicit stdout and stderr sinks (used by [`run_with_exit`] and tests). The one
+/// that is handled first writes what it answers itself, failures included.
+pub(super) fn run_io(
     context: &Context,
     arguments: &[String],
     out: &mut dyn Write,
     err: &mut dyn Write,
-) -> std::result::Result<(), Problem> {
-    let Parsed { command, json } = parse(arguments)?;
-    let mut output = Output::new(json, out, err);
-    dispatch(context, command, &mut output).map_err(|failure| {
-        output.emit_failure_if_needed(&failure);
-        Problem::Failed(failure)
-    })
+) -> std::result::Result<u8, Problem> {
+    let parsed = parse(arguments)?;
+    match parsed.command {
+        // `exec` bypasses `Plain`: live output streams raw bytes and `--json` writes raw JSON.
+        Command::Exec(request) => exec::run(context, &request, out),
+        command => {
+            let mut output = Output::new(parsed.json, out, err);
+            let Err(failure) = dispatch(context, command, &mut output) else { return Ok(0) };
+            output.emit_failure_if_needed(&failure);
+            Err(Problem::Failed(failure))
+        }
+    }
 }
 
 fn dispatch(context: &Context, command: Command<'_>, out: &mut Output<'_>) -> Result<()> {
     match command {
+        Command::Exec(_) => unreachable!("handled in run_io"),
         Command::Help => writeln!(out.plain(), "{USAGE}")?,
         Command::Plugins(change) => plugins::run(context, &change, out)?,
         Command::List => list(context, out)?,

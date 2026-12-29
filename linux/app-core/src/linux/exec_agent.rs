@@ -1,11 +1,13 @@
-//! `guesthouse-exec-agent`, which runs the host's commands and copies in a guest. It is built with the
-//! app's own programs and lies beside them, and goes into a guest with the scripts that set it up there
-//! (`setup/guest/exec-agent.sh`): on the driver image, the AMD image and the install's seed. A build
-//! without it makes images without it, and those scripts then leave it out.
+//! `guesthouse-exec-agent`, which runs the commands of `guesthouse-vm exec` in a guest, and copies. It is
+//! built with the app's own programs and lies beside them, where the way over SSH takes it from too
+//! (`guest_exec/ssh.rs`), and goes into a guest with the scripts that set
+//! it up there (`setup/guest/exec-agent.sh`): on the driver image, the AMD image and the install's seed. A
+//! build without it makes images without it, and those scripts then leave it out.
 
 use super::store_loader::use_usual_loader;
 use crate::context::Context;
 use crate::failure::Result;
+use crate::guest_exec::ssh::{EXEC_AGENT_ENV, find_agent_binary};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -14,9 +16,10 @@ use std::path::{Path, PathBuf};
 pub const PROGRAM: &str = "guesthouse-exec-agent";
 const RUNS_FOR_ALL: u32 = 0o755;
 
-/// The program, if this build of the app has it.
+/// The program, if this build of the app has it, or the one that [`EXEC_AGENT_ENV`] names.
 pub fn program(context: &Context) -> Option<PathBuf> {
-    Some(context.paths.binary(PROGRAM)).filter(|program| program.is_file())
+    let named = std::env::var_os(EXEC_AGENT_ENV).map(PathBuf::from);
+    find_agent_binary(None, named.as_deref(), context, None).ok()
 }
 
 /// Puts it among a guest's scripts in `folder`, if there is one. One from NixOS needs the guest's loader.

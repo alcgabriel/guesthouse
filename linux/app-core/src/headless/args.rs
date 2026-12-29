@@ -108,7 +108,8 @@ pub(super) enum PluginsChange<'a> {
     Logs { machine: &'a str, plugin: &'a str },
 }
 
-/// A parsed command together with whether `--json` was requested.
+/// A parsed command together with whether `--json` was requested. `exec` reads its own words, and
+/// keeps it in its request.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Parsed<'a> {
     pub command: Command<'a>,
@@ -122,6 +123,8 @@ pub(super) enum Command<'a> {
     Share,
     /// What this PC is for, or none to ask.
     HostRam(Option<&'a str>),
+    /// Runs one command in a running guest without a shell.
+    Exec(super::exec::ExecRequest<'a>),
     McpScreen(&'a str),
     McpPair {
         machine: &'a str,
@@ -338,6 +341,7 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Parsed<'_>, Pro
             };
             Ok(with_json(Command::HostRam(word), &split))
         }
+        "exec" => super::exec::parse(rest).map(|request| plain(Command::Exec(request))),
         "mcp-screen" => {
             let split = Split::new(command, rest, &[], &[])?;
             Ok(plain(Command::McpScreen(split.exactly(command, machine, 1)?[0])))

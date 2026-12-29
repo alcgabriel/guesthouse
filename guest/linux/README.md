@@ -86,7 +86,52 @@ The host's commands and copies reach a Linux guest over a virtio-serial port of 
 
 The agent is a program of the host's build, beside `guesthouse-vm`, and comes into the guest with the scripts: on the driver image, on an AMD card's image, and on the seed of Ubuntu's install. `exec-agent.sh` sets it up, from `setup-own.sh`, the first boot and each refresh, so a new image replaces the agent as it does the scripts. One that runs commands or copies just then goes on until none is left, and at the longest until the next boot. Its service, `guesthouse-exec-agent.service`, is started by udev when the port is there and by nothing else. It runs as root in a cgroup it may divide (`Delegate=yes`), with one for each command, and starts again after a failure. A host build without the agent makes images without it, and the guest's scripts say so and go on.
 
-A command for root runs as root. Any other runs as the user in `/etc/nvfwd/account.conf`, a line `user=NAME`. Ubuntu's install writes it. In a Linux you installed, the setup writes whoever ran it with `sudo`, or else the only person with an account, and never changes a name that is there. With several people and no `sudo` it writes nothing, says so, and then only commands for root work until you write the line yourself. Without the file the agent looks for the user `desk` of the first Ubuntu guests, and if there's none the command isn't run. It never falls back to root.
+A command with `--admin` runs as root. Any other runs as the user in `/etc/nvfwd/account.conf`, a line `user=NAME`. Ubuntu's install writes it. In a Linux you installed, the setup writes whoever ran it with `sudo`, or else the only person with an account, and never changes a name that is there. With several people and no `sudo` it writes nothing, says so, and then only `--admin` works until you write the line yourself. Without the file the agent looks for the user `desk` of the first Ubuntu guests, and if there's none the command isn't run. It never falls back to root.
+
+The host doesn't hear that the agent has gone, as at a restart of the guest. The next agent tells it, half a second after it has the port. What ran until then ends with `connection_lost`, and the next `exec` works.
+
+### Putting it into a guest by hand
+
+A machine that runs with the GPU of an NVIDIA card gets the agent at its next boot by itself. By hand is for a first test, for a guest on an AMD card, whose image is only read when you run its setup, and for one that has no image at all. You need the host's side from the same build: `guesthouse-agent-broker` and `guesthouse-exec-agent` beside `guesthouse-vm`.
+
+On the host, in the repository:
+
+```sh
+cargo build --release -p guesthouse-exec-agent
+cp target/release/guesthouse-exec-agent guest/linux/setup/guest/units/guesthouse-exec-agent.service \
+    guest/linux/setup/guest/files/71-guesthouse-exec-agent.rules /a/folder/the/guest/can/read/
+```
+
+The program needs a glibc in the guest at least as new as the one it was built with. In the guest, in the folder with the three files:
+
+```sh
+sudo install -D -m 755 guesthouse-exec-agent /usr/lib/nvfwd/guesthouse-exec-agent
+sudo install -m 644 guesthouse-exec-agent.service /etc/systemd/system/
+sudo install -m 644 71-guesthouse-exec-agent.rules /etc/udev/rules.d/
+sudo mkdir -p /etc/nvfwd
+grep -s '^user=' /etc/nvfwd/account.conf || echo "user=$USER" | sudo tee -a /etc/nvfwd/account.conf
+sudo systemctl daemon-reload
+sudo udevadm control --reload
+sudo udevadm trigger --action=change --subsystem-match=virtio-ports
+```
+
+With SELinux on, `sudo restorecon -v /usr/lib/nvfwd/guesthouse-exec-agent` comes before the trigger, in a guest that `setup-own.sh` has set up. If the machine was started before the host had this build, shut it down and start it again. Then `systemctl status guesthouse-exec-agent` in the guest says `active (running)`, and on the host:
+
+```sh
+guesthouse-vm exec NAME -- id
+guesthouse-vm exec NAME --admin -- id
+```
+
+To take it out again, in the guest:
+
+```sh
+sudo systemctl stop guesthouse-exec-agent
+sudo rm /etc/systemd/system/guesthouse-exec-agent.service /etc/udev/rules.d/71-guesthouse-exec-agent.rules /usr/lib/nvfwd/guesthouse-exec-agent
+sudo systemctl daemon-reload
+sudo udevadm control --reload
+```
+
+and `/etc/nvfwd/account.conf`, if it wasn't there before. The next image with the agent brings it back.
 
 ## Flips and adaptive sync
 

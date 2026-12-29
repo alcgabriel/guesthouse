@@ -24,7 +24,7 @@ people() {
         '$3 >= first && $3 <= last && $7 !~ /\/(nologin|false)$/ { print $1 }' "$root/etc/passwd"
 }
 
-# Whom a command that isn't for root runs as. Ubuntu's install wrote that down. In a Linux someone installed it's
+# Whom a command without --admin runs as. Ubuntu's install wrote that down. In a Linux someone installed it's
 # who ran the setup with sudo, or else the one person with an account. With more than one, nobody is guessed.
 name_the_user() {
     local user=
@@ -33,7 +33,7 @@ name_the_user() {
     user=${SUDO_USER:-}
     [ -n "$user" ] && [ "$user" != root ] || user=$(people)
     if [[ ! $user =~ $name_pattern ]] || [ "$user" = root ]; then
-        echo "Commands from the host only run as root so far. For the others, write user=NAME to /etc/nvfwd/account.conf."
+        echo "Commands from the host only run with --admin so far. For the others, write user=NAME to /etc/nvfwd/account.conf."
         return 0
     fi
     mkdir -p "$(dirname "$account_file")"

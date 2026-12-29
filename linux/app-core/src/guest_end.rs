@@ -107,6 +107,22 @@ impl GuestEnd {
         self.forward().map(|(_, port)| port)
     }
 
+    /// The loopback port the machine's QEMU (or verified `net-helper`) forwards to the guest's
+    /// port, verified to be actively listened on in `/proc/net/tcp` exclusively by that process, or
+    /// `None` when the machine has no such forward.
+    pub(crate) fn verified_forwarded_from(&self) -> io::Result<Option<u16>> {
+        let (monitor_pid, port) = match self.forward()? {
+            (pid, Some(port)) => (pid, port),
+            (_, None) => return Ok(None),
+        };
+        let table = fs::read_to_string(self.processes.join("net/tcp"))?;
+        let listeners = listeners_on(&table, port);
+        if listeners.is_empty() || !listeners.iter().all(|end| self.holds(monitor_pid, port, *end)) {
+            return Err(refused("the port is not the machine's QEMU's"));
+        }
+        Ok(Some(port))
+    }
+
     /// The slot's folder, where QEMU's monitor is, and the sockets and logs of this run beside it.
     pub fn run_folder(&self) -> &Path {
         self.monitor.parent().unwrap_or_else(|| Path::new("/"))
@@ -252,6 +268,9 @@ struct FarEnd {
     inode: u64,
 }
 
+/// `TCP_LISTEN` state in `/proc/net/tcp`.
+const TCP_LISTEN_STATE: &str = "0A";
+
 /// The socket at the other end of a loopback connection from `local` to `port`, as the kernel's table of
 /// TCP sockets has it.
 fn far_end(table: &str, port: u16, local: u16) -> Option<FarEnd> {
@@ -265,6 +284,29 @@ fn far_end(table: &str, port: u16, local: u16) -> Option<FarEnd> {
         }
         Some(FarEnd { uid: fields.get(7)?.parse().ok()?, inode: fields.get(9)?.parse().ok()? })
     })
+}
+
+/// Every listening socket on `127.0.0.1:<port>` (with a non-zero inode) in the kernel's table of
+/// TCP sockets.
+fn listeners_on(table: &str, port: u16) -> Vec<FarEnd> {
+    let loopback = u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets());
+    let here = format!("{loopback:08X}:{port:04X}");
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let listening = fields.get(1) == Some(&here.as_str())
+                && fields.get(2) == Some(&"00000000:0000")
+                && fields.get(3) == Some(&TCP_LISTEN_STATE);
+            if !listening {
+                return None;
+            }
+            let uid = fields.get(7)?.parse().ok()?;
+            let inode = fields.get(9)?.parse().ok()?;
+            (inode != 0).then_some(FarEnd { uid, inode })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -345,6 +387,60 @@ mod tests {
             assert_eq!(far_end(table, 18765, 0xA002), Some(FarEnd { uid: 1000, inode: 4242 }));
             assert_eq!(far_end(table, 18765, 0xA003), None);
         }
+    }
+
+    #[test]
+    fn listeners_on_reads_only_loopback_listen_sockets_with_inode() {
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+            0: 0100007F:494D 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 0 1 0000\n\
+            1: 0100007F:494D 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4242 1 0000\n\
+            2: 0100007F:494D 0100007F:A002 01 00000000:00000000 00:00000000 00000000  1000        0 5555 1 0000\n\
+            3: 00000000:494D 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 6666 1 0000\n";
+        if cfg!(target_endian = "little") {
+            assert_eq!(listeners_on(table, 18765), vec![FarEnd { uid: 1000, inode: 4242 }]);
+            assert!(listeners_on(table, 18766).is_empty());
+        }
+    }
+
+    #[test]
+    fn verified_forwarded_from_checks_listener_owner_without_connecting() {
+        use crate::testing::UnheardPort;
+
+        // 1. QEMU (this process) owns the listening socket: verified with zero TCP connections.
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let vm = machine(&context, "vm");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _qemu = act_as_qemu(&context, &vm, None, &[(AGENT, port)]);
+        assert_eq!(GuestEnd::agent(&context, &vm, None).verified_forwarded_from().unwrap(), Some(port));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            ErrorKind::WouldBlock,
+            "verification must not connect to the forwarded port"
+        );
+
+        // 2. A guest port with no forward returns Ok(None).
+        assert_eq!(GuestEnd::new(&context, &vm, None, AGENT + 1).verified_forwarded_from().unwrap(), None);
+
+        // 3. Another process listens on the reported port: refused.
+        let scratch_other = Scratch::new();
+        let context_other = scratch_context(&scratch_other);
+        let vm_other = machine(&context_other, "vm");
+        let (mut other, other_port) = other_listener();
+        let _qemu_other = act_as_qemu(&context_other, &vm_other, None, &[(AGENT, other_port)]);
+        assert!(GuestEnd::agent(&context_other, &vm_other, None).verified_forwarded_from().is_err());
+        let _ = other.kill();
+        let _ = other.wait();
+
+        // 4. Nobody listens on the reported port: refused.
+        let scratch_unheard = Scratch::new();
+        let context_unheard = scratch_context(&scratch_unheard);
+        let vm_unheard = machine(&context_unheard, "vm");
+        let unheard = UnheardPort::take();
+        let _qemu_unheard = act_as_qemu(&context_unheard, &vm_unheard, None, &[(AGENT, unheard.port)]);
+        assert!(GuestEnd::agent(&context_unheard, &vm_unheard, None).verified_forwarded_from().is_err());
     }
 
     #[test]
@@ -621,6 +717,7 @@ mod tests {
         write_fwds(port, helper_pid, started);
         fs::write(notes.join(BUS_NET_PID_FILE), format!("{helper_pid} {started}\n")).unwrap();
 
+        assert_eq!(GuestEnd::agent(&context, &vm, None).verified_forwarded_from().unwrap(), Some(port));
         let mut stream = GuestEnd::agent(&context, &vm, None).connect(Duration::from_secs(2)).unwrap();
         stream.write_all(b"native-ok").unwrap();
         drop(stream);
@@ -633,6 +730,7 @@ mod tests {
         let started2 = setup_helper_proc(helper2_pid, &run.join(NET_HELPER_SOCKET));
         write_fwds(port2, helper2_pid, started2);
         fs::write(notes.join(BUS_NET_PID_FILE), format!("{helper2_pid} {}\n", started2 + 1)).unwrap();
+        assert!(GuestEnd::agent(&context, &vm, None).verified_forwarded_from().is_err());
         assert!(GuestEnd::agent(&context, &vm, None).connect(Duration::from_secs(2)).is_err());
         let said2 = String::from_utf8(helper2.wait_with_output().unwrap().stdout).unwrap();
         assert!(said2.contains("heard 0\n"), "mismatched start_time must send nothing: {said2}");
@@ -643,6 +741,7 @@ mod tests {
         let started3 = setup_helper_proc(helper3_pid, &scratch.path("other-slot/bus-net.sock"));
         write_fwds(port3, helper3_pid, started3);
         fs::write(notes.join(BUS_NET_PID_FILE), format!("{helper3_pid} {started3}\n")).unwrap();
+        assert!(GuestEnd::agent(&context, &vm, None).verified_forwarded_from().is_err());
         assert!(GuestEnd::agent(&context, &vm, None).connect(Duration::from_secs(2)).is_err());
         let said3 = String::from_utf8(helper3.wait_with_output().unwrap().stdout).unwrap();
         assert!(said3.contains("heard 0\n"), "wrong socket path must send nothing: {said3}");
@@ -654,6 +753,7 @@ mod tests {
         write_fwds(port4, helper4_pid, started4);
         let _ = fs::remove_file(notes.join(BUS_NET_PID_FILE));
         fs::write(run.join(BUS_NET_PID_FILE), format!("{helper4_pid} {started4}\n")).unwrap();
+        assert!(GuestEnd::agent(&context, &vm, None).verified_forwarded_from().is_err());
         assert!(GuestEnd::agent(&context, &vm, None).connect(Duration::from_secs(2)).is_err());
         let said4 = String::from_utf8(helper4.wait_with_output().unwrap().stdout).unwrap();
         assert!(said4.contains("heard 0\n"), "run-folder pid note must never be trusted: {said4}");
@@ -668,6 +768,8 @@ mod tests {
             let started = setup_helper(pid, &run.join(NET_HELPER_SOCKET), &word);
             write_fwds(port, pid, started);
             fs::write(notes.join(BUS_NET_PID_FILE), format!("{pid} {started}\n")).unwrap();
+            let verified = GuestEnd::agent(&context, &vm, None).verified_forwarded_from();
+            assert_eq!(verified.is_ok(), reached, "verified {word}: {verified:?}");
             let connected = GuestEnd::agent(&context, &vm, None).connect(Duration::from_secs(2));
             assert_eq!(connected.is_ok(), reached, "{word}: {connected:?}");
             if let Ok(mut stream) = connected {

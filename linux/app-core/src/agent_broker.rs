@@ -8,6 +8,7 @@
 
 use crate::context::Context;
 use crate::daemon::detached;
+use crate::guest_exec::connect::AGENT_BACK_WITHIN;
 use crate::monitor::MAIN_SOCKET;
 use crate::own_socket::{self, Full};
 use crate::paths::notes_beside;
@@ -32,6 +33,8 @@ use std::time::{Duration, Instant};
 pub const PROGRAM: &str = "guesthouse-agent-broker";
 pub const CLIENT_SOCKET: &str = "agent.sock";
 pub const PID_FILE: &str = "agent-broker.pid";
+/// Beside that, from the end of one session with the guest to the next.
+const AWAY_FILE: &str = "agent-away";
 
 const PROC: &str = "/proc";
 const CONNECT_RETRY: Duration = Duration::from_millis(250);
@@ -47,6 +50,9 @@ const VM_GONE_AFTER: Duration = Duration::from_secs(3);
 /// there is gone. It never goes through a link to another VM's socket. A guest that doesn't answer the HELLO in
 /// time gets another on a new connection, for as long as that takes: its agent may start late, or have lost the
 /// first one with an end of its own.
+///
+/// From the end of a session to the next one a note beside the run folder tells a client to wait for that. Without
+/// it and without a `client_socket`, the machine has no agent that is worth waiting for.
 pub fn run_bridge(guest_socket: &Path, client_socket: &Path, stop: &AtomicBool) -> io::Result<()> {
     bridge(guest_socket, &config_for(guest_socket, client_socket), stop)
 }
@@ -68,6 +74,7 @@ pub(crate) fn may_say_something(run_folder: &Path) -> bool {
 
 fn bridge(guest_socket: &Path, config: &BrokerConfig, stop: &AtomicBool) -> io::Result<()> {
     let parent = guest_socket.parent();
+    let away = config.socket_path.parent().map(AwayNote::beside);
     let mut was_there = false;
     let mut gone_since: Option<Instant> = None;
     while !stop.load(Ordering::SeqCst) {
@@ -100,6 +107,7 @@ fn bridge(guest_socket: &Path, config: &BrokerConfig, stop: &AtomicBool) -> io::
                 continue;
             }
         };
+        away.iter().for_each(AwayNote::take_back);
         while broker.is_alive() && !stop.load(Ordering::SeqCst) {
             if let Some(dir) = parent
                 && !dir.as_os_str().is_empty()
@@ -109,9 +117,46 @@ fn bridge(guest_socket: &Path, config: &BrokerConfig, stop: &AtomicBool) -> io::
             }
             thread::sleep(ALIVE_POLL);
         }
+        // Before the socket goes, so whoever looks for either finds one of the two.
+        away.iter().for_each(AwayNote::leave);
         broker.shutdown();
     }
+    away.iter().for_each(AwayNote::take_back);
     Ok(())
+}
+
+/// Says that the guest's agent was there until a moment ago and that its broker waits for the next one. It names
+/// the broker as [`PID_FILE`] does, so one that was killed tells nobody to wait, and is beside the run folder for
+/// the same reason.
+pub(crate) struct AwayNote(PathBuf);
+
+impl AwayNote {
+    pub(crate) fn beside(run_folder: &Path) -> Self {
+        Self(notes_beside(run_folder).join(AWAY_FILE))
+    }
+
+    pub(crate) fn leave(&self) {
+        if let Some(broker) = note_of(std::process::id()) {
+            let _ = fs::write(&self.0, broker);
+        }
+    }
+
+    /// Not the one of another broker, which may be waiting for its own guest by now.
+    fn take_back(&self) {
+        let left = fs::read_to_string(&self.0).ok();
+        if left.is_some() && left == note_of(std::process::id()) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
+
+/// Whether the broker of `run_folder` had a session with a guest's agent until a moment ago, and waits for the
+/// next one: the agent makes way for another one, it died, or the guest restarts.
+pub fn is_between_agents(run_folder: &Path) -> bool {
+    let AwayNote(note) = AwayNote::beside(run_folder);
+    let since = fs::symlink_metadata(&note).and_then(|note| note.modified());
+    since.is_ok_and(|since| since.elapsed().is_ok_and(|since| since < AGENT_BACK_WITHIN))
+        && verified_noted_pid(Path::new(PROC), &note).is_some()
 }
 
 /// Spawns `guesthouse-agent-broker` for a VM with the agent's port if the binary is among this app's own
@@ -161,7 +206,7 @@ fn note_of(pid: u32) -> Option<String> {
 
 /// Stops any `guesthouse-agent-broker` noted for `run_folder`, and leaves no `agent.sock`.
 /// `guesthouse-vmm` listens at that name too, for its bus' stream to a guest's agent, which speaks no v2:
-/// a client would take it for the broker's, and wait for an answer.
+/// `exec` would take it for the broker's, and wait for an answer.
 ///
 /// The broker is gone when this comes back, so nothing of it can get in the way of what is started next.
 pub fn stop(run_folder: &Path) {
@@ -171,6 +216,7 @@ pub fn stop(run_folder: &Path) {
     }
     let _ = fs::remove_file(pid_path);
     let _ = fs::remove_file(run_folder.join(CLIENT_SOCKET));
+    let _ = fs::remove_file(AwayNote::beside(run_folder).0);
 }
 
 /// The broker of the note, if it is still that process and serves `run_folder`. Its pid may be another
@@ -202,6 +248,10 @@ fn is_broker_of(pid: u32, run_folder: &Path) -> bool {
     words.iter().any(|word| Path::new(&**word).ends_with(PROGRAM))
         && words.contains(&client_socket.to_string_lossy())
 }
+
+#[cfg(test)]
+#[path = "agent_broker_client_tests.rs"]
+mod client_tests;
 
 #[cfg(test)]
 mod tests {
@@ -277,6 +327,58 @@ mod tests {
             guest.join().unwrap().unwrap();
         });
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Whoever asks for something in between waits for the next agent, and for no longer than that takes.
+    #[test]
+    fn the_time_between_two_agents_is_noted_and_no_other() {
+        let scratch = Scratch::new();
+        let run = scratch.path("run");
+        fs::create_dir_all(&run).unwrap();
+        fs::create_dir_all(notes_beside(&run)).unwrap();
+        let (guest_sock, client_sock) = (run.join(AGENT_V2_SOCKET), run.join(CLIENT_SOCKET));
+        let vm = UnixListener::bind(&guest_sock).unwrap();
+        let stop = AtomicBool::new(false);
+        let config =
+            BrokerConfig { hello_wait: Duration::from_millis(300), ..BrokerConfig::new(&client_sock) };
+        let wait_until = |what: &str, is_so: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while !is_so() {
+                assert!(Instant::now() < end, "{what}");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        thread::scope(|scope| {
+            let bridge = scope.spawn(|| bridge(&guest_sock, &config, &stop));
+            // One that doesn't answer yet is none that could come back.
+            drop(vm.accept().unwrap());
+            for number in 0..2 {
+                let (conn, _) = vm.accept().unwrap();
+                assert_eq!(is_between_agents(&run), number > 0, "before the first nothing is to come back");
+                let (reader, writer) = (conn.try_clone().unwrap(), conn.try_clone().unwrap());
+                let guest = scope.spawn(|| run_mock_guest(Box::new(reader), Box::new(writer)));
+                wait_until("no session", &|| client_sock.exists() && !is_between_agents(&run));
+                conn.shutdown(std::net::Shutdown::Both).unwrap();
+                let _ = guest.join().unwrap();
+            }
+            wait_until("the session goes on", &|| !client_sock.exists());
+            assert!(is_between_agents(&run), "one of the two is always there");
+            // An answer that doesn't come changes nothing about that.
+            drop(vm.accept().unwrap());
+            let _connection = vm.accept().unwrap();
+            assert!(is_between_agents(&run) && !client_sock.exists());
+            stop.store(true, Ordering::SeqCst);
+            bridge.join().unwrap().unwrap();
+        });
+        let note = AwayNote::beside(&run);
+        assert!(!note.0.exists() && !client_sock.exists());
+        note.leave();
+        assert!(is_between_agents(&run));
+        let left = fs::File::options().write(true).open(&note.0).unwrap();
+        left.set_modified(std::time::SystemTime::now() - AGENT_BACK_WITHIN).unwrap();
+        assert!(!is_between_agents(&run), "it isn't waited for without an end");
+        super::stop(&run);
+        assert!(!note.0.exists());
     }
 
     #[test]
@@ -395,6 +497,24 @@ mod tests {
             assert!(left_alone, "one of {}", serves.display());
             assert!(!note_beside(&own).exists());
         }
+    }
+
+    #[test]
+    fn a_note_of_another_broker_counts_for_as_long_as_that_one_runs() {
+        let scratch = Scratch::new();
+        let run = scratch.path("run");
+        let mut other = pretend_broker(&scratch, &run, "");
+        let away = AwayNote::beside(&run);
+        fs::create_dir_all(notes_beside(&run)).unwrap();
+        fs::write(&away.0, note_of(other.id()).unwrap()).unwrap();
+        // One that is over by now takes back its own and no more.
+        away.take_back();
+        let is_awaited = is_between_agents(&run);
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert!(is_awaited && !is_between_agents(&run), "one that was killed has nobody wait");
+        stop(&run);
+        assert!(!away.0.exists());
     }
 
     #[test]
