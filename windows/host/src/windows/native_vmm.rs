@@ -126,6 +126,8 @@ const SETS_UP: &str =
     "This start installs Linux from its installer. The machine turns itself off when it's done.";
 const PLAIN_DESKTOP: &str = "Its desktop has no graphics card on Guesthouse's own VMM, so the processor draws it, on a \
                              plain screen of 800 by 600.";
+const GPU_DESKTOP: &str =
+    "Its desktop runs on the plain display while its graphics card is available over /dev/dxg.";
 
 /// What machines are run with.
 #[derive(Debug, Clone)]
@@ -617,7 +619,9 @@ fn ready(settings: &BootSettings, held_shares: &HeldShares, running: &Running) -
     let (camera, of_camera) =
         camera::that_may_film(wanted, &heard_by, host::has_few_rights(), &camera::windows_folder());
     let sets_up = is_setting_up(&record).then(|| Event::Note(SETS_UP.into()));
-    let desktop = (record.desktop.is_some() && boot_gpu.is_none()).then(|| Event::Note(PLAIN_DESKTOP.into()));
+    let desktop = record.desktop.is_some().then(|| {
+        if boot_gpu.is_none() { Event::Note(PLAIN_DESKTOP.into()) } else { Event::Note(GPU_DESKTOP.into()) }
+    });
     let gpu_note = match (&card, boot_gpu) {
         (Some(card), Some(_)) => Some(Event::Note(format!("It has {} by GPU-PV.", card.name))),
         (Some(_), None) if record.guest == Guest::Windows && !record.installed => Some(Event::Note(
