@@ -190,9 +190,9 @@ fn a_machine_is_put_on_the_native_backend_and_back_by_its_switch() {
     main.handle_ui_action(UiAction::HardwareToggleNative);
     assert_eq!(shown(&main), (true, true, true));
     let asked = main.draft.as_ref().unwrap().settings().unwrap();
-    // Its card goes with it, as the VMM has none for a machine yet.
+    // Its card stays as the default now that the VMM runs machines with a card.
     let was = forms::settings_of(&machine());
-    assert_eq!(asked, MachineSettings { vmm_backend: VmmBackend::Native, card: Card::None, ..was });
+    assert_eq!(asked, MachineSettings { vmm_backend: VmmBackend::Native, card: Card::Default, ..was });
     main.handle_ui_action(UiAction::SaveHardware);
     assert_eq!(main.machine().unwrap().vmm_backend, VmmBackend::Native);
 
