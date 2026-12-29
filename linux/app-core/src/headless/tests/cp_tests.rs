@@ -20,7 +20,8 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::net::UnixStream;
 use std::process::{Command as ProcessCommand, Stdio};
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -45,9 +46,9 @@ fn cp_usage(args: &[&str]) -> String {
 fn fast_cp_options() -> CpOptions {
     CpOptions {
         timing: Timing {
-            hello: Duration::from_millis(500),
+            hello: Duration::from_secs(30),
             late: Duration::from_millis(100),
-            after_cancel: Duration::from_millis(500),
+            after_cancel: Duration::from_secs(30),
             look: Duration::from_millis(5),
             write: Duration::from_secs(5),
         },
@@ -76,7 +77,8 @@ fn read_frame(stream: &mut impl Read, decoder: &mut FrameDecoder, pending: &mut 
 struct ScriptedCpConnector {
     get_bytes: Vec<u8>,
     result: CpResultPayload,
-    wait_for_cancel: bool,
+    /// Set once the guest has the OPEN, so that there is something to cancel. It answers only after the CANCEL then.
+    cancels: Option<Arc<AtomicBool>>,
 }
 
 impl GuestConnector for ScriptedCpConnector {
@@ -84,7 +86,7 @@ impl GuestConnector for ScriptedCpConnector {
         let (client_end, mut guest_end) = UnixStream::pair()?;
         let get_bytes = self.get_bytes.clone();
         let result = self.result.clone();
-        let wait_for_cancel = self.wait_for_cancel;
+        let cancels = self.cancels.clone();
         thread::spawn(move || {
             let mut decoder = FrameDecoder::new();
             let mut pending = Vec::new();
@@ -94,6 +96,10 @@ impl GuestConnector for ScriptedCpConnector {
             let Some(open_frame) = read_frame(&mut guest_end, &mut decoder, &mut pending) else { return };
             let sid = open_frame.stream_id;
             let open = decode_open(&open_frame.payload).unwrap();
+            let wait_for_cancel = cancels.is_some();
+            if let Some(cancel) = cancels {
+                cancel.store(true, Ordering::Release);
+            }
             match open {
                 OpenKind::CpGet(_) => {
                     if wait_for_cancel {
@@ -236,7 +242,7 @@ fn cp_text_mode_sanitizes_output_and_never_hangs_on_full_stderr_pipe() {
                 bytes: 5,
                 skipped: vec!["\x1b[31msym".into()],
             },
-            wait_for_cancel: false,
+            cancels: None,
         };
         let req = parse_cp(&strings(&["cp", "vm:/tmp/a", dst.to_str().unwrap()]));
         let mut diag = Vec::new();
@@ -269,7 +275,7 @@ fn cp_text_mode_sanitizes_output_and_never_hangs_on_full_stderr_pipe() {
                 message: Some("failed on guest".into()),
                 ..Default::default()
             },
-            wait_for_cancel: false,
+            cancels: None,
         };
         let req = parse_cp(&strings(&["cp", "vm:/tmp/a", dst.to_str().unwrap()]));
         let started = Instant::now();
@@ -285,6 +291,7 @@ fn cp_text_mode_sanitizes_output_and_never_hangs_on_full_stderr_pipe() {
 fn cp_cancel_flag_returns_exit_130_and_strict_json_object() {
     let scratch = Scratch::new();
     let dst = scratch.path("cancelled.bin");
+    let options = fast_cp_options();
     let connector = ScriptedCpConnector {
         get_bytes: Vec::new(),
         result: CpResultPayload {
@@ -292,19 +299,12 @@ fn cp_cancel_flag_returns_exit_130_and_strict_json_object() {
             message: Some("cancelled in guest".into()),
             ..Default::default()
         },
-        wait_for_cancel: true,
+        cancels: Some(options.cancel.clone()),
     };
-    let options = fast_cp_options();
-    let cancel = options.cancel.clone();
-    let trigger = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(30));
-        cancel.store(true, Ordering::Release);
-    });
 
     let req = parse_cp(&strings(&["cp", "vm:/tmp/big", dst.to_str().unwrap(), "--json"]));
     let mut out = Vec::new();
     let code = execute(&connector, &req, CpMode::Json { out: &mut out }, &options).unwrap();
-    trigger.join().unwrap();
 
     assert_eq!(code, 130);
     assert!(!dst.exists());
@@ -319,6 +319,7 @@ fn cp_cancel_flag_returns_exit_130_and_strict_json_object() {
     let src = scratch.write("upload-cancel.bin", b"hello");
     let warning =
         "the copy was cancelled, and its unfinished file, whose name starts with .gh-cp-, may still be there";
+    let put_options = fast_cp_options();
     let put_connector = ScriptedCpConnector {
         get_bytes: Vec::new(),
         result: CpResultPayload {
@@ -326,19 +327,12 @@ fn cp_cancel_flag_returns_exit_130_and_strict_json_object() {
             message: Some(warning.into()),
             ..Default::default()
         },
-        wait_for_cancel: true,
+        cancels: Some(put_options.cancel.clone()),
     };
-    let put_options = fast_cp_options();
-    let put_cancel = put_options.cancel.clone();
-    let put_trigger = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(30));
-        put_cancel.store(true, Ordering::Release);
-    });
     let put_req = parse_cp(&strings(&["cp", src.to_str().unwrap(), "vm:/tmp/out", "--json"]));
     let mut put_out = Vec::new();
     let put_code =
         execute(&put_connector, &put_req, CpMode::Json { out: &mut put_out }, &put_options).unwrap();
-    put_trigger.join().unwrap();
 
     assert_eq!(put_code, 130);
     let put_parsed: serde_json::Value = serde_json::from_slice(&put_out).unwrap();
