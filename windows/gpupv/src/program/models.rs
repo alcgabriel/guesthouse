@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use guesthouse_messages::allocation::AllocationEntry;
 
 use super::Session;
+use crate::Vendor;
 use crate::copier::wire::{Model, NotMade, is_direct3ds};
 use crate::picture::{InRows, Said, in_blocks, in_rows, next_number};
 
@@ -26,9 +27,10 @@ const MOST_IN_VAIN: u32 = 3;
 #[derive(Default)]
 pub(super) struct Models(AtomicU32);
 
-/// What Direct3D wrote, and the rows that it's for, if it's for some.
+/// What Direct3D wrote, optional resource driver data, and the rows that it's for, if it's for some.
 pub(super) struct ForPicture {
     pub data: Vec<u8>,
+    pub resource_data: Vec<u8>,
     pub pitch: Option<u32>,
 }
 
@@ -57,17 +59,28 @@ impl Session {
         if !is_asked || !(Model { number: 0, size, pitch }).is_right() {
             return None;
         }
+        let use_primary = vendor == Vendor::Intel && pitch.is_none();
         let begun = Instant::now();
         let why = loop {
             let (says, said) = mpsc::channel();
-            let model = Model { number: next_number(), size, pitch };
-            copier.model(
-                model,
-                Box::new(move |how| {
-                    // Nobody listens any more if it took too long.
-                    let _ = says.send(how);
-                }),
-            );
+            if use_primary {
+                copier.primary(
+                    next_number(),
+                    size,
+                    Box::new(move |how| {
+                        let _ = says.send(how);
+                    }),
+                );
+            } else {
+                let model = Model { number: next_number(), size, pitch };
+                copier.model(
+                    model,
+                    Box::new(move |how| {
+                        // Nobody listens any more if it took too long.
+                        let _ = says.send(how);
+                    }),
+                );
+            }
             let left = PATIENCE.saturating_sub(begun.elapsed());
             match said.recv_timeout(left) {
                 Ok(Said::Model(data)) if is_direct3ds(&data) => {
@@ -78,7 +91,22 @@ impl Session {
                         data.len(),
                         begun.elapsed().as_millis()
                     ));
-                    return Some(ForPicture { data, pitch });
+                    return Some(ForPicture { data, resource_data: Vec::new(), pitch });
+                }
+                Ok(Said::Primary(primary)) if is_direct3ds(&primary.runtime) => {
+                    self.models.0.store(0, Ordering::Relaxed);
+                    self.say(format_args!(
+                        "a screen's surface of {width}x{height} is made with what Direct3D writes about {what}, {} \
+                         bytes and {} bytes of resource data after {} ms",
+                        primary.runtime.len(),
+                        primary.resource.len(),
+                        begun.elapsed().as_millis()
+                    ));
+                    return Some(ForPicture {
+                        data: primary.runtime,
+                        resource_data: primary.resource,
+                        pitch: None,
+                    });
                 }
                 Ok(Said::Not(NotMade::NotYet, _)) if begun.elapsed() + AGAIN_AFTER < PATIENCE => {
                     thread::sleep(AGAIN_AFTER);

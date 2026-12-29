@@ -139,6 +139,7 @@ impl Copier {
                 asks.present(Order { number, surface, size, part, pitch, within });
             }
             Word::Model(model) => asks.model(model),
+            Word::Primary { number, size } => asks.primary(number, size),
             word => return Err(io::Error::other(format!("{word:?} isn't for the VMM"))),
         }
         Ok(())

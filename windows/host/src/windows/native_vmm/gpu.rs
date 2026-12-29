@@ -48,6 +48,7 @@ pub(super) fn to_which(card: GpuCard) -> Which {
     let vendor = match card.vendor {
         GpuVendor::Amd => Vendor::Amd,
         GpuVendor::Nvidia => Vendor::Nvidia,
+        GpuVendor::Intel => Vendor::Intel,
     };
     let at = card.at.map(|(bus, device, function)| Place {
         bus: u32::from(bus),

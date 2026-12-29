@@ -660,3 +660,56 @@ fn present_copy_on_warp_reads_back_exact_pixels() {
         .unwrap();
     assert_eq!(got, pixels);
 }
+
+#[test]
+fn intel_tiling_geometry_and_smaller_tiling_are_checked() {
+    use intel::allocation::{OBJECT_SIZE, OBJECT_SIZE_COMPACT, RESOURCE_2D, at, info_flag, tile_mode};
+    use intel::bytes::{put_dword, put_qword};
+
+    let make = |len: usize, pitch: u64, bytes: u64, info_flags: u64, mode: u32| {
+        let mut data = vec![0u8; len];
+        put_dword(&mut data, at::SURFACE, RESOURCE_2D);
+        put_dword(&mut data, at::FORMAT, 0x17);
+        put_dword(&mut data, at::BITS_PER_PIXEL, 32);
+        put_qword(&mut data, at::INFO_FLAGS, info_flags);
+        put_qword(&mut data, at::BASE_WIDTH, 1920);
+        put_dword(&mut data, at::BASE_HEIGHT, 1080);
+        put_qword(&mut data, at::PITCH, pitch);
+        put_qword(&mut data, at::SIZE, bytes);
+        put_dword(&mut data, at::TILE_MODE, mode);
+        data
+    };
+
+    let tile4 = make(OBJECT_SIZE, 7680, 0x7f_8000, info_flag::TILE_4, tile_mode::TILE4);
+    assert_eq!(needed(Some(Vendor::Intel), &tile4, (1920, 1080)), Ok(0x7f_8000));
+    assert!(intel_smaller_tiling(&tile4));
+
+    let tile64 = make(OBJECT_SIZE, 7680, 0x87_0000, info_flag::TILE_64, tile_mode::TILE_64_2D_32BPE);
+    assert_eq!(needed(Some(Vendor::Intel), &tile64, (1920, 1080)), Ok(0x87_0000));
+    assert!(!intel_smaller_tiling(&tile64));
+
+    let tilex = make(OBJECT_SIZE, 7680, 7680 * 1080, 0, tile_mode::LEGACY_TILE_X);
+    assert_eq!(needed(Some(Vendor::Intel), &tilex, (1920, 1080)), Ok(7680 * 1080));
+    assert!(intel_smaller_tiling(&tilex));
+
+    let linear = make(OBJECT_SIZE, 7680, 7680 * 1080, info_flag::LINEAR, 0);
+    assert_eq!(needed(Some(Vendor::Intel), &linear, (1920, 1080)), Ok(7680 * 1080));
+    assert!(intel_smaller_tiling(&linear));
+
+    let compact = make(OBJECT_SIZE_COMPACT, 7680, 0x7f_8000, info_flag::TILE_4, tile_mode::TILE4);
+    assert_eq!(needed(Some(Vendor::Intel), &compact, (1920, 1080)), Ok(0x7f_8000));
+    assert!(intel_smaller_tiling(&compact));
+
+    let unknown = make(OBJECT_SIZE, 7680, 0x87_0000, 0, 99);
+    assert_eq!(needed(Some(Vendor::Intel), &unknown, (1920, 1080)), Ok(0x87_0000));
+    assert!(!intel_smaller_tiling(&unknown));
+
+    let small_bytes = make(OBJECT_SIZE, 7680, 0x7f_0000, info_flag::TILE_4, tile_mode::TILE4);
+    assert!(needed(Some(Vendor::Intel), &small_bytes, (1920, 1080)).unwrap_err().contains("0x7f8000"));
+
+    let small_pitch = make(OBJECT_SIZE, 7000, 0x87_0000, info_flag::TILE_4, tile_mode::TILE4);
+    assert!(needed(Some(Vendor::Intel), &small_pitch, (1920, 1080)).unwrap_err().contains("for a row of"));
+
+    let small_unknown = make(OBJECT_SIZE, 7680, 0x7e_8000, 0, 99);
+    assert!(needed(Some(Vendor::Intel), &small_unknown, (1920, 1080)).unwrap_err().contains("0x7e9000"));
+}

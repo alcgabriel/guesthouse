@@ -2428,6 +2428,7 @@ dependencies = [
  "guesthouse-daemon",
  "guesthouse-messages",
  "guesthouse-sensors",
+ "guesthouse-surface-data-core",
  "libc",
  "log",
 ]

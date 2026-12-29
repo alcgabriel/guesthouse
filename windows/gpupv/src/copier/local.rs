@@ -85,6 +85,9 @@ impl Asker for Ear {
             Word::Presented { number, .. } => (number, Said::Presented),
             Word::NotCopied { number, kind, why } => (number, Said::Not(kind, why)),
             Word::Modelled { number, data } => (number, Said::Model(data)),
+            Word::PrimaryData { number, allocation, resource, runtime } => {
+                (number, Said::Primary(crate::picture::PrimaryData { allocation, resource, runtime }))
+            }
             Word::Begun { number } => return heard.waiting.get_mut(&number).unwrap()(Said::Begun),
             word => panic!("{word:?}"),
         };
@@ -171,5 +174,10 @@ impl Copier for Local {
     fn model(&self, model: Model, say: CopierSays) {
         self.heard.lock().unwrap().waiting.insert(model.number, say);
         self.caller.model(model);
+    }
+
+    fn primary(&self, number: u64, size: (u32, u32), say: CopierSays) {
+        self.heard.lock().unwrap().waiting.insert(number, say);
+        self.caller.primary(number, size);
     }
 }

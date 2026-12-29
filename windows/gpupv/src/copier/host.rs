@@ -170,6 +170,7 @@ enum Task {
     Copy(Order),
     Present(Order),
     Model(Model),
+    Primary { number: u64, size: (u32, u32) },
 }
 
 impl Task {
@@ -177,6 +178,7 @@ impl Task {
         match self {
             Self::Copy(order) | Self::Present(order) => order.number,
             Self::Model(model) => model.number,
+            Self::Primary { number, .. } => *number,
         }
     }
 
@@ -185,6 +187,7 @@ impl Task {
             (self, other),
             (Self::Copy(_) | Self::Present(_), Self::Copy(_) | Self::Present(_))
                 | (Self::Model(_), Self::Model(_))
+                | (Self::Primary { .. }, Self::Primary { .. })
         )
     }
 }
@@ -292,6 +295,10 @@ impl Caller {
 
     pub fn model(&self, model: Model) {
         self.tell(Ask::Task(Task::Model(model)));
+    }
+
+    pub fn primary(&self, number: u64, size: (u32, u32)) {
+        self.tell(Ask::Task(Task::Primary { number, size }));
     }
 
     fn tell(&self, ask: Ask) {
@@ -543,6 +550,7 @@ impl<P: Place, O: Owner> Work<P, O> {
                 order.bytes().is_some() && self.surface(asker, order).is_some()
             }
             Task::Model(model) => model.is_right(),
+            Task::Primary { size, .. } => (Model { number: 0, size: *size, pitch: None }).is_right(),
         };
         if has_one || !is_right || !has_a_place {
             return self.not_made(&job, NotMade::Refused, "the VMM doesn't pass such an order on");
@@ -635,6 +643,7 @@ impl<P: Place, O: Owner> Work<P, O> {
         let running = self.running.as_ref().ok_or_else(|| gone("it"))?;
         let order = match job.task {
             Task::Model(model) => return running.tell(Word::Model(Model { number, ..model })),
+            Task::Primary { size, .. } => return running.tell(Word::Primary { number, size }),
             Task::Copy(order) | Task::Present(order) => order,
         };
         let known = self.askers.get_mut(&job.asker).ok_or_else(|| gone("who asked"))?;
@@ -722,6 +731,12 @@ impl<P: Place, O: Owner> Work<P, O> {
                 if number == ours && is_direct3ds(&data) =>
             {
                 Word::Modelled { number: model.number, data }
+            }
+            (
+                Word::PrimaryData { number, allocation, resource, runtime },
+                Some((ours, Task::Primary { number: orig, .. })),
+            ) if number == ours && is_direct3ds(&runtime) => {
+                Word::PrimaryData { number: orig, allocation, resource, runtime }
             }
             (Word::NotCopied { number, kind, why }, Some((ours, task))) if number == ours => match kind {
                 NotMade::Refused => {

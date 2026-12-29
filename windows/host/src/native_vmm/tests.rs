@@ -545,8 +545,10 @@ fn a_machine_as_the_app_makes_it_is_told_everything_that_is_missing() {
     }
     assert_eq!(refused.matches("; ").count(), 2, "{refused}");
 
-    let gpu_launch =
-        Launch { gpu_card: Some(GpuCard { vendor: GpuVendor::Nvidia, at: Some((1, 0, 0)) }), ..base_launch };
+    let gpu_launch = Launch {
+        gpu_card: Some(GpuCard { vendor: GpuVendor::Nvidia, at: Some((1, 0, 0)) }),
+        ..base_launch.clone()
+    };
     let no_net_no_tpm = BootSettings { tpm: false, network: false, ..settings };
     let installed_win = Record { guest: Guest::Windows, installed: true, ..Record::default() };
     let gpu_needs = needs(&no_net_no_tpm, &installed_win, &gpu_launch).unwrap();
@@ -559,6 +561,14 @@ fn a_machine_as_the_app_makes_it_is_told_everything_that_is_missing() {
     let setup_args: Vec<_> = setup_needs.line.iter().map(|s| s.to_string_lossy().into_owned()).collect();
     assert!(!setup_args.iter().any(|s| s == "--gpu-card"), "{setup_args:?}");
     assert_eq!(setup_needs.gpu_card, None);
+
+    assert_eq!(GpuVendor::from_pci_vendor(0x8086), Some(GpuVendor::Intel));
+    let intel_launch =
+        Launch { gpu_card: Some(GpuCard { vendor: GpuVendor::Intel, at: Some((0, 2, 0)) }), ..base_launch };
+    let intel_needs = needs(&no_net_no_tpm, &installed_win, &intel_launch).unwrap();
+    let intel_args: Vec<_> = intel_needs.line.iter().map(|s| s.to_string_lossy().into_owned()).collect();
+    assert!(intel_args.windows(2).any(|w| w == ["--gpu-card", "intel"]), "{intel_args:?}");
+    assert!(intel_args.windows(2).any(|w| w == ["--gpu-card-at", "00:02.0"]), "{intel_args:?}");
 }
 
 #[test]

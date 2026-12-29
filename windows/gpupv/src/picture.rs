@@ -167,6 +167,9 @@ pub trait Copier: Send + Sync {
 
     /// Asks what Direct3D writes about such a picture's memory. The same goes for this.
     fn model(&self, model: Model, say: CopierSays);
+
+    /// Asks for the host driver's allocation, resource, and Direct3D runtime data of a shared 2D texture.
+    fn primary(&self, _number: u64, _size: bounds::Size, _say: CopierSays) {}
 }
 
 /// For an order or a model. No two in a process have the same.
@@ -178,12 +181,21 @@ pub(crate) fn next_number() -> u64 {
 /// Called on some thread, and shouldn't keep that waiting. After anything but [`Said::Begun`] it isn't called again.
 pub type CopierSays = Box<dyn FnMut(Said) + Send>;
 
+/// Host driver and Direct3D descriptions for a shared 2D texture.
+pub struct PrimaryData {
+    pub allocation: Vec<u8>,
+    pub resource: Vec<u8>,
+    pub runtime: Vec<u8>,
+}
+
 /// How a copy went.
 pub enum Said {
     /// It's under way. Before that it may have waited for the copier to start.
     Begun,
     /// What Direct3D wrote.
     Model(Vec<u8>),
+    /// Host driver and Direct3D descriptions for a shared 2D texture.
+    Primary(PrimaryData),
     /// The picture is at the start of this memory, in rows without gaps. Only until the next copy.
     Copied(Made, Arc<pages::View>),
     /// The desktop picture was copied GPU-to-GPU into a viewer ring slot (zero CPU copy).

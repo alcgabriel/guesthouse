@@ -173,7 +173,7 @@ fn each_present_gets_its_token_back() {
         guest.standin.hold_work(true);
         for number in 1..=3 {
             guest.status(&match vendor {
-                Vendor::Amd => submit(context, &empty_work()),
+                Vendor::Amd | Vendor::Intel => submit(context, &empty_work()),
                 Vendor::Nvidia => super::work::submit_to_queue(queue, number, 0x1000, &[]),
             });
             let token =

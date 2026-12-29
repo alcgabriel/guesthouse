@@ -50,6 +50,7 @@ fn add_this(
     let (kernel, vendor) = match choice {
         GpuCardChoice::Amd => (Kernel::Windows, Vendor::Amd),
         GpuCardChoice::Nvidia => (Kernel::Windows, Vendor::Nvidia),
+        GpuCardChoice::Intel => (Kernel::Windows, Vendor::Intel),
         GpuCardChoice::StandIn => (Kernel::StandIn, Vendor::Amd),
     };
     let place = |at: PciBdf| Place { bus: at.bus.into(), device: at.dev.into(), function: at.func.into() };

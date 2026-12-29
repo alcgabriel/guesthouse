@@ -48,7 +48,7 @@ pub mod wire;
 
 pub(crate) use measure::Measure;
 use measure::{Measured, Not};
-use wire::{Made, Model, NotMade, Order, Screen, Word, bytes_in_rows, is_direct3ds};
+use wire::{MOST_PRIMARY_PART, Made, Model, NotMade, Order, Screen, Word, bytes_in_rows, is_direct3ds};
 
 /// The first argument of the VMM where it is to be this process and nothing else.
 pub const GPU_COPY: &str = "gpu-copy";
@@ -205,7 +205,7 @@ pub(crate) fn serve(
             // No copy is under way, so the card is through with it.
             Word::Forget { surface } => drop(copier.surfaces.remove(&surface)),
             Word::Buffer { handle, .. } => copier.buffer = Some(View::of(own(handle).as_handle())?),
-            Word::Copy(_) | Word::Model(_) | Word::PresentCopy { .. } => {
+            Word::Copy(_) | Word::Model(_) | Word::PresentCopy { .. } | Word::Primary { .. } => {
                 let (number, done) = match word {
                     Word::Copy(order) => {
                         let number = order.number;
@@ -215,6 +215,15 @@ pub(crate) fn serve(
                         let number = model.number;
                         (number, copier.model(&model).map(|data| Word::Modelled { number, data }))
                     }
+                    Word::Primary { number, size } => (
+                        number,
+                        copier.primary(number, size).map(|desc| Word::PrimaryData {
+                            number,
+                            allocation: desc.allocation,
+                            resource: desc.resource,
+                            runtime: desc.runtime,
+                        }),
+                    ),
                     Word::PresentCopy { number, surface, size, pitch, slot, within } => {
                         let res = copier.present_copy(
                             number,
@@ -267,6 +276,31 @@ impl Copier {
         Ok(data)
     }
 
+    fn primary(&self, number: u64, size: Size) -> Result<measure::PrimaryDescription, (NotMade, String)> {
+        let refused = |why: String| (NotMade::Refused, why);
+        if !(Model { number, size, pitch: None }).is_right() {
+            return Err(refused("no card copies such a picture".into()));
+        }
+        let (_made, handle) = self.direct3d.shared_picture(size).map_err(not_read)?;
+        let desc = self.measure.primary_data(handle.as_handle()).map_err(|not| match not {
+            Not::Failed(why) if self.direct3d.is_lost() => (NotMade::Failed, why),
+            Not::Ever(why) | Not::Now(why) | Not::Failed(why) => refused(why),
+        })?;
+        let valid = !desc.allocation.is_empty()
+            && desc.allocation.len() <= MOST_PRIMARY_PART
+            && desc.resource.len() <= MOST_PRIMARY_PART
+            && is_direct3ds(&desc.runtime);
+        if !valid {
+            return Err(refused(format!(
+                "driver returned invalid primary data (alloc={} res={} rt={})",
+                desc.allocation.len(),
+                desc.resource.len(),
+                desc.runtime.len()
+            )));
+        }
+        Ok(desc)
+    }
+
     fn copy(&mut self, order: &Order, before: impl Fn(&Direct3D)) -> Result<Made, (NotMade, String)> {
         let failed = |why: String| (NotMade::Failed, why);
         let begun = Instant::now();
@@ -280,8 +314,8 @@ impl Copier {
         };
         if is_new {
             let handle = surface.handle.as_handle();
-            let is_card = self.measure.is_of_a_card();
             let measured = self.measure.check(handle, order.size, order.pitch, until);
+            let needs_room = self.measure.needs_direct3d_room();
             let is_told = self.told < MOST_TOLD;
             self.told += u32::from(is_told);
             let (width, height) = order.size;
@@ -301,7 +335,7 @@ impl Copier {
                         );
                     }
                     // Direct3D's number may be more than the surface needs, and never less. Windows' renderer takes less.
-                    if is_card {
+                    if needs_room {
                         has_room(there, taken)?;
                     }
                     Ok(known)
@@ -391,8 +425,8 @@ impl Copier {
         };
         if is_new {
             let handle = surface.handle.as_handle();
-            let is_card = self.measure.is_of_a_card();
             let measured = self.measure.check(handle, size, None, until);
+            let needs_room = self.measure.needs_direct3d_room();
             let dummy = Order {
                 number,
                 surface: surface_id,
@@ -408,7 +442,7 @@ impl Copier {
             };
             let opened = match measured {
                 Ok(measured) => open(&self.direct3d, handle, &dummy).and_then(|(known, taken)| {
-                    if is_card {
+                    if needs_room {
                         has_room(measured.there, taken)?;
                     }
                     Ok(known)

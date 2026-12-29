@@ -585,7 +585,7 @@ impl Worker {
             Ok(Said::Copied(made, buffer)) => (made, buffer),
             Ok(Said::Presented) => return Ok(None),
             Ok(Said::Not(kind, why)) => return Err((kind, why)),
-            Ok(Said::Begun | Said::Model(_)) | Err(_) => {
+            Ok(Said::Begun | Said::Model(_) | Said::Primary(_)) | Err(_) => {
                 return Err(failed("nobody says how it went".into()));
             }
         };
