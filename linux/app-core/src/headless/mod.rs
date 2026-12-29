@@ -11,6 +11,7 @@ mod disks;
 mod drive;
 mod host_ram;
 mod idle;
+mod json_out;
 mod make;
 mod mcp_forwarded;
 pub(crate) mod mcp_frames;
@@ -28,6 +29,7 @@ mod programs;
 mod recipes;
 mod setup;
 mod share;
+mod show;
 mod snapshots;
 mod standalone;
 mod steps;
@@ -44,8 +46,10 @@ use crate::network_settings::network_in_use;
 use crate::setup::checks::machine_gpu_warning;
 use crate::slots;
 use crate::tasks::{State, Status, launch, status, still_working};
-use args::{Command, parse};
+use args::{Command, Parsed, parse};
+use json_out::{Output, non_empty};
 use pick::find;
+use serde_json::{Value, json};
 use std::fmt;
 use std::io::{self, Write};
 use std::time::Duration;
@@ -228,20 +232,38 @@ impl From<io::Error> for Problem {
     }
 }
 
-/// Runs what the words ask, writing what a person should read to `out`.
+/// Runs what the words ask, writing what a person should read to `out`, or with `--json` only that.
 pub fn run(context: &Context, arguments: &[String], out: &mut dyn Write) -> std::result::Result<(), Problem> {
-    let mut plain = plain::Plain(out);
-    let out: &mut dyn Write = &mut plain;
-    match parse(arguments)? {
-        Command::Help => writeln!(out, "{USAGE}")?,
+    let mut err = io::stderr();
+    run_io(context, arguments, out, &mut err)
+}
+
+/// The same with a stderr of its own, for tests too.
+fn run_io(
+    context: &Context,
+    arguments: &[String],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> std::result::Result<(), Problem> {
+    let Parsed { command, json } = parse(arguments)?;
+    let mut output = Output::new(json, out, err);
+    dispatch(context, command, &mut output).map_err(|failure| {
+        output.emit_failure_if_needed(&failure);
+        Problem::Failed(failure)
+    })
+}
+
+fn dispatch(context: &Context, command: Command<'_>, out: &mut Output<'_>) -> Result<()> {
+    match command {
+        Command::Help => writeln!(out.plain(), "{USAGE}")?,
         Command::Plugins(change) => plugins::run(context, &change, out)?,
-        Command::List { json } => list(context, json, out)?,
+        Command::List => list(context, out)?,
         Command::Share => share::run(context, out)?,
         Command::HostRam(word) => host_ram::run(context, word, out)?,
         Command::McpScreen(name) => mcp_screen::run(context, &find(context, name)?)?,
         Command::McpPair { machine, seconds } => mcp_pair::run(context, &find(context, machine)?, seconds)?,
         Command::Status(name) => show_status(context, &find(context, name)?, out)?,
-        Command::Show(name) => change::show(context, &find(context, name)?, out)?,
+        Command::Show(name) => show::show(context, &find(context, name)?, out)?,
         Command::Start { name, wait } => start(context, &find(context, name)?, wait, out)?,
         Command::Install { name, wait } => make::install(context, &find(context, name)?, wait, out)?,
         Command::Recipes => recipes::show_all(context, out)?,
@@ -253,9 +275,9 @@ pub fn run(context: &Context, arguments: &[String], out: &mut dyn Write) -> std:
         Command::Continue(name) => pause::go_on(context, &find(context, name)?, out)?,
         Command::RefreshClean(name) => snapshots::refresh_clean(context, &find(context, name)?, out)?,
         Command::Off(name) => stop(context, &find(context, name)?, "force", out)?,
-        Command::Log(name) => show_log(context, &find(context, name)?, out)?,
+        Command::Log(name) => show_log(context, &find(context, name)?, &mut out.plain())?,
         Command::Idle { name, minutes } => idle::run(context, &find(context, name)?, minutes, out)?,
-        Command::Windows { name, json } => windows::run(context, &find(context, name)?, json, out)?,
+        Command::Windows(name) => windows::run(context, &find(context, name)?, out)?,
         Command::App { name, program, start_menu } => {
             app::run(context, &find(context, name)?, program, start_menu, out)?
         }
@@ -263,7 +285,7 @@ pub fn run(context: &Context, arguments: &[String], out: &mut dyn Write) -> std:
         Command::Launcher { name, action, program } => {
             programs::launcher(context, &find(context, name)?, action, program, out)?
         }
-        Command::Standalone(name) => standalone::command(context, &find(context, name)?, out)?,
+        Command::Standalone(name) => standalone::command(context, &find(context, name)?, &mut out.plain())?,
         Command::New { name, options } => make::new_machine(context, name, &options, out)?,
         Command::Set { name, key, value } => change::set(context, find(context, name)?, key, value, out)?,
         Command::Forward { name, change } => change::forward(context, find(context, name)?, &change, out)?,
@@ -299,7 +321,7 @@ pub fn run(context: &Context, arguments: &[String], out: &mut dyn Write) -> std:
     Ok(())
 }
 
-fn kind_word(kind: Kind) -> &'static str {
+pub(super) fn kind_word(kind: Kind) -> &'static str {
     match kind {
         Kind::Windows => "windows",
         Kind::Plain => "plain",
@@ -316,21 +338,23 @@ fn state_text(found: &Status) -> String {
     }
 }
 
-fn list(context: &Context, json: bool, out: &mut dyn Write) -> Result<()> {
+fn list(context: &Context, out: &mut Output<'_>) -> Result<()> {
     crate::duplicate::sweep_abandoned(context);
     let gone = crate::throwaway::delete_finished(context);
-    if !json {
-        for gone in gone {
-            writeln!(out, "{} had run and stopped, and was deleted, as it was made to be.", gone.id)?;
-            gone.left.map_or(Ok(()), |left| writeln!(out, "{left}"))?;
-        }
+    let mut notes = out.progress();
+    for gone in gone {
+        writeln!(notes, "{} had run and stopped, and was deleted, as it was made to be.", gone.id)?;
+        gone.left.map_or(Ok(()), |left| writeln!(notes, "{left}"))?;
     }
     let (machines, unreadable) = load_all(context);
     for machine in &machines {
         pause::reconcile_machine(context, machine);
     }
-    if json {
-        let items: Vec<serde_json::Value> = machines
+    if out.is_json() {
+        for problem in unreadable {
+            writeln!(out.progress(), "{problem}")?;
+        }
+        let items: Vec<Value> = machines
             .iter()
             .map(|machine| {
                 let st = status(context, machine);
@@ -338,13 +362,13 @@ fn list(context: &Context, json: bool, out: &mut dyn Write) -> Result<()> {
                     let info = crate::remote_view::info(context, machine);
                     // Where a device reaches it, for whoever makes a link to hand to a person.
                     let (address, fingerprint) = crate::remote_view::reach(context, machine).unzip();
-                    serde_json::json!({
+                    json!({
                         "port": info.port,
                         "address": address.flatten().map(|address| address.to_string()),
                         "fingerprint": fingerprint.flatten(),
                     })
                 });
-                serde_json::json!({
+                json!({
                     "id": machine.id,
                     "name": machine.name,
                     "os": kind_word(machine.kind),
@@ -355,9 +379,9 @@ fn list(context: &Context, json: bool, out: &mut dyn Write) -> Result<()> {
                 })
             })
             .collect();
-        writeln!(out, "{}", guesthouse_basics::json_text::compact(&serde_json::Value::Array(items)))?;
-        return Ok(());
+        return out.write_json(&Value::Array(items));
     }
+    let mut plain = out.plain();
     let rows: Vec<[String; 4]> = machines
         .iter()
         .map(|machine| {
@@ -368,26 +392,53 @@ fn list(context: &Context, json: bool, out: &mut dyn Write) -> Result<()> {
     let width = |column: usize| rows.iter().map(|row| row[column].chars().count()).max().unwrap_or(0);
     let (names, ids, kinds) = (width(0), width(1), width(2));
     for [name, id, kind, state] in &rows {
-        writeln!(out, "{name:names$}  {id:ids$}  {kind:kinds$}  {state}")?;
+        writeln!(plain, "{name:names$}  {id:ids$}  {kind:kinds$}  {state}")?;
     }
     if machines.is_empty() && unreadable.is_empty() {
-        writeln!(out, "There are no machines yet. They are made in the app.")?;
+        writeln!(plain, "There are no machines yet. They are made in the app.")?;
     }
     for problem in unreadable {
-        writeln!(out, "{problem}")?;
+        writeln!(plain, "{problem}")?;
     }
     Ok(())
 }
 
-fn show_status(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result<()> {
+fn show_status(context: &Context, machine: &Machine, out: &mut Output<'_>) -> Result<()> {
     pause::reconcile_machine(context, machine);
     let found = status(context, machine);
-    writeln!(out, "Name:  {}", machine.name)?;
-    writeln!(out, "Id:    {}", machine.id)?;
-    writeln!(out, "Kind:  {}", kind_word(machine.kind))?;
-    writeln!(out, "State: {}", state_text(&found))?;
+    // A machine held to one interface that has gone still runs, with no network.
+    let in_use = found.slot.and_then(|_| network_in_use(context, machine));
+    if out.is_json() {
+        let restore_point = found
+            .restore_point
+            .as_ref()
+            .map(|point| json!({"tag": point.tag, "name": point.name, "automatic": point.automatic}));
+        return out.write_json(&json!({
+            "id": machine.id,
+            "name": machine.name,
+            "kind": kind_word(machine.kind),
+            "state": found.state,
+            "step": non_empty(&found.step),
+            "busy": found.busy,
+            "action": non_empty(&found.action),
+            "slot": found.slot,
+            "error": non_empty(&found.error),
+            "display_problem": non_empty(&found.display_problem),
+            "identity_note": non_empty(&found.identity_note),
+            "jail_note": non_empty(&found.jail_note),
+            "card_note": non_empty(&found.card_note),
+            "guest_gpu": non_empty(&found.guest_gpu),
+            "network_cut": in_use == Some(InUse::Cut),
+            "restore_point": restore_point,
+        }));
+    }
+    let mut plain = out.plain();
+    writeln!(plain, "Name:  {}", machine.name)?;
+    writeln!(plain, "Id:    {}", machine.id)?;
+    writeln!(plain, "Kind:  {}", kind_word(machine.kind))?;
+    writeln!(plain, "State: {}", state_text(&found))?;
     if let Some(slot) = found.slot {
-        writeln!(out, "Slot:  {slot}")?;
+        writeln!(plain, "Slot:  {slot}")?;
     }
     let notes = [
         &found.error,
@@ -398,15 +449,13 @@ fn show_status(context: &Context, machine: &Machine, out: &mut dyn Write) -> Res
         &found.guest_gpu,
     ];
     for note in notes.into_iter().filter(|note| !note.is_empty()) {
-        writeln!(out, "{note}")?;
+        writeln!(plain, "{note}")?;
     }
     if let Some(point) = &found.restore_point {
-        writeln!(out, "{}", snapshots::offer(&machine.id, point))?;
+        writeln!(plain, "{}", snapshots::offer(&machine.id, point))?;
     }
-    // A machine held to one interface that has gone still runs, with no network.
-    let in_use = found.slot.and_then(|_| network_in_use(context, machine));
     if in_use == Some(InUse::Cut) {
-        writeln!(out, "{}", network::in_use_text(in_use))?;
+        writeln!(plain, "{}", network::in_use_text(in_use))?;
     }
     Ok(())
 }
@@ -438,7 +487,7 @@ fn run_task(
     machine: &Machine,
     action: &str,
     wait: bool,
-    out: &mut dyn Write,
+    out: &mut Output<'_>,
 ) -> Result<Option<Status>> {
     run_task_with(context, machine, action, &[], wait, out)
 }
@@ -450,7 +499,7 @@ fn run_task_with(
     action: &str,
     arguments: &[String],
     wait: bool,
-    out: &mut dyn Write,
+    out: &mut Output<'_>,
 ) -> Result<Option<Status>> {
     let mut steps = Steps::from_end(context, action);
     let mut task = launch(context, action, machine, arguments, None)?;
@@ -460,7 +509,8 @@ fn run_task_with(
     // A start can go on watching the desktop once it has said it's done.
     let pid = task.id();
     let ended = || !matches!(task.try_wait(), Ok(None)) || !still_working(context, pid);
-    follow(context, machine, &mut steps, out, ended).map(Some)
+    let mut progress = out.progress();
+    follow(context, machine, &mut steps, &mut progress, ended).map(Some)
 }
 
 /// What a task that ended without a word of its own still owes the person who waited for it.
@@ -468,7 +518,7 @@ fn follow_up(found: &Status, said_nothing: String) -> Failure {
     Failure(if found.error.is_empty() { said_nothing } else { found.error.clone() })
 }
 
-fn start(context: &Context, machine: &Machine, wait: bool, out: &mut dyn Write) -> Result<()> {
+fn start(context: &Context, machine: &Machine, wait: bool, out: &mut Output<'_>) -> Result<()> {
     let name = &machine.name;
     if machine.installing {
         let text = format!("The install of {name} did not finish. Start Over in the app runs it again.");
@@ -476,18 +526,45 @@ fn start(context: &Context, machine: &Machine, wait: bool, out: &mut dyn Write) 
     }
     let before = status(context, machine);
     match before.state {
-        State::Running => return Ok(writeln!(out, "{name} is already running.")?),
+        State::Running => {
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": name,
+                    "state": State::Running,
+                    "slot": before.slot,
+                    "already_running": true,
+                    "waited": wait,
+                    "warning": Value::Null,
+                    "note": Value::Null,
+                }));
+            }
+            return Ok(writeln!(out.plain(), "{name} is already running.")?);
+        }
         State::Paused => return Err(Failure(format!("{name} is paused. continue lets it go on."))),
         State::Off => {}
         _ => {
             return Err(Failure(format!("{name} is {}.", before.state.name().to_lowercase())));
         }
     }
-    if let Some(warning) = machine_gpu_warning(context, machine) {
-        writeln!(out, "Note: {warning}")?;
+    let warning = machine_gpu_warning(context, machine);
+    if let Some(warning) = &warning {
+        writeln!(out.progress(), "Note: {warning}")?;
     }
     let Some(found) = run_task(context, machine, "start", wait, out)? else {
-        return Ok(writeln!(out, "Starting {name}. status shows how far it is.")?);
+        if out.is_json() {
+            return out.write_json(&json!({
+                "id": machine.id,
+                "name": name,
+                "state": State::Starting,
+                "slot": Value::Null,
+                "already_running": false,
+                "waited": false,
+                "warning": warning,
+                "note": Value::Null,
+            }));
+        }
+        return Ok(writeln!(out.plain(), "Starting {name}. status shows how far it is.")?);
     };
     if found.state != State::Running {
         let log = context.paths.log_file();
@@ -499,17 +576,42 @@ fn start(context: &Context, machine: &Machine, wait: bool, out: &mut dyn Write) 
         return Err(failure);
     }
     if !found.error.is_empty() {
-        writeln!(out, "Note: {}", found.error)?;
+        writeln!(out.progress(), "Note: {}", found.error)?;
     }
-    Ok(writeln!(out, "{name} is running.")?)
+    if out.is_json() {
+        return out.write_json(&json!({
+            "id": machine.id,
+            "name": name,
+            "state": found.state,
+            "slot": found.slot,
+            "already_running": false,
+            "waited": true,
+            "warning": warning,
+            "note": non_empty(&found.error),
+        }));
+    }
+    Ok(writeln!(out.plain(), "{name} is running.")?)
 }
 
 /// `stop` asks the guest, and `force` cuts the power. Both leave the machine off.
-fn stop(context: &Context, machine: &Machine, action: &str, out: &mut dyn Write) -> Result<()> {
+fn stop(context: &Context, machine: &Machine, action: &str, out: &mut Output<'_>) -> Result<()> {
     let name = &machine.name;
+    let forced = action == "force";
     let before = status(context, machine);
     match (before.state, action) {
-        (State::Off, _) => return Ok(writeln!(out, "{name} is already off.")?),
+        (State::Off, _) => {
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": name,
+                    "state": State::Off,
+                    "forced": forced,
+                    "already_off": true,
+                    "note": Value::Null,
+                }));
+            }
+            return Ok(writeln!(out.plain(), "{name} is already off.")?);
+        }
         // A paused machine is let go first, so its guest hears the shutdown.
         (State::Running | State::Paused, _) | (_, "force") => {}
         _ => {
@@ -522,9 +624,19 @@ fn stop(context: &Context, machine: &Machine, action: &str, out: &mut dyn Write)
         return Err(follow_up(&found, format!("{name} is still running.")));
     }
     if !found.error.is_empty() {
-        writeln!(out, "Note: {}", found.error)?;
+        writeln!(out.progress(), "Note: {}", found.error)?;
     }
-    Ok(writeln!(out, "{name} is off.")?)
+    if out.is_json() {
+        return out.write_json(&json!({
+            "id": machine.id,
+            "name": name,
+            "state": State::Off,
+            "forced": forced,
+            "already_off": false,
+            "note": non_empty(&found.error),
+        }));
+    }
+    Ok(writeln!(out.plain(), "{name} is off.")?)
 }
 
 fn show_log(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result<()> {

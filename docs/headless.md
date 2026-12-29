@@ -3,26 +3,29 @@
 `guesthouse-vm` makes, starts and stops machines from a terminal. It has no window, so it runs on a PC with no desktop, over ssh. It's in the same folder as the app, which is `~/.local/lib/guesthouse/current` after `install.sh`. `install.sh` also puts a `guesthouse-vm` command in `~/.local/bin`, so it runs by name where that folder is on your PATH. It makes the same calls the app does, so a machine made or started here is the app's too, and the other way round.
 
 ```
-guesthouse-vm list
-guesthouse-vm status NAME
-guesthouse-vm start NAME [--no-wait]
-guesthouse-vm stop NAME
-guesthouse-vm off NAME
+guesthouse-vm list [--json]
+guesthouse-vm status NAME [--json]
+guesthouse-vm start NAME [--no-wait] [--json]
+guesthouse-vm stop NAME [--json]
+guesthouse-vm off NAME [--json]
+guesthouse-vm pause NAME [--json]
+guesthouse-vm continue NAME [--json]
 guesthouse-vm log NAME
 guesthouse-vm command NAME
-guesthouse-vm snapshots NAME
-guesthouse-vm take-snapshot NAME SNAPSHOT
-guesthouse-vm go-back NAME [SNAPSHOT] [--yes]
-guesthouse-vm delete-snapshot NAME SNAPSHOT [--yes]
-guesthouse-vm idle NAME [--minutes N]
+guesthouse-vm snapshots NAME [--json]
+guesthouse-vm take-snapshot NAME SNAPSHOT [--json]
+guesthouse-vm go-back NAME [SNAPSHOT] [--yes] [--json]
+guesthouse-vm delete-snapshot NAME SNAPSHOT [--yes] [--json]
+guesthouse-vm refresh-clean NAME [--json]
+guesthouse-vm idle NAME [--minutes N] [--json]
 guesthouse-vm windows NAME [--json]
-guesthouse-vm app NAME PROGRAM [--start-menu]
-guesthouse-vm apps NAME
-guesthouse-vm launcher NAME list
-guesthouse-vm launcher NAME add PROGRAM
-guesthouse-vm launcher NAME remove PROGRAM
-guesthouse-vm share
-guesthouse-vm host-ram [desktop|server]
+guesthouse-vm app NAME PROGRAM [--start-menu] [--json]
+guesthouse-vm apps NAME [--json]
+guesthouse-vm launcher NAME list [--json]
+guesthouse-vm launcher NAME add PROGRAM [--json]
+guesthouse-vm launcher NAME remove PROGRAM [--json]
+guesthouse-vm share [--json]
+guesthouse-vm host-ram [desktop|server] [--json]
 
 guesthouse-vm new NAME --iso PATH [--kind windows|ubuntu|plain] [--disk GIB] [--disk-folder PATH]
                        [--cores N] [--ram GIB] [--user NAME] [--amd-card PCI]
@@ -30,24 +33,28 @@ guesthouse-vm new NAME --iso PATH [--kind windows|ubuntu|plain] [--disk GIB] [--
                        [--remote-desktop on|off] [--ssh on|off]
                        [--set-up-for RECIPE [--yes]] [--lean on|off]
                        [--skip-scanning on|off] [--windows-server-index INDEX]
-                       [--backend native|qemu]
-guesthouse-vm new NAME --kind macos [--disk GIB] [--cores N] [--ram GIB]
-guesthouse-vm new NAME --kind android [--iso IMAGE] [--play on|off] [--disk GIB] [--cores N] [--ram GIB]
-guesthouse-vm install NAME [--no-wait]
-guesthouse-vm remove NAME [--yes]
-guesthouse-vm recipes
-guesthouse-vm recipe NAME [--no-wait]
-guesthouse-vm duplicate NAME [--name NAME] [--throwaway [--delete-when-stopped]] [--no-wait]
-guesthouse-vm export NAME FILE [--no-wait]
-guesthouse-vm import FILE [--name NAME]
-guesthouse-vm lean NAME [--no-wait]
-guesthouse-vm scan-all NAME [--no-wait]
+                       [--backend native|qemu] [--json]
+guesthouse-vm new NAME --kind macos [--disk GIB] [--cores N] [--ram GIB] [--json]
+guesthouse-vm new NAME --kind android [--iso IMAGE] [--play on|off] [--disk GIB] [--cores N] [--ram GIB] [--json]
+guesthouse-vm install NAME [--no-wait] [--json]
+guesthouse-vm remove NAME [--yes] [--json]
+guesthouse-vm recipes [--json]
+guesthouse-vm recipe NAME [--no-wait] [--json]
+guesthouse-vm duplicate NAME [--name NAME] [--throwaway [--delete-when-stopped]] [--no-wait] [--json]
+guesthouse-vm export NAME FILE [--no-wait] [--json]
+guesthouse-vm import FILE [--name NAME] [--json]
+guesthouse-vm lean NAME [--no-wait] [--json]
+guesthouse-vm scan-all NAME [--no-wait] [--json]
 
-guesthouse-vm show NAME
-guesthouse-vm set NAME SETTING VALUE
-guesthouse-vm forward NAME add|remove tcp|udp HOST GUEST
+guesthouse-vm show NAME [--json]
+guesthouse-vm set NAME SETTING VALUE [--json]
+guesthouse-vm old-disk NAME [go-back|forget] [--yes] [--json]
+guesthouse-vm forward NAME add|remove tcp|udp HOST GUEST [--json]
+guesthouse-vm disk NAME list|add GIB [--folder PATH]|attach PATH|grow PATH GIB|remove PATH [--delete] [--json]
+guesthouse-vm pci list [NAME]|add NAME BDF|remove NAME BDF [--json]
+guesthouse-vm pci setup BDF
 
-guesthouse-vm setup [--driver PATH] [--card PCI]
+guesthouse-vm setup [--driver PATH] [--card PCI] [--json]
 ```
 
 NAME is a machine's id, or its name in any case. If a name fits two machines, it lists them, and the id picks one.
@@ -58,12 +65,12 @@ On Linux, install a ZIP or a folder for this account, then review its permission
 
 ```text
 guesthouse-vm plugins list [MACHINE] [--json]
-guesthouse-vm plugins install ZIP_OR_FOLDER
-guesthouse-vm plugins enable MACHINE ID [--yes --sha256 HASH]
-guesthouse-vm plugins set MACHINE ID KEY VALUE
+guesthouse-vm plugins install ZIP_OR_FOLDER [--json]
+guesthouse-vm plugins enable MACHINE ID [--yes --sha256 HASH] [--json]
+guesthouse-vm plugins set MACHINE ID KEY VALUE [--json]
 guesthouse-vm plugins logs MACHINE ID
-guesthouse-vm plugins disable MACHINE ID
-guesthouse-vm plugins remove ID [--yes]
+guesthouse-vm plugins disable MACHINE ID [--json]
+guesthouse-vm plugins remove ID [--yes] [--json]
 ```
 
 Run `enable` first without confirmation. After reviewing the permissions, repeat with `--yes --sha256 HASH` using the digest printed by Guesthouse. It covers the unpacked files, including private dependencies. Replacing any file requires a fresh review. Disabling applies to one machine. Removing a package affects every machine using this account's copy.
@@ -376,3 +383,88 @@ Remote Desktop signs into the same session the machine's screen shows, so in the
 ## Logging in over ssh
 
 A VM's sockets are in `$XDG_RUNTIME_DIR/guesthouse`. If that variable isn't set, Guesthouse uses `/run/user/<your user id>` when the system has made that folder for you, and only then your state folder. So a login over ssh finds the same machines as the desktop does, as long as the folder is there. With `sudo loginctl enable-linger $USER` systemd keeps your user's folder when nobody is logged in.
+
+## JSON output and exit codes
+
+Most `guesthouse-vm` commands accept `--json` for scripts and automation.
+
+### Output rules
+
+- **Stdout is JSON only:** When `--json` is passed, `stdout` receives a single line of compact UTF-8 JSON with deterministically sorted object keys (except `windows --json`, which passes through the guest helper's raw JSON line and preserves the helper's original key order), bypassing terminal control-character escaping so string values round-trip verbatim.
+- **Progress and diagnostics go to stderr:** Task steps, reading notices, driver extraction progress, recipe previews, cost estimates, and warnings are routed to `stderr` (sanitized for terminals) and never mixed into `stdout`.
+- **Confirmation refusals:** Destructive or review-gated commands invoked without `--yes` (or without `--yes --sha256 HASH` for `plugins enable`) exit with code `1` and print a structured JSON object on `stdout` with `"error": "confirmation_required"`, `"message"`, and command-specific review fields (such as `"sha256"` and `"permissions"` for `plugins enable`, or `"snapshot"` / `"files"` / `"recipe"`).
+- **Runtime failures:** Runtime errors (unknown machine, machine not in the required state, invalid setting value, task failure, etc.) exit with code `1` and print `{"error":"failed","message":"..."}` on `stdout` (with `"checks"` additionally included when `setup --json` stops because host checks failed or because no `--driver` was passed while NVIDIA's driver is still missing; later `setup` failures such as a bad `--driver` installer or an unknown `--card` emit the standard `{"error":"failed","message":"..."}` without `"checks"`). The human error message is also written to `stderr`.
+- **Startup environment limitation:** `GUESTHOUSE_SLOT` is validated during process startup before CLI argument parsing and dispatch. If `GUESTHOUSE_SLOT` is invalid, the command exits with code `1`, writes the error to `stderr` only, and leaves `stdout` empty even when `--json` is passed.
+- **Usage errors:** Unknown commands, unknown options (including passing `--json` to an exception command), or missing positional arguments fail during argument parsing with exit code `2`, usage text on `stderr`, and empty `stdout`.
+- **`list --json` housekeeping:** Like plain `list`, `list --json` still performs its existing abandoned-duplicate sweep, finished-throwaway cleanup, and pause reconciliation before printing the machine array; no new side effects are added. A machine whose settings can't be read is not in the array: the reason is on `stderr`, as is what the cleanup deleted, and the exit code is still `0`.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Command succeeded |
+| `1` | Runtime failure or confirmation required (`--yes` / `--yes --sha256` needed) |
+| `2` | Usage error (bad command, unknown option, or wrong argument count) |
+
+### Exceptions (commands without `--json`)
+
+These commands intentionally do not accept `--json` (passing `--json` returns exit code `2`):
+
+- `help` / `-h` / `--help`: human usage text
+- `command`: runnable standalone shell script
+- `pci setup`: shell commands for host VFIO/udev setup
+- `log` and `plugins logs`: raw log tails
+- `mcp-screen` and `mcp-pair`: already structured internal stdio JSON protocols
+
+### JSON payloads by command
+
+| Command | Top-level shape / fields |
+|---|---|
+| `list --json` | Array of `{id, name, os, running, paused, allow_mcp, remote_view}` (`remote_view` is `null` or `{port, address, fingerprint}`) |
+| `status NAME --json` | `{id, name, kind, state, step, busy, action, slot, error, display_problem, identity_note, jail_note, card_note, guest_gpu, network_cut, restore_point}` |
+| `show NAME --json` | `{id, name, kind, folder, cores, entire_cpu, ram_gib, automatic_ram, ram_label, backend, made_for_native, old_disk, profile, start_unjailed, allow_mcp, on_close, pause_on_sleep, idle_action, idle_minutes, throwaway, system_drive, iso, extra_disks, pci, backing_files, recipe, installing, token_refused_note, ...}` plus kind-specific fields (`vram_gib`, `screen`, `refresh_hz`, `sound`, `microphone`, `window_speed`, `auto_snapshot`, `virtio_disk`, `virtio_disk_leaving`, `dlss`, `stream_clocks`, `display_driver`, `vendor_id`, `remote_desktop`, `ssh`, `app_windows`, `remote_view`, `lean`, `lean_detail`, `defender`, `start_snapshots`, `virtio_net`, `network`, `passt`, `only_through`, `dns`, `bridge`, `share`, `share_read_only`, `share_address`, `forwards`, `ram_*`) |
+| `start NAME [--no-wait] --json` | `{id, name, state, slot, already_running, waited, warning, note}` |
+| `stop NAME --json` / `off NAME --json` | `{id, name, state, forced, already_off, note}` |
+| `pause NAME --json` | `{id, name, state, already_paused, note}` |
+| `continue NAME --json` | `{id, name, state, already_running, note}` |
+| `snapshots NAME --json` | `{id, name, snapshots: [{tag, name, taken, automatic}], unsupported_reason}` |
+| `take-snapshot NAME SNAPSHOT --json` | `{id, name, snapshot, tag}` |
+| `go-back NAME [SNAPSHOT] [--yes] --json` | `{id, name, snapshot}` (without `--yes`: `confirmation_required` with `id`, `name`, `snapshot`) |
+| `delete-snapshot NAME SNAPSHOT [--yes] --json` | `{id, name, deleted, snapshot}` (without `--yes`: `confirmation_required` with `id`, `name`, `snapshot`) |
+| `refresh-clean NAME --json` | `{id, name, refreshed}` |
+| `idle NAME [--minutes N] --json` | `{id, name, verdict, busy, cannot_tell, signals: {input, remote_sessions, power_requests, network, vcpu}, limits: {input_quiet_seconds, vcpu_cores, network_bytes_per_second}}` |
+| `windows NAME --json` | Guest helper layout JSON (`{t, seq, screen, cells}`; preserves the helper's original key order rather than sorting keys) |
+| `app NAME PROGRAM [--start-menu] --json` | `{id, name, program, start_menu, started}` |
+| `apps NAME --json` | `{id, name, apps: [{id, name, target, minor}]}` |
+| `launcher NAME list --json` | `{id, name, entries: [{app_id, name, program, target, start_menu, file}]}` |
+| `launcher NAME add PROGRAM --json` | `{id, name, entry_name, program, start_menu, has_icon, file, note}` |
+| `launcher NAME remove PROGRAM --json` | `{id, name, removed, app_id, removed_name, program, file}` |
+| `share --json` | `{cards: [{name, maker, pci, per_process, note, whole: {load_percent, video_percent, memory_used_bytes, memory_total_bytes}, machines: [{name, gpu_time, video, card_bytes}]}]}` |
+| `host-ram [desktop\|server] --json` | `{mode, total_bytes, total_gib, keeps_bytes, keeps_gib, limit_gib}` |
+| `new NAME ... --json` | `{id, name, kind, macos, android, folder, disk, disk_folder, cores, ram_gib, backend, made_for_native, installing, remote_desktop, ssh, lean, scan_exclusions, recipe, notes}` (custom recipe without `--yes`: `confirmation_required` with `recipe`) |
+| `install NAME [--no-wait] --json` | `{id, name, installed, manual_completion_required, waited, macos, warning, note, ...}` (`state` with `--no-wait`; `backend`, `old_disk` when waited; macOS emits `installed: false` and `manual_completion_required: true` because Apple's installer must be finished in its window) |
+| `remove NAME [--yes] --json` | `{id, name, removed, deleted_files, left_behind}` (without `--yes`: `confirmation_required` with `id`, `name`, `deletes_files`, `disk`) |
+| `recipes --json` | `{recipes: [{key, name, description, guest, source, file, lean, scan_exclusions}], problems}` |
+| `recipe NAME [--no-wait] --json` | `{id, name, recipe, waited, ran}` |
+| `lean NAME [--no-wait] --json` | `{id, name, waited, ran}` |
+| `scan-all NAME [--no-wait] --json` | `{id, name, waited, ran}` |
+| `duplicate NAME ... --json` | `{source_id, source_name, copy_id, copy_name, throwaway, delete_when_stopped, waited}` (`copy_id` is resolved from the created copy when waiting; `--no-wait` emits `provisional_copy_id` instead of `copy_id` because the background task replans when it runs) |
+| `export NAME FILE [--no-wait] --json` | `{id, name, file, waited}` |
+| `import FILE [--name NAME] --json` | `{id, name, backend, file, notes}` |
+| `set NAME SETTING VALUE --json` | `{id, name, setting, value, note, ...}` (extra fields where relevant: `cores`/`ram_gib`/`detail` for `profile`, `port` for `remote-view`, `already_maker` for `vendor-id`, `drive`/`token`/`token_file` for `system-drive`, `old_disks` for `backend`) |
+| `old-disk NAME --json` | `{id, name, backend, disks}` |
+| `old-disk NAME go-back [--yes] --json` | `{id, name, backend, kept_disks, note}` (without `--yes`: `confirmation_required` with `id`, `name`, `backend`, `disks`, `current_disk`, `left_behind`) |
+| `old-disk NAME forget [--yes] --json` | `{id, name, forgotten, files: [{path, gib}], note}` (without `--yes`: `confirmation_required` with `id`, `name`, `files`) |
+| `forward NAME add\|remove PROTO HOST GUEST --json` | `{id, name, action, protocol, host, guest}` |
+| `disk NAME list --json` | `{id, name, disks: [{path, size_gib, missing}]}` |
+| `disk NAME add\|attach\|grow\|remove ... --json` | `{id, name, action, path, ...}` (`size_gib` for `add`/`grow`, `deleted` for `remove`) |
+| `pci list [NAME] --json` | `{devices: [{bdf, vendor, device, class, class_label, name, driver, iommu_group, vfio_cdev, peers, blocks, ready, status, missing, usb_devices}]}` (plus `id`, `name` when scoped to a machine; a configured device not found on the host uses the reduced shape `{bdf, missing: true, status: "missing"}`) |
+| `pci add NAME BDF --json` | `{id, name, action, bdf, device_name, ready, setup_commands}` |
+| `pci remove NAME BDF --json` | `{id, name, action, bdf}` |
+| `plugins list [MACHINE] --json` | `{plugins: [...], problems: [...]}` (same shape as before, with optional `machine` block) |
+| `plugins install ZIP_OR_FOLDER --json` | `{id, name, version, folder, replaced, capabilities}` |
+| `plugins enable MACHINE ID [--yes --sha256 HASH] --json` | `{machine_id, machine_name, plugin, enabled}` (when review is needed: `confirmation_required` with `machine_id`, `machine_name`, `plugin`, `plugin_name`, `reason`, `permissions`, `sha256`, `changed_since_sha256`) |
+| `plugins disable MACHINE ID --json` | `{machine_id, machine_name, plugin, enabled}` |
+| `plugins set MACHINE ID KEY VALUE --json` | `{machine_id, machine_name, plugin, key, value, scope}` |
+| `plugins remove ID [--yes] --json` | `{plugin, plugin_name, removed}` (without `--yes`: `confirmation_required` with `plugin`, `plugin_name`) |
+| `setup [--driver PATH] [--card PCI] --json` | `{ready, checks: [{title, state, text, fix, part}], driver, card, note}` (includes `"checks"` on host-check failure or when NVIDIA's driver is missing and `--driver` was omitted; later failures such as a bad `--driver` installer or unknown `--card` emit only `{"error":"failed","message":"..."}`) |

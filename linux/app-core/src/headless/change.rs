@@ -2,28 +2,28 @@
 //! machine can't have changed, and here the same is refused in words.
 
 use super::args::Forwarding;
+use super::json_out::{Output, non_empty};
 use super::{backend, drive, run_task};
 use crate::context::Context;
 use crate::disk_image::backing::chain_to_record;
 use crate::disk_image::format::DiskFormat;
-use crate::display::{Driver, DriverPackage, forget_note, read_state};
+use crate::display::{forget_note, read_state};
 use crate::failure::{Failure, Result};
 use crate::gpu_identity::{Shown, maker_name, read_state as read_identity, write_state as write_identity};
 use crate::gpu_maker::GpuMaker;
 use crate::limits::{cores_range, ram_field};
 use crate::machine::{Kind, Machine, SCREENS, macos_rates, read_refresh};
-use crate::made_for_native::is_made_for_native;
 use crate::network::{Forward, Mode, Protocol, read_port};
 use crate::network_settings::{
     add_forward, read_forward, remove_forward, set_bridge, set_dns, set_network, set_only_through,
 };
 use crate::profile::{self, Profile};
-use crate::remote_access::{APPLY_TASK, Reaches, Service, choose, read_access, when_it_reaches};
+use crate::remote_access::{APPLY_TASK, Reaches, Service, choose, when_it_reaches};
 use crate::settings::max_vram_gib_for;
 use crate::start_checks::share_problem;
 use crate::tasks::{State, status};
 use crate::vm_args::passt_installed;
-use std::fmt::Display;
+use serde_json::{Map, Value, json};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -70,11 +70,11 @@ const SETTINGS: [&str; 38] = [
     "idle-minutes",
     backend::SETTING,
 ];
-use guesthouse_remote_view_core::stream_clocks::SETTING as STREAM_CLOCKS;
-const VIRTIO_NET: &str = "virtio-net";
+pub(super) use guesthouse_remote_view_core::stream_clocks::SETTING as STREAM_CLOCKS;
+pub(super) const VIRTIO_NET: &str = "virtio-net";
 pub(super) const VIRTIO_DISK: &str = "virtio-disk";
 pub(super) const START_SNAPSHOTS: &str = "start-snapshots";
-const PROFILE: &str = "profile";
+pub(super) const PROFILE: &str = "profile";
 const VIRTIO_NET_IS_PLAIN: &str =
     "virtio-net is for a plain machine, whose guest has the driver. Windows has none built in.";
 const FIXED_NETWORK: &str = "An Ubuntu machine's network is fixed, with its SSH port forwarded.";
@@ -150,7 +150,7 @@ fn cores_are_its_own(machine: &Machine) -> Result<()> {
     if machine.entire_cpu() { Err(Failure::new(FOLLOWS_THIS_PC)) } else { Ok(()) }
 }
 
-fn must_be_off(context: &Context, machine: &Machine) -> Result<()> {
+pub(super) fn must_be_off(context: &Context, machine: &Machine) -> Result<()> {
     let found = status(context, machine);
     if found.state == State::Off && !found.busy { Ok(()) } else { Err(Failure::new(MUST_BE_OFF)) }
 }
@@ -164,7 +164,7 @@ fn in_range(what: &str, wanted: u32, least: u64, most: u64) -> Result<()> {
 }
 
 /// A screen or rate that changed reaches Windows at once if it can take it, as the display page does.
-fn apply_display(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result<()> {
+fn apply_display(context: &Context, machine: &Machine, out: &mut Output<'_>) -> Result<()> {
     forget_note(context, machine)?;
     let found = status(context, machine);
     let on_driver = read_state(context, machine).running.is_some_and(|screen| screen.on_driver);
@@ -174,39 +174,102 @@ fn apply_display(context: &Context, machine: &Machine, out: &mut dyn Write) -> R
     Ok(())
 }
 
+fn write_set_json(
+    out: &mut Output<'_>,
+    machine: &Machine,
+    key: &str,
+    value: &str,
+    note: Option<&str>,
+    extra: &[(&str, Value)],
+) -> Result<()> {
+    let mut map = Map::new();
+    map.insert("id".to_owned(), json!(machine.id));
+    map.insert("name".to_owned(), json!(machine.name));
+    map.insert("setting".to_owned(), json!(key));
+    map.insert("value".to_owned(), json!(value));
+    map.insert("note".to_owned(), json!(note));
+    for (extra_key, extra_val) in extra {
+        map.insert((*extra_key).to_owned(), extra_val.clone());
+    }
+    out.write_json(&Value::Object(map))
+}
+
 /// `vendor-id retry`: a machine kept on Microsoft's number gets its maker's tried again at its next
 /// start. The number itself is not the user's to pick, as only those two can work.
-fn try_vendor_again(context: &Context, machine: &Machine, value: &str, out: &mut dyn Write) -> Result<()> {
+fn try_vendor_again(context: &Context, machine: &Machine, value: &str, out: &mut Output<'_>) -> Result<()> {
     if !value.eq_ignore_ascii_case("retry") {
         return Err(Failure("vendor-id takes retry.".to_owned()));
     }
     let maker = maker_name(machine);
     let mut identity = read_identity(context, machine);
     if identity.shown == Shown::Maker {
-        return Ok(writeln!(out, "Windows is already shown {maker}'s vendor ID.")?);
+        let note = format!("Windows is already shown {maker}'s vendor ID.");
+        if out.is_json() {
+            return write_set_json(
+                out,
+                machine,
+                "vendor-id",
+                "retry",
+                Some(&note),
+                &[("already_maker", json!(true))],
+            );
+        }
+        return Ok(writeln!(out.plain(), "{note}")?);
     }
     identity.try_again();
     write_identity(context, machine, &identity)?;
-    Ok(writeln!(out, "The next start tries {maker}'s vendor ID again.")?)
+    let note = format!("The next start tries {maker}'s vendor ID again.");
+    if out.is_json() {
+        return write_set_json(
+            out,
+            machine,
+            "vendor-id",
+            "retry",
+            Some(&note),
+            &[("already_maker", json!(false))],
+        );
+    }
+    Ok(writeln!(out.plain(), "{note}")?)
 }
 
-fn said(out: &mut dyn Write, key: &str, value: &str) -> Result<()> {
-    Ok(writeln!(out, "{key} is now {value}.")?)
+fn said(out: &mut Output<'_>, machine: &Machine, key: &str, value: &str) -> Result<()> {
+    if out.is_json() {
+        return write_set_json(out, machine, key, value, None, &[]);
+    }
+    Ok(writeln!(out.plain(), "{key} is now {value}.")?)
 }
 
 /// A change to Remote Desktop or SSH reaches Windows at once if it's running, as the settings page
 /// does, and otherwise at the next start or the install.
-fn take_to_windows(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result<()> {
+fn take_to_windows(
+    context: &Context,
+    machine: &Machine,
+    key: &str,
+    value: &str,
+    out: &mut Output<'_>,
+) -> Result<()> {
     let reaches = when_it_reaches(context, machine);
     if reaches != Reaches::Now {
-        return Ok(writeln!(out, "{}", reaches.text())?);
+        let note = reaches.text();
+        if out.is_json() {
+            return write_set_json(out, machine, key, value, Some(note), &[]);
+        }
+        let mut plain = out.plain();
+        writeln!(plain, "{key} is now {value}.")?;
+        return Ok(writeln!(plain, "{note}")?);
+    }
+    if !out.is_json() {
+        writeln!(out.plain(), "{key} is now {value}.")?;
     }
     let found = run_task(context, machine, APPLY_TASK, true, out)?.unwrap_or_default();
-    if found.error.is_empty() {
-        Ok(writeln!(out, "Windows has it now.")?)
-    } else {
-        Ok(writeln!(out, "Note: {}", found.error)?)
+    if !found.error.is_empty() {
+        writeln!(out.progress(), "Note: {}", found.error)?;
     }
+    if out.is_json() {
+        let note = non_empty(&found.error).unwrap_or("Windows has it now.");
+        return write_set_json(out, machine, key, value, Some(note), &[]);
+    }
+    if found.error.is_empty() { Ok(writeln!(out.plain(), "Windows has it now.")?) } else { Ok(()) }
 }
 
 pub(super) fn set(
@@ -214,7 +277,7 @@ pub(super) fn set(
     mut machine: Machine,
     key: &str,
     value: &str,
-    out: &mut dyn Write,
+    out: &mut Output<'_>,
 ) -> Result<()> {
     drive::refuse_setting(&machine, key)?;
     match key {
@@ -251,7 +314,23 @@ pub(super) fn set(
             let sizes = profile::sizes(which, &profile::pc(context, &machine));
             profile::apply(&mut machine, sizes);
             machine.save(context)?;
-            return said(out, key, &format!("{}: {}", which.name().to_lowercase(), sizes.said()));
+            let profile_name = which.name().to_lowercase();
+            let detail = sizes.said();
+            if out.is_json() {
+                return write_set_json(
+                    out,
+                    &machine,
+                    key,
+                    &profile_name,
+                    None,
+                    &[
+                        ("cores", json!(machine.cores)),
+                        ("ram_gib", json!(machine.ram_gib)),
+                        ("detail", json!(detail)),
+                    ],
+                );
+            }
+            return Ok(writeln!(out.plain(), "{key} is now {profile_name}: {detail}.")?);
         }
         "vram" => {
             only_for_windows(&machine, key)?;
@@ -284,7 +363,7 @@ pub(super) fn set(
             machine.save(context)?;
             // As the switch in the app: a running machine's remote view holds or lets go at once.
             crate::remote_view::stream_clocks_changed(context, &machine);
-            return said(out, key, switch(machine.stream_clocks()));
+            return said(out, &machine, key, switch(machine.stream_clocks()));
         }
         "auto-snapshot" => {
             only_for_windows(&machine, key)?;
@@ -308,15 +387,26 @@ pub(super) fn set(
             settings.on_close = crate::pause::OnClose::parse(value)?;
             must_be_pausable(context, &machine, settings.on_close == crate::pause::OnClose::Pause)?;
             crate::pause::write_settings(context, &machine, &settings)?;
-            return Ok(writeln!(out, "{}: on-close set to {}.", machine.name, settings.on_close.name())?);
+            if out.is_json() {
+                return write_set_json(out, &machine, key, settings.on_close.name(), None, &[]);
+            }
+            return Ok(writeln!(
+                out.plain(),
+                "{}: on-close set to {}.",
+                machine.name,
+                settings.on_close.name()
+            )?);
         }
         "pause-on-sleep" => {
             let mut settings = crate::pause::read_settings(context, &machine);
             settings.pause_on_sleep = on_or_off(key, value)?;
             must_be_pausable(context, &machine, settings.pause_on_sleep)?;
             crate::pause::write_settings(context, &machine, &settings)?;
+            if out.is_json() {
+                return write_set_json(out, &machine, key, switch(settings.pause_on_sleep), None, &[]);
+            }
             return Ok(writeln!(
-                out,
+                out.plain(),
                 "{}: pause-on-sleep set to {}.",
                 machine.name,
                 switch(settings.pause_on_sleep)
@@ -335,8 +425,11 @@ pub(super) fn set(
             if let Some(slot) = status(context, &machine).slot {
                 crate::idle::ensure_watcher(context, &machine, crate::slots::number(slot));
             }
+            if out.is_json() {
+                return write_set_json(out, &machine, key, settings.idle_action.name(), None, &[]);
+            }
             return Ok(writeln!(
-                out,
+                out.plain(),
                 "{}: idle-action set to {}.",
                 machine.name,
                 settings.idle_action.name()
@@ -354,22 +447,31 @@ pub(super) fn set(
             let mut settings = crate::pause::read_settings(context, &machine);
             settings.idle_minutes = minutes;
             crate::pause::write_settings(context, &machine, &settings)?;
-            return Ok(writeln!(out, "{}: idle-minutes set to {minutes}.", machine.name)?);
+            if out.is_json() {
+                return write_set_json(out, &machine, key, &minutes.to_string(), None, &[]);
+            }
+            return Ok(writeln!(out.plain(), "{}: idle-minutes set to {minutes}.", machine.name)?);
         }
         "remote-desktop" | "ssh" => {
             let service = if key == "ssh" { Service::Ssh } else { Service::RemoteDesktop };
             let on = on_or_off(key, value)?;
             choose(context, &machine, service, on)?;
-            said(out, key, switch(on))?;
-            return take_to_windows(context, &machine, out);
+            return take_to_windows(context, &machine, key, switch(on), out);
         }
         crate::app_windows::SETTING => {
             only_for_windows(&machine, key)?;
             let on = on_or_off(key, value)?;
             crate::app_windows::set_on(context, &machine, on)?;
-            said(out, key, switch(on))?;
-            if status(context, &machine).state == State::Running {
-                writeln!(out, "A running machine gets the way in that it needs at its next start.")?;
+            let running = status(context, &machine).state == State::Running;
+            let note =
+                running.then_some("A running machine gets the way in that it needs at its next start.");
+            if out.is_json() {
+                return write_set_json(out, &machine, key, switch(on), note, &[]);
+            }
+            let mut plain = out.plain();
+            writeln!(plain, "{key} is now {}.", switch(on))?;
+            if let Some(note) = note {
+                writeln!(plain, "{note}")?;
             }
             return Ok(());
         }
@@ -378,9 +480,20 @@ pub(super) fn set(
             let on = on_or_off(key, value)?;
             // As the switch in the app: a running machine is shared or stops being shared at once.
             let shown = crate::remote_view::share(context, &machine, on, false, None)?;
-            said(out, key, switch(on))?;
+            if out.is_json() {
+                return write_set_json(
+                    out,
+                    &machine,
+                    key,
+                    switch(on),
+                    None,
+                    &[("port", json!(if on { shown.port } else { None }))],
+                );
+            }
+            let mut plain = out.plain();
+            writeln!(plain, "{key} is now {}.", switch(on))?;
             if let (true, Some(port)) = (on, shown.port) {
-                writeln!(out, "Its port on this PC's network is {port}.")?;
+                writeln!(plain, "Its port on this PC's network is {port}.")?;
             }
             return Ok(());
         }
@@ -424,7 +537,10 @@ pub(super) fn set(
                 return Err(Failure::new("An Ubuntu machine's network can be nat or none, not bridged."));
             }
             set_network(context, &mut machine, mode)?;
-            return said(out, key, mode.name());
+            if out.is_json() {
+                return write_set_json(out, &machine, key, &mode.name().to_lowercase(), None, &[]);
+            }
+            return Ok(writeln!(out.plain(), "{key} is now {}.", mode.name())?);
         }
         "passt" => {
             not_for_ubuntu(&machine)?;
@@ -454,7 +570,8 @@ pub(super) fn set(
                     "The disk of a throwaway, or of one still to install, stays where it is.",
                 ));
             }
-            let says = if on_or_off(key, value)? {
+            let on = on_or_off(key, value)?;
+            let says = if on {
                 crate::actions::allow_virtio(context, &machine)?;
                 "A start moves its disk to virtio once Windows is ready for it."
             } else {
@@ -465,13 +582,16 @@ pub(super) fn set(
                     "Its disk is not on virtio, and no start moves it there."
                 }
             };
-            return Ok(writeln!(out, "{says}")?);
+            if out.is_json() {
+                return write_set_json(out, &machine, key, switch(on), Some(says), &[]);
+            }
+            return Ok(writeln!(out.plain(), "{says}")?);
         }
         "bridge" => {
             not_for_ubuntu(&machine)?;
             must_be_off(context, &machine)?;
             set_bridge(context, &mut machine, value)?;
-            return said(out, key, value);
+            return said(out, &machine, key, value);
         }
         "only-through" => {
             not_for_ubuntu(&machine)?;
@@ -481,14 +601,14 @@ pub(super) fn set(
             }
             let name = if value.eq_ignore_ascii_case("off") { "" } else { value };
             set_only_through(context, &mut machine, name)?;
-            return said(out, key, value);
+            return said(out, &machine, key, value);
         }
         "dns" => {
             not_for_ubuntu(&machine)?;
             must_be_off(context, &machine)?;
             let address = if value.eq_ignore_ascii_case("auto") { "" } else { value };
             set_dns(context, &mut machine, address)?;
-            return said(out, key, value);
+            return said(out, &machine, key, value);
         }
         backend::SETTING => {
             must_be_off(context, &machine)?;
@@ -500,7 +620,7 @@ pub(super) fn set(
         }
         "throwaway" => {
             crate::throwaway::set_throwaway(context, &mut machine, on_or_off(key, value)?)?;
-            return said(out, key, value);
+            return said(out, &machine, key, value);
         }
         "share" => {
             not_for_ubuntu(&machine)?;
@@ -539,7 +659,7 @@ pub(super) fn set(
             } else {
                 crate::extra_disks::mount_iso(context, &mut machine, value)?;
             }
-            return said(out, key, value);
+            return said(out, &machine, key, value);
         }
         other => {
             let known = SETTINGS.join(", ");
@@ -550,9 +670,15 @@ pub(super) fn set(
     if machine.kind == Kind::Windows && matches!(key, "screen" | "refresh") {
         apply_display(context, &machine, out)?;
     }
-    said(out, key, value)?;
-    if matches!(key, "auto-snapshot" | START_SNAPSHOTS) && machine.throwaway {
-        writeln!(out, "It has no effect while Throwaway is on, as a throwaway starts clean each time.")?;
+    let note = (matches!(key, "auto-snapshot" | START_SNAPSHOTS) && machine.throwaway)
+        .then_some("It has no effect while Throwaway is on, as a throwaway starts clean each time.");
+    if out.is_json() {
+        return write_set_json(out, &machine, key, value, note, &[]);
+    }
+    let mut plain = out.plain();
+    writeln!(plain, "{key} is now {value}.")?;
+    if let Some(note) = note {
+        writeln!(plain, "{note}")?;
     }
     Ok(())
 }
@@ -566,7 +692,7 @@ pub(super) fn forward(
     context: &Context,
     mut machine: Machine,
     change: &Forwarding,
-    out: &mut dyn Write,
+    out: &mut Output<'_>,
 ) -> Result<()> {
     not_for_ubuntu(&machine)?;
     must_be_off(context, &machine)?;
@@ -574,7 +700,17 @@ pub(super) fn forward(
         Forwarding::Add { protocol, host, guest } => {
             let item = read_forward(context, &machine, protocol_of(protocol)?, host, guest)?;
             add_forward(context, &mut machine, item)?;
-            Ok(writeln!(out, "Forwarded {}.", item.text())?)
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": machine.name,
+                    "action": "add",
+                    "protocol": item.protocol,
+                    "host": item.host,
+                    "guest": item.guest,
+                }));
+            }
+            Ok(writeln!(out.plain(), "Forwarded {}.", item.text())?)
         }
         Forwarding::Remove { protocol, host, guest } => {
             let (Some(host), Some(guest)) = (read_port(host), read_port(guest)) else {
@@ -585,198 +721,21 @@ pub(super) fn forward(
                 return Err(Failure(format!("{} is not forwarded.", item.text())));
             }
             remove_forward(context, &mut machine, &item)?;
-            Ok(writeln!(out, "Removed the forward {}.", item.text())?)
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": machine.name,
+                    "action": "remove",
+                    "protocol": item.protocol,
+                    "host": item.host,
+                    "guest": item.guest,
+                }));
+            }
+            Ok(writeln!(out.plain(), "Removed the forward {}.", item.text())?)
         }
     }
 }
 
-pub(super) fn line(out: &mut dyn Write, key: &str, value: &dyn Display) -> Result<()> {
-    Ok(writeln!(out, "{key:<9} {value}")?)
-}
-
-fn switch(on: bool) -> &'static str {
+pub(super) fn switch(on: bool) -> &'static str {
     if on { "on" } else { "off" }
-}
-
-/// The display driver as the settings page says it, in a few words. Going back to a snapshot puts
-/// back what its disk had, so this is how to check one from a terminal.
-fn driver_text(context: &Context, machine: &Machine) -> String {
-    let state = read_state(context, machine);
-    match state.driver {
-        Driver::Installed if state.restart_owed => "in Windows, from its next restart".to_owned(),
-        Driver::Installed => "in Windows".to_owned(),
-        Driver::Failed if state.reason.is_empty() => "taken out, as it failed".to_owned(),
-        Driver::Failed => format!("taken out, as it failed: {}", state.reason),
-        Driver::Absent if machine.starts_from_drive() => "none seen in the drive's Windows yet".to_owned(),
-        Driver::Absent if DriverPackage::find(context).is_some() => "goes in at the next start".to_owned(),
-        Driver::Absent => "none in this build".to_owned(),
-    }
-}
-
-/// The vendor and device number the next start shows Windows, and whose they are.
-fn vendor_text(context: &Context, machine: &Machine) -> String {
-    let identity = read_identity(context, machine);
-    let shown = identity.shown.identity(machine);
-    let whose = match identity.shown {
-        Shown::Microsoft => "Microsoft's".to_owned(),
-        Shown::Maker => format!("{}'s", maker_name(machine)),
-    };
-    let restart = if identity.restarts_windows() { ", and Windows restarts once on it" } else { "" };
-    format!("{:04x}:{:04x}, {whose}{restart}", shown.vendor, shown.device)
-}
-
-pub(super) fn show(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result<()> {
-    line(out, "name", &machine.name)?;
-    line(out, "id", &machine.id)?;
-    line(out, "folder", &machine.folder(context).display())?;
-    if machine.entire_cpu() {
-        let cores = format!("follow this PC (Use the entire CPU is on; {} when it is off)", machine.cores);
-        line(out, "cores", &cores)?;
-    } else {
-        line(out, "cores", &machine.cores)?;
-    }
-    line(out, "ram", &machine.ram_label())?;
-    if machine.uses_startup_ram() {
-        line(out, "ram-manual", &format!("{} GiB", machine.ram_gib))?;
-        if let Some((slot, qemu)) = crate::processes::running_machine(context, machine) {
-            if let Some(gib) = qemu.boot_ram_gib() {
-                line(out, "ram-this-run", &format!("{gib} GiB"))?;
-            }
-            if let Some(mib) = qemu.ram_grant_mib(context, slot) {
-                line(out, "ram-current", &format!("{mib} MiB"))?;
-            }
-        } else if must_be_off(context, machine).is_ok()
-            && let Ok(plan) = crate::startup_ram::budget(context, machine)
-        {
-            line(out, "ram-start-now", &format!("{} GiB", plan.initial_gib))?;
-            line(out, "ram-start-limit", &format!("{} GiB", plan.capacity_gib))?;
-            line(out, "ram-ceiling", &format!("{} GiB", plan.ceiling_gib))?;
-        }
-    }
-    let then = if is_made_for_native(context, machine) { ", and native once it is installed" } else { "" };
-    line(out, backend::SETTING, &format!("{}{then}", machine.vmm_backend.as_str()))?;
-    if let Some(old) = crate::old_disk::old_disk(context, machine) {
-        line(out, "old-disk", &old.kept.disk)?;
-    }
-    let has = profile::matching(machine, &profile::pc(context, machine));
-    line(out, PROFILE, &has.map_or("custom".to_owned(), |which| which.name().to_lowercase()))?;
-    if machine.kind != Kind::Linux {
-        let kept = match machine.start_snapshots {
-            _ if machine.throwaway => "none, as it's a throwaway".to_owned(),
-            _ if machine.starts_from_drive() => drive::NOT_USED.to_owned(),
-            0 => "off".to_owned(),
-            1 => "before every start, keeping the last one".to_owned(),
-            kept => format!("before every start, keeping the last {kept}"),
-        };
-        line(out, START_SNAPSHOTS, &kept)?;
-    }
-    if machine.macos() && crate::macos_part::supports_display_modes(&context.paths) {
-        line(out, "screen", &machine.screen)?;
-        line(out, "refresh", &format!("{} Hz", machine.screen_refresh_hz()))?;
-    }
-    drive::show(context, machine, out)?;
-    if machine.kind == Kind::Windows {
-        // What a start does to an image's Windows, and never to one on a drive of this PC.
-        let done_to_windows = |value: &str| {
-            if machine.starts_from_drive() { drive::NOT_USED.to_owned() } else { value.to_owned() }
-        };
-        let cap =
-            if machine.vram_gib == 0 { "no cap".to_owned() } else { format!("{} GiB", machine.vram_gib) };
-        line(out, "vram", &cap)?;
-        line(out, "screen", &machine.screen)?;
-        line(out, "refresh", &format!("{} Hz", machine.refresh_hz))?;
-        line(out, "sound", &switch(machine.sound))?;
-        line(out, "microphone", &switch(machine.sound && machine.microphone))?;
-        line(out, "window-speed", &done_to_windows(switch(machine.window_speed())))?;
-        let auto =
-            if machine.throwaway { "none, as it's a throwaway" } else { switch(machine.auto_snapshot_on()) };
-        line(out, "auto-snapshot", &done_to_windows(auto))?;
-        let disk = match (machine.virtio_disk, crate::actions::virtio_disk_is_leaving(context, machine)) {
-            (true, true) => "on, and off from its next start",
-            (on, _) => switch(on),
-        };
-        line(out, VIRTIO_DISK, &done_to_windows(disk))?;
-        if machine.windows_maker() == Some(GpuMaker::Nvidia) {
-            line(out, "dlss", &done_to_windows(switch(machine.nvapi_wrapper())))?;
-            line(out, STREAM_CLOCKS, &switch(machine.stream_clocks()))?;
-        }
-        if machine.has_gpu() {
-            line(out, "display-driver", &driver_text(context, machine))?;
-            line(out, "vendor-id", &done_to_windows(&vendor_text(context, machine)))?;
-        }
-        let access = read_access(context, machine);
-        for service in Service::ALL {
-            line(out, service.key(), &done_to_windows(access.get(service).map_or("not set", switch)))?;
-        }
-        let app_windows = switch(crate::app_windows::is_on(context, machine));
-        line(out, crate::app_windows::SETTING, &done_to_windows(app_windows))?;
-        let remote_view = switch(crate::remote_view::allowed(context, machine));
-        line(out, crate::remote_view::SETTING, &done_to_windows(remote_view))?;
-        let lean = match crate::lean::state_text(context, machine) {
-            _ if !crate::lean::is_lean(context, machine) => "off".to_owned(),
-            Some(done) => format!("on. {done}"),
-            None => "on".to_owned(),
-        };
-        line(out, "lean", &done_to_windows(&lean))?;
-        line(out, "defender", &done_to_windows(&crate::scan_exclusions::show_text(context, machine)))?;
-    }
-    line(out, "start-unjailed", &switch(machine.start_without_jail))?;
-    line(out, "allow-mcp", &switch(machine.allow_mcp))?;
-    let pause_settings = crate::pause::read_settings(context, machine);
-    line(out, "on-close", &pause_settings.on_close.name())?;
-    line(out, "pause-on-sleep", &switch(pause_settings.pause_on_sleep))?;
-    line(out, "idle-action", &pause_settings.idle_action.name())?;
-    line(out, "idle-minutes", &pause_settings.idle_minutes)?;
-    line(out, "throwaway", &switch(machine.throwaway))?;
-    if machine.kind == Kind::Plain {
-        line(out, VIRTIO_NET, &switch(machine.virtio_net))?;
-    }
-    if machine.kind != Kind::Linux {
-        line(out, "network", &machine.network_mode.name())?;
-        if machine.network_mode == Mode::Nat {
-            line(out, "passt", &switch(machine.passt))?;
-            let through = if machine.only_through.is_empty() { "off" } else { &machine.only_through };
-            line(out, "only-through", &through)?;
-            let dns = if machine.dns.is_empty() { "auto" } else { &machine.dns };
-            line(out, "dns", &dns)?;
-        }
-        if machine.network_mode == Mode::Bridged {
-            line(out, "bridge", &machine.bridge)?;
-        }
-        let share = if machine.share.is_empty() { "none" } else { &machine.share };
-        line(out, "share", &share)?;
-        if !machine.share.is_empty() {
-            line(out, "share-read-only", &switch(machine.share_read_only))?;
-            if machine.kind != Kind::Windows {
-                let key = crate::agent::share_key(context, machine)?;
-                line(out, "share-address", &crate::agent::share_address(&key))?;
-            }
-        }
-        let forwards: Vec<String> = machine.forwards.iter().map(Forward::text).collect();
-        line(out, "forwards", &if forwards.is_empty() { "none".to_owned() } else { forwards.join(", ") })?;
-    }
-    if !machine.iso.is_empty() {
-        line(out, "iso", &machine.iso)?;
-    }
-    if !machine.extra_disks.is_empty() {
-        let paths: Vec<&str> = machine.extra_disks.iter().map(|disk| disk.path.as_str()).collect();
-        line(out, "extra-disks", &paths.join(":"))?;
-    }
-    if !machine.pci_devices.is_empty() {
-        line(out, "pci", &machine.pci_devices.join(", "))?;
-    }
-    if !machine.backing_files.is_empty() {
-        let files: Vec<&str> = machine.backing_files.iter().map(|file| file.path.as_str()).collect();
-        line(out, "backing-files", &files.join(":"))?;
-    }
-    if let Some(recipe) = crate::recipe::summary(context, machine) {
-        line(out, "recipe", &recipe)?;
-    }
-    if machine.installing {
-        writeln!(out, "Its install has not finished.")?;
-    }
-    if let Some(note) = crate::token_change::refused_note(context, machine) {
-        writeln!(out, "{note}")?;
-    }
-    Ok(())
 }

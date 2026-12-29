@@ -36,6 +36,21 @@ fn said(context: &Context, command: &str) -> (String, std::result::Result<(), Pr
     (String::from_utf8(out).unwrap(), result)
 }
 
+fn said_io(context: &Context, command: &str) -> (String, String, std::result::Result<(), Problem>) {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let result = run_io(context, &words(command), &mut out, &mut err);
+    (String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap(), result)
+}
+
+fn said_args(context: &Context, arguments: &[&str]) -> (String, String, std::result::Result<(), Problem>) {
+    let args: Vec<String> = arguments.iter().map(|word| (*word).to_owned()).collect();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let result = run_io(context, &args, &mut out, &mut err);
+    (String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap(), result)
+}
+
 fn usage_of(command: &str) -> String {
     let scratch = Scratch::new();
     match said(&scratch_context(&scratch), command).1 {
@@ -340,6 +355,7 @@ mod copies_tests;
 mod drive_tests;
 mod host_ram_tests;
 mod idle_tests;
+mod json_tests;
 mod launcher_tests;
 mod making_tests;
 mod modes_tests;
@@ -347,6 +363,7 @@ mod open_tests;
 mod pause_tests;
 mod plugins_tests;
 mod recipes_tests;
+mod set_json_tests;
 mod settings_tests;
 mod share_tests;
 mod snapshots_tests;
