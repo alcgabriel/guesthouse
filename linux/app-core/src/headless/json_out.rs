@@ -5,6 +5,7 @@ use super::plain::Plain;
 use crate::failure::{Failure, Result};
 use serde_json::{Map, Value, json};
 use std::io::Write;
+use std::path::Path;
 
 /// Output sink for a `guesthouse-vm` invocation.
 ///
@@ -92,6 +93,16 @@ impl<'a> Output<'a> {
     pub(super) fn emit_failure_if_needed(&mut self, failure: &Failure) {
         if self.json && !self.wrote_json {
             let _ = self.write_json(&json!({"error": "failed", "message": failure.0}));
+        }
+    }
+
+    /// The same for a lease that no machine in the folder `machines` has under its id any more. A program that
+    /// finds other machines there than those it has leases on has learnt nothing of them.
+    pub(super) fn emit_lease_ended(&mut self, machines: &Path, failure: &Failure) {
+        if self.json && !self.wrote_json {
+            let machines = machines.display().to_string();
+            let error = json!({"error": "lease_ended", "machines": machines, "message": failure.0});
+            let _ = self.write_json(&error);
         }
     }
 }

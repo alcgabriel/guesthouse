@@ -46,9 +46,11 @@ impl App {
         self.watch.reading = false;
         self.vm_running = report.vm_running;
         self.ram = report.ram;
-        for gone in &report.deleted {
-            self.removed(&gone.id);
-            self.left_behind(gone.left.clone());
+        for id in &report.finished.deleted {
+            self.removed(id);
+        }
+        for said in &report.finished.stay {
+            self.left_behind(Some(said.clone()));
         }
         self.take_saved(&report);
         if report.checked && !self.look_only {
@@ -105,8 +107,8 @@ impl App {
         }
     }
 
-    /// Says which files of a machine that has gone are still there. It is a banner, which stays until the user has
-    /// read it, as nothing else in the app names them any more.
+    /// Says which files of a machine that has gone are still there, or which copy stays that was to go. It is a
+    /// banner, which stays until the user has read it, as nothing else in the app says it again.
     pub fn left_behind(&mut self, left: Option<String>) {
         let Some(left) = left else { return };
         let offers_an_update = super::updates::offer_button(self).is_some();

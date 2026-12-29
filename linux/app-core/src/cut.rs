@@ -6,25 +6,45 @@
 pub(crate) fn point() {}
 
 #[cfg(test)]
-pub(crate) use stand_in::{point, run_cut_at};
+pub(crate) use stand_in::{point, run_cut_at, run_met_at};
 
 #[cfg(test)]
 mod stand_in {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
     struct Cut;
 
+    /// How many points are still passed before it, and what it does.
+    type Met = (usize, Box<dyn FnOnce()>);
+
     thread_local! {
         /// How many points are still passed. None passes them all.
         static LEFT: Cell<Option<usize>> = const { Cell::new(None) };
+        /// What somebody else does at one of them.
+        static MET: RefCell<Option<Met>> = const { RefCell::new(None) };
     }
 
     pub(crate) fn point() {
+        match MET.take() {
+            Some((0, meanwhile)) => meanwhile(),
+            met => MET.set(met.map(|(left, meanwhile)| (left - 1, meanwhile))),
+        }
         match LEFT.get() {
             Some(0) => resume_unwind(Box::new(Cut)),
             left => LEFT.set(left.map(|left| left - 1)),
         }
+    }
+
+    /// Runs `change`, and `meanwhile` when it has passed `points` of them. Says whether it came that far too.
+    pub(crate) fn run_met_at<T>(
+        points: usize,
+        meanwhile: impl FnOnce() + 'static,
+        change: impl FnOnce() -> T,
+    ) -> (T, bool) {
+        MET.set(Some((points, Box::new(meanwhile))));
+        let done = change();
+        (done, MET.take().is_none())
     }
 
     /// Runs `change` until it has passed `points` of them, and says what it returned, or nothing if it

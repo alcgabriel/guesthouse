@@ -138,6 +138,7 @@ pub fn read_settings(context: &Context, machine: &Machine) -> PauseSettings {
 
 /// Saves this machine's pause automation settings beside `machine.json`.
 pub fn write_settings(context: &Context, machine: &Machine, settings: &PauseSettings) -> Result<()> {
+    crate::lease::end_for_choice(context, machine)?;
     let mut clean = *settings;
     clean.idle_minutes = clean.idle_minutes.clamp(MIN_IDLE_MINUTES, MAX_IDLE_MINUTES);
     let path = settings_file(context, machine);

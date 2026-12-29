@@ -69,6 +69,7 @@ pub mod iso;
 pub mod jailing;
 pub mod kept_logs;
 pub mod lean;
+mod lease;
 pub mod library;
 #[cfg(test)]
 mod library_tests;
@@ -90,6 +91,7 @@ pub mod native_vmm;
 pub mod network;
 pub mod network_settings;
 pub mod old_disk;
+pub(crate) mod one_folder;
 pub mod only_through;
 pub mod overlay;
 pub(crate) mod own_files;

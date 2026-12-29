@@ -528,7 +528,7 @@ fn a_throwaway_run_keeps_its_overlay_for_the_task_and_the_next_task_gets_a_new_o
     machine.save(&context).unwrap();
     make_token(&context, &machine).unwrap();
     crate::throwaway::set_throwaway(&context, &mut machine, true).unwrap();
-    crate::throwaway::mark_for_deletion(&machine.folder(&context)).unwrap();
+    crate::lease::write(&machine.folder(&context), &machine.id, None, true).unwrap();
     let plan = VmPlan::new(&context, &machine, Boot::Gpu, slots::first(), 0);
     let seen = |count: usize| {
         let end = Instant::now() + NOTICE_WITHIN;
@@ -544,8 +544,7 @@ fn a_throwaway_run_keeps_its_overlay_for_the_task_and_the_next_task_gets_a_new_o
     };
     let task = LocalHost::new(&context);
     task.start(&plan, &machine).unwrap();
-    let mark = machine.folder(&context).join(crate::throwaway::DELETE_MARK);
-    assert_eq!(fs::read_to_string(mark).unwrap(), "started", "its VM was up");
+    assert!(crate::lease::has_run_and_goes(&context, &machine).unwrap(), "its VM was up");
     // Each pretend QEMU is left to note its overlay before it is ended: on a slow PC it could be
     // ended first, and its line would never come.
     seen(1);

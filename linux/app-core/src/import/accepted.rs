@@ -51,7 +51,8 @@
 //! - `thumbnail.png`: a picture this PC's image loader would read. The next run makes one.
 //! - `system-drive/`: what belongs to the Windows on a drive of the other PC, its agent's token with it.
 //! - `gpu-cache/`: shaders compiled by the other PC's driver, which this PC's would load.
-//! - `throwaway/` and `delete-when-stopped`: a run's own, and a choice made here.
+//! - `throwaway/`, `delete-when-stopped` and `lease`: a run's own, a choice made here, and a program's on the
+//!   other PC.
 //! - `guest.token.next.again`, `guest.token.lock` and `guest.token.refused`: the other PC's own
 //!   bookkeeping of a token change. The import plans a change of its own.
 //! - `recipe.json` and `recipe-result.json`: a recipe holds a script that Run Again would run in the

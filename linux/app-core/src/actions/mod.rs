@@ -61,7 +61,7 @@ use crate::host::{GIB, cpu_list, fits_now, ram_limit_for, smaller_start};
 use crate::kept_logs;
 use crate::library::MAX_DISK_GIB;
 use crate::log::{clock_text, write_log};
-use crate::machine::{Kind, Machine, load};
+use crate::machine::{Kind, Machine};
 use crate::network_settings::other_machines;
 use crate::pin_cores::preferred_cpus;
 use crate::processes::qemu_pid;
@@ -775,6 +775,8 @@ fn finish_all_cut_short(task: &mut Task) -> Result<()> {
 }
 
 fn run_action(task: &mut Task, arguments: &[String]) -> Result<()> {
+    // First, so that a copy its user goes on with isn't deleted by itself once this is done with it.
+    crate::lease::end_for_task(task.context, &task.machine, &task.action, arguments)?;
     let first = arguments.first().map(String::as_str);
     let text = first.unwrap_or_default();
     if task.machine.starts_from_drive() {
@@ -806,7 +808,7 @@ fn run_action(task: &mut Task, arguments: &[String]) -> Result<()> {
         "start" => {
             crate::app_windows::rest::forget(task.context, None);
             // Each start is a look at the library, as the app's is.
-            crate::throwaway::delete_finished(task.context);
+            crate::throwaway::delete_finished(task.context, false);
             start(task).map(|()| {
                 apply_plugins(task);
                 recipe::after_start(task);
@@ -848,11 +850,7 @@ fn run_action(task: &mut Task, arguments: &[String]) -> Result<()> {
         }
         backend_switch::PUT_BACK_TASK => backend_switch::put_back(task, text),
         backend_switch::FORGET_TASK => backend_switch::forget_old(task, arguments),
-        crate::duplicate::DUPLICATE_TASK => {
-            let said = |word: &str| arguments.iter().skip(1).any(|given| given == word);
-            let throwaway = said(crate::duplicate::THROWAWAY_WORD);
-            crate::duplicate::duplicate(task, text, throwaway, said(crate::duplicate::DELETE_WORD))
-        }
+        crate::duplicate::DUPLICATE_TASK => crate::duplicate::run(task, arguments),
         other => Err(Failure(format!("There is no action called {}.", shell_quote(other)))),
     }
 }
@@ -883,22 +881,23 @@ pub fn run_task(
     arguments: &[String],
 ) -> Result<()> {
     wait_for_launch(context);
-    let machine =
-        match crate::machine::id_from_argument(context, machine_id).and_then(|id| load(context, &id)) {
-            Ok(machine) => machine,
-            Err(error) => {
-                let record = TaskRecord {
-                    action: action.to_owned(),
-                    machine: machine_id.to_owned(),
-                    pid: 0,
-                    started: None,
-                    step: String::new(),
-                    error: error.0.clone(),
-                };
-                let _ = write_task(context, None, &record);
-                return Err(error);
-            }
-        };
+    let id = crate::machine::id_from_argument(context, machine_id);
+    let machine = id.and_then(|id| crate::lease::for_task(context, &id, action, arguments));
+    let (machine, _held) = match machine {
+        Ok(found) => found,
+        Err(error) => {
+            let record = TaskRecord {
+                action: action.to_owned(),
+                machine: machine_id.to_owned(),
+                pid: 0,
+                started: None,
+                step: String::new(),
+                error: error.0.clone(),
+            };
+            let _ = write_task(context, None, &record);
+            return Err(error);
+        }
+    };
     let mut task = Task::new(context, host, action, machine);
     let lock = if action == "force" { Ok(None) } else { take_lock(context).map(Some) };
     let result = lock.and_then(|_lock| run_action(&mut task, arguments));

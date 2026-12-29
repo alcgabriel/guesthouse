@@ -10,6 +10,11 @@ const YES: &str = "--yes";
 const NAME: &str = "--name";
 const THROWAWAY: &str = "--throwaway";
 const DELETE_WHEN_STOPPED: &str = "--delete-when-stopped";
+const LEASE: &str = "--lease";
+/// What `duplicate --lease` takes for one that Guesthouse chooses.
+pub(super) const NEW_LEASE: &str = "new";
+/// What a program sets of a copy by its lease.
+const BY_LEASE: [&str; 3] = ["cores", "ram", "vram"];
 /// The options of `new` that take a value.
 const NEW_OPTIONS: [&str; 18] = [
     "--iso",
@@ -155,7 +160,11 @@ pub(super) enum Command<'a> {
     Pause(&'a str),
     Continue(&'a str),
     RefreshClean(&'a str),
-    Off(&'a str),
+    /// With a lease, only for the copy that still has it, as `Remove` is.
+    Off {
+        name: &'a str,
+        lease: Option<&'a str>,
+    },
     Log(&'a str),
     Standalone(&'a str),
     Idle {
@@ -187,6 +196,8 @@ pub(super) enum Command<'a> {
         name: &'a str,
         key: &'a str,
         value: &'a str,
+        /// One of [`BY_LEASE`], only for the copy that still has it, as `Off` is.
+        lease: Option<&'a str>,
     },
     Forward {
         name: &'a str,
@@ -204,6 +215,7 @@ pub(super) enum Command<'a> {
     Remove {
         name: &'a str,
         yes: bool,
+        lease: Option<&'a str>,
     },
     Snapshots(&'a str),
     /// Back to the named snapshot, or with none to the one taken before a start that failed.
@@ -232,6 +244,8 @@ pub(super) enum Command<'a> {
         copy: Option<&'a str>,
         throwaway: bool,
         delete: bool,
+        /// A lease for the copy, or [`NEW_LEASE`].
+        lease: Option<&'a str>,
         wait: bool,
     },
     Export {
@@ -243,6 +257,18 @@ pub(super) enum Command<'a> {
         file: &'a str,
         name: Option<&'a str>,
     },
+}
+
+impl<'a> Command<'a> {
+    /// The copy and the lease it is only for, if it is for one.
+    pub fn leased(&self) -> Option<(&'a str, &'a str)> {
+        match *self {
+            Self::Off { name, lease } | Self::Remove { name, lease, .. } | Self::Set { name, lease, .. } => {
+                lease.map(|lease| (name, lease))
+            }
+            _ => None,
+        }
+    }
 }
 
 pub(super) fn mistake(why: impl fmt::Display) -> Problem {
@@ -289,6 +315,15 @@ impl<'a> Split<'a> {
 
     fn has(&self, switch: &str) -> bool {
         self.switches.contains(&switch)
+    }
+
+    fn lease(&self) -> std::result::Result<Option<&'a str>, Problem> {
+        match self.value(LEASE) {
+            Some(lease) if !crate::lease::is_lease(lease) => {
+                Err(mistake(format!("{LEASE} takes 32 to 64 digits of 0-9 and a-f.")))
+            }
+            lease => Ok(lease),
+        }
     }
 
     /// Exactly `count` words, or says what is missing or too much.
@@ -359,14 +394,18 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Parsed<'_>, Pro
             let name = split.exactly(command, machine, 1)?[0];
             Ok(plain(if command == "command" { Command::Standalone(name) } else { Command::Log(name) }))
         }
-        "status" | "show" | "stop" | "off" | "refresh-clean" | "pause" | "continue" => {
+        "off" => {
+            let split = Split::new(command, rest, &[LEASE], &[JSON])?;
+            let name = split.exactly(command, machine, 1)?[0];
+            Ok(with_json(Command::Off { name, lease: split.lease()? }, &split))
+        }
+        "status" | "show" | "stop" | "refresh-clean" | "pause" | "continue" => {
             let split = Split::new(command, rest, &[], &[JSON])?;
             let name = split.exactly(command, machine, 1)?[0];
             let cmd = match command {
                 "status" => Command::Status(name),
                 "show" => Command::Show(name),
                 "stop" => Command::Stop(name),
-                "off" => Command::Off(name),
                 "pause" => Command::Pause(name),
                 "continue" => Command::Continue(name),
                 _ => Command::RefreshClean(name),
@@ -481,9 +520,9 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Parsed<'_>, Pro
             Ok(with_json(Command::OldDisk { name, change, yes: split.has(YES) }, &split))
         }
         "remove" => {
-            let split = Split::new(command, rest, &[], &[YES, JSON])?;
+            let split = Split::new(command, rest, &[LEASE], &[YES, JSON])?;
             let name = split.exactly(command, machine, 1)?[0];
-            Ok(with_json(Command::Remove { name, yes: split.has(YES) }, &split))
+            Ok(with_json(Command::Remove { name, yes: split.has(YES), lease: split.lease()? }, &split))
         }
         "export" => {
             let split = Split::new(command, rest, &[], &[NO_WAIT, JSON])?;
@@ -499,14 +538,19 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Parsed<'_>, Pro
         }
         "duplicate" => {
             let switches = [NO_WAIT, THROWAWAY, DELETE_WHEN_STOPPED, JSON];
-            let split = Split::new(command, rest, &[NAME], &switches)?;
+            let split = Split::new(command, rest, &[NAME, LEASE], &switches)?;
             let name = split.exactly(command, machine, 1)?[0];
             let (copy, throwaway, wait) = (split.value(NAME), split.has(THROWAWAY), !split.has(NO_WAIT));
             let delete = split.has(DELETE_WHEN_STOPPED);
             if delete && !throwaway {
                 return Err(mistake("--delete-when-stopped is for a --throwaway copy."));
             }
-            Ok(with_json(Command::Duplicate { name, copy, throwaway, delete, wait }, &split))
+            let lease = match split.value(LEASE) {
+                Some(_) if !throwaway => return Err(mistake("--lease is for a --throwaway copy.")),
+                Some(NEW_LEASE) => Some(NEW_LEASE),
+                _ => split.lease()?,
+            };
+            Ok(with_json(Command::Duplicate { name, copy, throwaway, delete, lease, wait }, &split))
         }
         "new" => {
             let split = Split::new(command, rest, &NEW_OPTIONS, &[YES, JSON])?;
@@ -543,11 +587,15 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Parsed<'_>, Pro
             Ok(with_json(Command::New { name, options: Box::new(options) }, &split))
         }
         "set" => {
-            let split = Split::new(command, rest, &[], &[JSON])?;
+            let split = Split::new(command, rest, &[LEASE], &[JSON])?;
             let [name, key, value] = split.exactly(command, "a machine, a setting and a value", 3)? else {
                 unreachable!("exactly three words")
             };
-            Ok(with_json(Command::Set { name, key, value }, &split))
+            let lease = split.lease()?;
+            if lease.is_some() && !BY_LEASE.contains(key) {
+                return Err(mistake(format!("{LEASE} is only for {}.", BY_LEASE.join(", "))));
+            }
+            Ok(with_json(Command::Set { name, key, value, lease }, &split))
         }
         "forward" => {
             let split = Split::new(command, rest, &[], &[JSON])?;

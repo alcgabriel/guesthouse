@@ -18,7 +18,9 @@
 use crate::context::Context;
 use crate::disk_image::backing::checked_chain;
 use crate::disk_image::format::DiskFormat;
+use crate::disk_image::whole::is_plain_file;
 use crate::failure::{Failure, Result};
+use crate::lease::Goes;
 use crate::machine::Machine;
 use crate::random::random_hex;
 use crate::snapshots::copy_tree;
@@ -73,11 +75,12 @@ const MACOS_HOME: &str = "gpu-cache";
 const ANDROID_DATA_FILE: &str = "android-data.qcow2";
 const SHUT_DOWN_FIRST: &str = "Shut the VM down first.";
 
-/// In a throwaway copy's folder that Duplicate was asked to delete once it has run: `waiting` until
-/// a start has its VM up, then `started`. Only Duplicate makes it, and nothing carries it on.
-pub const DELETE_MARK: &str = "delete-when-stopped";
-const WAITING: &str = "waiting";
-const STARTED: &str = "started";
+/// In a throwaway copy's folder that a Duplicate up to 0.26 was asked to delete once it has run: `waiting`
+/// until a start has its VM up, then `started`. It says nothing of what has become of the copy since, so here
+/// nothing is deleted by it: [`crate::lease`] has the note. The user is told once that such a copy stays, and
+/// with that it is taken away, as it is when they keep the copy: an earlier version still goes by it.
+pub(crate) const DELETE_MARK: &str = "delete-when-stopped";
+const OLD_WORDS: [&[u8]; 2] = [b"waiting", b"started"];
 
 pub fn run_folder(context: &Context, machine: &Machine) -> PathBuf {
     machine.folder(context).join(RUN_FOLDER)
@@ -152,6 +155,8 @@ pub fn set_throwaway(context: &Context, machine: &mut Machine, on: bool) -> Resu
         // The disk is the clean state, and the notes beside the settings are what the last run left.
         restore_notes(context, machine)?;
     }
+    // Turned back into an ordinary machine, it's one to keep, and stays one if it is a throwaway again later:
+    // the save sees to that.
     machine.throwaway = on;
     if let Err(failure) = machine.save(context) {
         machine.throwaway = !on;
@@ -163,71 +168,93 @@ pub fn set_throwaway(context: &Context, machine: &mut Machine, on: bool) -> Resu
     if !on {
         let _ = fs::remove_dir_all(&clean);
         let _ = fs::remove_dir_all(run_folder(context, machine));
-        // Turned back into an ordinary machine, it's one to keep.
-        let _ = fs::remove_file(machine.folder(context).join(DELETE_MARK));
     }
     Ok(())
 }
 
-/// Marks a copy being made in `folder` to be deleted once it has run.
-pub fn mark_for_deletion(folder: &Path) -> Result<()> {
-    Ok(fs::write(folder.join(DELETE_MARK), WAITING)?)
+/// Whether it has the mark of an earlier version, and no file of somebody's by that name.
+pub(crate) fn has_old_mark(folder: &Path) -> io::Result<bool> {
+    let mark = folder.join(DELETE_MARK);
+    Ok(is_plain_file(&mark) && OLD_WORDS.contains(&fs::read(mark)?.trim_ascii()))
 }
 
-/// Notes that a copy marked to be deleted has had its VM up.
+/// Takes it away, as the machine is one to keep. For whoever holds its settings.
+pub(crate) fn remove_old_mark(folder: &Path) -> io::Result<()> {
+    if has_old_mark(folder)? { fs::remove_file(folder.join(DELETE_MARK)) } else { Ok(()) }
+}
+
+/// Notes that a copy that is to be deleted once it has run has had its VM up. If that fails, it stays.
 pub fn note_started(context: &Context, machine: &Machine) {
-    let mark = machine.folder(context).join(DELETE_MARK);
-    if machine.throwaway && mark.exists() {
-        let _ = fs::write(mark, STARTED);
+    if let Err(why) = crate::lease::note_started(context, machine) {
+        let line = format!("{}: that it has run could not be noted: {why}", machine.id);
+        let _ = crate::log::write_log(context, &line);
     }
 }
 
-/// A copy that [`delete_finished`] deleted.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What [`delete_finished`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Finished {
-    pub id: String,
-    /// Which of its files are still there ([`crate::library::left_behind`]).
-    pub left: Option<String>,
+    /// The copies it deleted, by their ids.
+    pub deleted: Vec<String>,
+    /// What to tell the user of each that was to be deleted and stays. It is said once.
+    pub stay: Vec<String>,
 }
 
-/// Deletes each throwaway copy that was marked to go once it has run, has run, and is off with
+/// Deletes each throwaway copy that is to go once it has run ([`crate::lease`]), has run, and is off with
 /// nothing at work on it, and takes away the folder an ended run left, with that run's token. Whichever
 /// of the app, `guesthouse-vm` or a start task looks next does this, so nothing has to stay running
-/// for it.
-pub fn delete_finished(context: &Context) -> Vec<Finished> {
-    let mut deleted = Vec::new();
+/// for it. With `tells`, whoever looks shows its user what it says of those that stay.
+pub fn delete_finished(context: &Context, tells: bool) -> Finished {
+    let (mut deleted, mut stay) = (Vec::new(), Vec::new());
+    let log = |line: &str| _ = crate::log::write_log(context, line);
+    // Told by whoever takes the note or the mark away.
+    let mut tell = |machine: &Machine, said: String| match crate::lease::end(context, machine) {
+        Ok(true) => {
+            log(&said);
+            stay.push(said);
+        }
+        Ok(false) => {}
+        Err(why) => log(&format!("{} stays, and its user could not be told: {why}", machine.id)),
+    };
     for machine in crate::machine::load_all(context).0 {
-        let mark = machine.folder(context).join(DELETE_MARK);
-        let has_run = fs::read_to_string(&mark).is_ok_and(|said| said.trim() == STARTED);
-        // Looked at every second by the app, so only a marked one, or one with a run's folder, is
+        let folder = machine.folder(context);
+        // Looked at every second by the app, so only one that is to go, or one with a run's folder, is
         // looked at further.
-        if !(machine.throwaway && has_run) {
+        if !crate::lease::has_run_and_goes(context, &machine).unwrap_or(false) {
             clear_ended_run(context, &machine);
+            if tells && machine.throwaway && has_old_mark(&folder).unwrap_or(false) {
+                tell(&machine, old_mark_says_nothing(&machine));
+            }
             continue;
         }
         let found = status(context, &machine);
         if found.state != State::Off || found.busy {
             continue;
         }
-        let kept = crate::library::kept_elsewhere(context, &machine);
-        match crate::library::delete(context, &machine) {
+        // Where that can't be told, the deletion says why.
+        if let Ok(Some(path)) = crate::one_folder::elsewhere(context, &machine, &folder) {
+            if tells {
+                tell(&machine, crate::lease::stays(&machine, &path));
+            }
+            continue;
+        }
+        match crate::lease::delete(context, &machine.which(), Goes::HasRun) {
             Ok(()) => {
-                let _ = crate::log::write_log(
-                    context,
-                    &format!("{} had run and was deleted, as asked", machine.id),
-                );
-                let left = crate::library::left_behind(context, &machine, &kept);
-                deleted.push(Finished { id: machine.id, left });
+                log(&format!("{} had run and was deleted, as asked", machine.id));
+                deleted.push(machine.id);
             }
-            Err(failure) => {
-                let _ = crate::log::write_log(
-                    context,
-                    &format!("{} could not be deleted: {failure}", machine.id),
-                );
-            }
+            Err(why) => log(&format!("{} could not be deleted: {why}", machine.id)),
         }
     }
-    deleted
+    Finished { deleted, stay }
+}
+
+fn old_mark_says_nothing(machine: &Machine) -> String {
+    format!(
+        "{} stays. An earlier version of Guesthouse made it, to be deleted once it has run and stopped, and this \
+         one can't tell whether you have kept it since. Delete it yourself once you don't need it.",
+        machine.name
+    )
 }
 
 /// Takes away the run folder of a machine whose run has ended: its QEMU is gone and no task of it is

@@ -1,10 +1,10 @@
 use super::super::desktop::DESKTOP_SCRIPT;
 use super::super::tests::{FakeClock, machine, plain_task_context, with_vm_running};
-use super::super::{Stopped, Task, VmHost, load};
+use super::super::{Stopped, Task, VmHost};
 use super::*;
 use crate::agent::stand_in::ScriptedAgent;
 use crate::gpu_identity::{IdentityState, Shown, maker_identity, read_state, write_state};
-use crate::machine::Kind;
+use crate::machine::{Kind, load};
 use crate::monitor::stand_in::RecordingMonitor;
 use crate::testing::{Scratch, scratch_context};
 use crate::vm_args::VmPlan;

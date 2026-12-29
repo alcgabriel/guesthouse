@@ -1,5 +1,5 @@
 use guesthouse_app_core::context::Context;
-use guesthouse_app_core::headless::{Problem, run};
+use guesthouse_app_core::headless::{LEASE_ENDED_CODE, Problem, run};
 use std::env;
 use std::io;
 use std::process::ExitCode;
@@ -19,6 +19,10 @@ pub fn main() -> ExitCode {
         Err(problem @ Problem::Usage(_)) => {
             eprintln!("{problem}");
             ExitCode::from(2)
+        }
+        Err(problem @ Problem::LeaseEnded(_)) => {
+            eprintln!("{problem}");
+            ExitCode::from(LEASE_ENDED_CODE)
         }
         Err(problem) => {
             eprintln!("{problem}");

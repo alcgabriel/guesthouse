@@ -1,29 +1,35 @@
 //! Saving a machine's settings: what an app's copy changed goes onto the file as it is now, so a change made
 //! meanwhile by the command line or a task stays.
 //!
-//! Every save has the lock on the settings' file, and a removal holds it from its first look to its end, so
-//! nobody changes a machine that is being removed.
+//! Every save has the lock on the settings' file, and whoever has to know that nothing changes between a look
+//! and what is done by it holds it from the one to the other ([`Held`]). So a copy that goes by itself
+//! ([`crate::lease`]) is never deleted as somebody makes it one to keep. A task reads the settings with the
+//! lock too, once its record says that it is at work, so no machine that is starting is deleted either.
 //!
 //! The lock is on the file itself, which every process that can change it has. A save puts a new file in its
 //! place, so one that got the lock on a file that has gone since looks again. An app from before this takes
-//! none, which is why a machine's folder is looked at once more when it has left the library.
+//! none, which is why a copy's folder is looked at once more when it has left the library.
 
 use crate::context::Context;
 use crate::disk_image::hold::has_no_locks;
 use crate::failure::{Failure, Result};
+use crate::lease::{self, By};
 use crate::machine::{Kind, MACHINE_FILE, Machine, SettingsChanges, load};
 use crate::own_files;
 use crate::settings::write_json;
 use crate::which_machine::WhichMachine;
 use std::fs::{self, File, TryLockError};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// Whoever holds the settings looks at a few files. This is for one that hangs.
+/// Whoever holds the settings looks at a few files, or waits for a VM that is turned off. This is for one that
+/// hangs.
 const LOCK_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
 const LOCK_POLL: Duration = Duration::from_millis(5);
+/// The settings that are to take the old ones' place, by the name every version gives them.
+const NEW_FILE: &str = "machine.json.new";
 
 /// Every field changed from `before` to `after`.
 pub(crate) fn field_changes(before: &Machine, after: &Machine) -> SettingsChanges {
@@ -98,13 +104,99 @@ pub(crate) fn is_held(folder: &Path) -> bool {
     file.is_ok_and(|file| matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)))
 }
 
+/// A machine's settings as their file has them, which nobody else can change for as long as this lives. Only
+/// one may live in a thread at a time, and none may save the machine another way meanwhile.
+pub(crate) struct Held<'a> {
+    context: &'a Context,
+    /// The lock on the file that was read, and on the one that took its place at a save, which was locked
+    /// before it did: what is done after that has nobody between either.
+    lock: (Option<Lock>, Option<Lock>),
+    read: Machine,
+    /// What [`Held::save`] writes.
+    pub(crate) machine: Machine,
+    /// Who changes it, which decides whether a copy still goes by itself after that ([`crate::lease`]).
+    pub(crate) by: By,
+}
+
+impl<'a> Held<'a> {
+    pub(crate) fn of(context: &'a Context, which: &WhichMachine) -> Result<Self> {
+        let lock = lock_known(context, which)?;
+        let read = load(context, &which.id)?;
+        Ok(Self { context, lock: (lock, None), machine: read.clone(), read, by: By::default() })
+    }
+
+    pub(crate) fn save(&mut self) -> Result<()> {
+        self.lock.1 = put(self.context, Some(&self.read), &self.machine, self.by, self.lock.0.is_some())?;
+        Ok(())
+    }
+
+    /// Lets others change the settings again, and gives the machine as it was read or saved.
+    pub(crate) fn release(self) -> Machine {
+        drop(self.lock);
+        if self.machine.cpu_placement != self.read.cpu_placement {
+            crate::cpu_placement::start(self.context, &self.machine);
+        }
+        self.machine
+    }
+}
+
+/// Puts `after` in the place of the settings `before`, for whoever has the lock on them. Gives the lock on the
+/// new file, which nobody else knew before it had its place.
+fn put(
+    context: &Context,
+    before: Option<&Machine>,
+    after: &Machine,
+    by: By,
+    is_locked: bool,
+) -> Result<Option<Lock>> {
+    after.check_to_save(context)?;
+    let folder = after.folder(context);
+    let Some(before) = before else {
+        write_json(&folder.join(MACHINE_FILE), after)?;
+        return Ok(None);
+    };
+    let note = lease::before_save(context, before, after, by)?;
+    let text = serde_json::to_string_pretty(after).map_err(|error| Failure(error.to_string()))?;
+    let new = folder.join(NEW_FILE);
+    let mut file = File::options().read(true).write(true).create(true).truncate(true).open(&new)?;
+    file.write_all((text + "\n").as_bytes())?;
+    let written = file.metadata()?.modified()?;
+    if is_locked {
+        file.try_lock().map_err(std::io::Error::from)?;
+    }
+    let lock = Lock(file);
+    fs::rename(&new, folder.join(MACHINE_FILE))?;
+    crate::cut::point();
+    // An app that takes no lock can have written its own settings to the same file, which end the note.
+    if let Some(note) = note
+        && lock.0.metadata()?.modified()? == written
+    {
+        note.follow(context, &folder, &lock.0);
+    }
+    Ok(is_locked.then_some(lock))
+}
+
+/// Changes the settings of the machine `which` is of: `change` gets them as their file has them, looks at all
+/// it depends on there, and changes them. If it refuses, nothing is saved. Gives the machine as it was saved.
+#[cfg(test)]
+pub(crate) fn change_saved(
+    context: &Context,
+    which: &WhichMachine,
+    change: impl FnOnce(&mut Machine) -> Result<()>,
+) -> Result<Machine> {
+    let mut held = Held::of(context, which)?;
+    change(&mut held.machine)?;
+    held.save()?;
+    Ok(held.release())
+}
+
 impl Machine {
     /// Replaces the file in one step, so a crash can't leave half of it. Which controller the disk is
     /// on is kept as the file has it: only a start moves the disk, with [`Machine::save_disk_place`],
     /// and the app holds its own copy of each machine from when it opened, which a setting changed
     /// there saves.
     pub fn save(&self, context: &Context) -> Result<()> {
-        self.save_locked(context, |saving| {
+        self.save_locked(context, By::Somebody, |saving| {
             if let Some(nvme) = self.saved_switch(context, "nvme") {
                 saving.nvme = nvme;
             }
@@ -123,17 +215,17 @@ impl Machine {
     /// Saves the machine with its disk on the controller this copy says, and a Windows machine's network
     /// card as this copy has it.
     pub fn save_disk_place(&self, context: &Context) -> Result<()> {
-        self.save_locked(context, |_| ())
+        self.save_locked(context, By::Start, |_| ())
     }
 
-    fn save_locked(&self, context: &Context, keep: impl FnOnce(&mut Machine)) -> Result<()> {
-        let file = self.folder(context).join(MACHINE_FILE);
-        let _lock = lock(&file)?;
+    fn save_locked(&self, context: &Context, by: By, keep: impl FnOnce(&mut Machine)) -> Result<()> {
+        let lock = lock(&self.folder(context).join(MACHINE_FILE))?;
         self.check_is_there(context)?;
         let mut saving = self.clone();
         keep(&mut saving);
-        saving.check_to_save(context)?;
-        write_json(&file, &saving)
+        // Settings that can't be read are only replaced. A copy's note doesn't hold for the new ones.
+        let before = load(context, &self.id).ok();
+        put(context, before.as_ref(), &saving, by, lock.is_some()).map(drop)
     }
 
     /// The same, for a save that names other disks than before: once this returns, a power cut can't take
@@ -143,6 +235,10 @@ impl Machine {
         let _lock = lock(&file)?;
         self.check_is_there(context)?;
         self.check_to_save(context)?;
+        if let Ok(before) = load(context, &self.id) {
+            // Nobody makes such a change to a machine that is to go.
+            let _ = lease::before_save(context, &before, self, By::Somebody)?;
+        }
         let text = serde_json::to_string_pretty(self).map_err(|error| Failure(error.to_string()))?;
         own_files::replace(context, self, &file, |new| Ok(fs::write(new, text + "\n")?))
     }
@@ -168,6 +264,12 @@ impl Machine {
     pub(crate) fn check_to_save(&self, context: &Context) -> Result<()> {
         let found = self.problems(crate::settings::max_vram_gib_for(context, self)).into_iter().next();
         found.map_or(Ok(()), |problem| Err(Failure(problem)))
+    }
+
+    /// As an app from before the lock saves it.
+    #[cfg(test)]
+    pub(crate) fn save_whole(&self, context: &Context) -> Result<()> {
+        write_json(&self.folder(context).join(MACHINE_FILE), self)
     }
 
     /// `saved`, which is the machine as its file has it now, with what changed from `known` to this
@@ -203,22 +305,53 @@ mod tests {
     }
 
     #[test]
+    fn settings_changed_at_the_same_time_are_all_saved() {
+        const ROUNDS: u32 = 40;
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let lab = lab(&context).which();
+        let change = |set: fn(&mut Machine)| {
+            let (context, lab) = (&context, &lab);
+            move || {
+                for _ in 0..ROUNDS {
+                    let set = |machine: &mut Machine| {
+                        set(machine);
+                        Ok(())
+                    };
+                    change_saved(context, lab, set).unwrap();
+                }
+            }
+        };
+        thread::scope(|scope| {
+            // Two of them the same one, which counts on what the other has saved.
+            scope.spawn(change(|machine| machine.cores += 1));
+            scope.spawn(change(|machine| machine.cores += 1));
+            scope.spawn(change(|machine| machine.name.push('b')));
+        });
+        let file = load(&context, "lab").unwrap();
+        assert_eq!((file.cores, file.name.len()), (1 + 2 * ROUNDS, 3 + ROUNDS as usize));
+        assert_eq!(crate::machine::sorted_names(&file.folder(&context)), [MACHINE_FILE]);
+    }
+
+    /// Between the save and what is done after it as well.
+    #[test]
     fn a_save_waits_for_whoever_holds_the_settings() {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
         let lab = lab(&context);
-        let held = lock_known(&context, &lab.which()).unwrap();
+        let mut held = Held::of(&context, &lab.which()).unwrap();
         assert!(is_held(&lab.folder(&context)));
-        let renamed = Machine { name: "Renamed".into(), ..lab.clone() };
+        held.machine.name = "Renamed".into();
         thread::scope(|scope| {
-            let later = scope.spawn(|| renamed.save(&context));
+            let later = scope.spawn(|| lab.save(&context));
+            thread::sleep(Duration::from_millis(100));
+            held.save().unwrap();
             thread::sleep(Duration::from_millis(100));
             assert!(!later.is_finished(), "it wrote while another held the settings");
-            assert_eq!(load(&context, "lab").unwrap().name, "Lab");
-            drop(held);
+            held.release();
             later.join().unwrap().unwrap();
         });
-        assert_eq!(load(&context, "lab").unwrap().name, "Renamed");
+        assert_eq!(load(&context, "lab").unwrap().name, "Lab");
         assert!(!is_held(&lab.folder(&context)));
     }
 
@@ -232,6 +365,6 @@ mod tests {
         assert!(!known.folder(&context).exists());
         lab(&context);
         assert!(known.save(&context).unwrap_err().0.contains("another machine"));
-        assert!(lock_known(&context, &known.which()).is_err());
+        assert!(change_saved(&context, &known.which(), |_| Ok(())).is_err());
     }
 }

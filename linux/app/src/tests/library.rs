@@ -2,7 +2,7 @@
 
 use super::{act, app_with, machines};
 use crate::app::{Message, Question};
-use guesthouse_app_core::machine::ExtraDisk;
+use guesthouse_app_core::machine::{ExtraDisk, Machine};
 use guesthouse_app_core::tasks::{State, Status};
 use guesthouse_app_core::testing::Scratch;
 use guesthouse_ui::areas::devices::{DevicesAction, DevicesRow};
@@ -85,7 +85,7 @@ fn a_failed_start_says_why_on_the_machine_and_in_a_toast() {
         checked: false,
         saved: Vec::new(),
         vm_running: false,
-        deleted: Vec::new(),
+        finished: Default::default(),
         pictures: Default::default(),
         ram: None,
         counters: Default::default(),
@@ -109,6 +109,20 @@ fn a_look_at_the_scratch_store_finds_its_machines_off() {
     super::run_jobs(&mut app);
     assert!(!app.watch.reading);
     assert_eq!(app.entry("w11").unwrap().status.state, State::Off);
+}
+
+#[test]
+fn a_copy_that_stays_against_what_an_earlier_version_said_is_told_in_a_banner() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let copy = Machine { throwaway: true, ..app.entry("w11").unwrap().machine.clone() };
+    copy.save(&app.context).unwrap();
+    std::fs::write(copy.folder(&app.context).join("delete-when-stopped"), "started").unwrap();
+    app.look();
+    super::run_jobs(&mut app);
+    let news = crate::view_model::build(&app).news.expect("a banner, which stays");
+    assert!(news.contains(&format!("{} stays", copy.name)), "{news}");
+    assert!(app.entry("w11").is_some());
 }
 
 #[test]
@@ -273,7 +287,7 @@ fn a_running_machine_gets_this_builds_tools_once_for_its_run() {
             checked: false,
             saved: Vec::new(),
             vm_running: false,
-            deleted: Vec::new(),
+            finished: Default::default(),
             pictures: Default::default(),
             ram: None,
             counters: Default::default(),
