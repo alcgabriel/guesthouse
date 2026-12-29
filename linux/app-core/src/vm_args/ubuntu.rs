@@ -194,6 +194,7 @@ impl VmPlan {
         arguments.extend(self.monitor_arguments());
         arguments.extend(self.with_gpu_arguments(boot));
         arguments.extend(self.clipboard_port_arguments());
+        arguments.extend(self.linux_agent_port_arguments());
         arguments.extend(self.qemu_sandbox_arguments());
         arguments.extend(self.plugin_serial_arguments());
         arguments.extend(self.pci_arguments());

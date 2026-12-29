@@ -293,6 +293,7 @@ impl LocalHost<'_> {
         plan.note_remote_view_forward()?;
         self.end_passt();
         self.end_bus_helpers();
+        crate::agent_broker::stop(&self.context.run_folder(None));
         self.clear_native_notes();
         let _ = fs::remove_file(self.run_file(PASST_PID_FILE));
         let _ = fs::remove_file(self.run_file(VMM_CONTROL_SOCKET));
@@ -305,6 +306,9 @@ impl LocalHost<'_> {
         if answered.is_err() {
             self.end_qemu(&mut qemu);
         } else {
+            if plan.has_agent_port() {
+                crate::agent_broker::spawn_if_present(self.context, &plan.run_folder);
+            }
             crate::vcpu_pin::pin(self.context, plan);
         }
         answered
@@ -533,6 +537,8 @@ impl LocalHost<'_> {
             let _ram_guard = crate::startup_ram::check_launch(self.context, machine)?;
             let started = self.start_native(plan, machine, &binaries);
             if started.is_ok() {
+                // It has no port for the broker, and `guesthouse-vmm` may have made an `agent.sock` of its own.
+                crate::agent_broker::stop(&plan.run_folder);
                 crate::cpu_placement::start(self.context, machine);
                 if machine.throwaway && !machine.installing {
                     crate::throwaway::note_started(self.context, machine);
