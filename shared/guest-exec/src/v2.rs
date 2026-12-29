@@ -98,9 +98,16 @@ impl HelloV2 {
     pub fn new(max_streams: u32, initial_window: u32) -> Self {
         Self {
             version: PROTOCOL_VERSION,
-            features: ["exec", "cp_in", "cp_out", FEATURE_EXEC_UNPRIVILEGED, FEATURE_EXEC_DESKTOP]
-                .map(str::to_owned)
-                .into(),
+            features: [
+                "exec",
+                "cp_in",
+                "cp_out",
+                FEATURE_EXEC_UNPRIVILEGED,
+                FEATURE_EXEC_DESKTOP,
+                FEATURE_EXEC_STDIN,
+            ]
+            .map(str::to_owned)
+            .into(),
             max_streams,
             initial_window,
             session: None,
