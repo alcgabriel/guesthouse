@@ -94,7 +94,7 @@ fn there(pid: &str) -> bool {
 /// A step that hangs, with a child, and with one that has left its session, lost its parent and takes no
 /// `TERM`. Each writes its number down.
 const HANGS: &str = "echo $$ > \"$GUEST/parent\"
-(sh -c 'echo $$ > \"$GUEST/away\"; trap \"\" TERM; while :; do sleep 60; done' &)
+(sh -c 'trap \"\" TERM; echo $$ > \"$GUEST/away\"; while :; do sleep 60; done' &)
 setsid sh -c 'setsid sh -c \"trap : TERM; echo \\$\\$ > \\\"\\$GUEST/session\\\"; sleep 60\" &'
 sleep 60 &
 echo $! > \"$GUEST/child\"
