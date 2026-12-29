@@ -234,6 +234,11 @@ mod tests {
     }
 
     #[test]
+    fn a_name_of_any_letters_is_one_json_string() {
+        assert_eq!(escape_json("Büro \"PC\" 1 \\ 部屋\n\u{1}"), "Büro \\\"PC\\\" 1 \\\\ 部屋\\n\\u0001");
+    }
+
+    #[test]
     fn stops_writing_at_max_bytes() {
         let dir = temp_dir("cap");
         let mut log = LensLog::open(&dir, "vm", 200).unwrap();

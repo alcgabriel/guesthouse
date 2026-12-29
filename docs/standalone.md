@@ -63,6 +63,8 @@ The environment of the daemon, besides the two files:
 | `GUESTHOUSE_STORE` | The data store, if it isn't the default. |
 | `GUESTHOUSE_AMD_CARD` | The PCI address of the AMD card, for a machine on AMD. |
 | `GUESTHOUSE_NVIDIA_CARD` | The PCI address of the NVIDIA card, for a machine given one other than setup's. Unset is setup's card. |
+| `GUESTHOUSE_LENS_EVENTS` | `1` writes what happens on the GPU to `lens-events.jsonl` in the run folder. Off by default, and not printed. |
+| `GUESTHOUSE_VM_NAME` | The machine's name in those lines. The app gives it, and the printed script doesn't. Unset is the run folder's name, such as `run-1`. |
 
 ## What has run
 
