@@ -8,7 +8,7 @@
 use std::io::{self, ErrorKind, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,9 @@ pub struct LiveOutput {
     written: Receiver<Result<(), NotWritten>>,
     thread: JoinHandle<()>,
     cancel: Arc<AtomicBool>,
+    /// A piece was handed to the writer thread and its result has not been collected yet.
+    in_flight: bool,
+    in_flight_until: Option<Instant>,
     /// A write was still going on when the client stopped waiting for it.
     left_behind: bool,
 }
@@ -60,7 +63,65 @@ impl LiveOutput {
                 }
             })?
         };
-        Ok(Self { pieces, written, thread, cancel, left_behind: false })
+        Ok(Self {
+            pieces,
+            written,
+            thread,
+            cancel,
+            in_flight: false,
+            in_flight_until: None,
+            left_behind: false,
+        })
+    }
+
+    /// Starts writing one piece without waiting for the writer thread, so callers streaming stdin
+    /// can keep pumping input while stdout/stderr writes are backpressured. At most one piece may
+    /// be in flight at a time.
+    pub fn start_write(
+        &mut self,
+        is_stderr: bool,
+        bytes: Vec<u8>,
+        until: Option<Instant>,
+    ) -> Result<(), NotWritten> {
+        debug_assert!(!self.in_flight, "at most one live output piece may be in flight");
+        let gone = || NotWritten::Failed(ErrorKind::BrokenPipe.into());
+        self.pieces.send(Piece { is_stderr, bytes, until }).map_err(|_| gone())?;
+        self.in_flight = true;
+        self.in_flight_until = until;
+        Ok(())
+    }
+
+    /// Whether a piece started with [`start_write`](Self::start_write) is still awaiting confirmation.
+    pub fn is_writing(&self) -> bool {
+        self.in_flight
+    }
+
+    /// Non-blocking check for completion (or cancel/timeout) of the in-flight write.
+    pub fn poll_written(&mut self) -> Option<Result<(), NotWritten>> {
+        if !self.in_flight {
+            return None;
+        }
+        match self.written.try_recv() {
+            Ok(said) => {
+                self.in_flight = false;
+                self.in_flight_until = None;
+                Some(said)
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.in_flight = false;
+                self.in_flight_until = None;
+                Some(Err(NotWritten::Failed(ErrorKind::BrokenPipe.into())))
+            }
+            Err(TryRecvError::Empty) => {
+                if let Some(stopped) = stopped(&self.cancel, self.in_flight_until) {
+                    self.in_flight = false;
+                    self.in_flight_until = None;
+                    self.left_behind = true;
+                    return Some(Err(stopped));
+                }
+                None
+            }
+        }
     }
 
     /// Comes back once `bytes` are written, or at most `look` after Ctrl+C or `until`. Nothing may be
@@ -72,14 +133,23 @@ impl LiveOutput {
         until: Option<Instant>,
         look: Duration,
     ) -> Result<(), NotWritten> {
-        let gone = || NotWritten::Failed(ErrorKind::BrokenPipe.into());
-        self.pieces.send(Piece { is_stderr, bytes, until }).map_err(|_| gone())?;
+        self.start_write(is_stderr, bytes, until)?;
         loop {
             match self.written.recv_timeout(look) {
-                Ok(said) => return said,
-                Err(RecvTimeoutError::Disconnected) => return Err(gone()),
+                Ok(said) => {
+                    self.in_flight = false;
+                    self.in_flight_until = None;
+                    return said;
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.in_flight = false;
+                    self.in_flight_until = None;
+                    return Err(NotWritten::Failed(ErrorKind::BrokenPipe.into()));
+                }
                 Err(RecvTimeoutError::Timeout) => {
                     if let Some(stopped) = stopped(&self.cancel, until) {
+                        self.in_flight = false;
+                        self.in_flight_until = None;
                         self.left_behind = true;
                         return Err(stopped);
                     }
@@ -91,7 +161,7 @@ impl LiveOutput {
     /// Lets go of both writers, unless a write that doesn't end still has them.
     pub fn close(self) {
         drop(self.pieces);
-        if !self.left_behind {
+        if !self.left_behind && !self.in_flight {
             // It only fails if a writer panicked, which was said on stderr then.
             let _ = self.thread.join();
         }

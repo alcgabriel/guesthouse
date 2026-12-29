@@ -14,8 +14,8 @@ use crate::guest_exec::v2_client::{
 };
 use guesthouse_guest_exec::frame::CONNECTION_STREAM;
 use guesthouse_guest_exec::v2::{
-    CLIENT_STREAM_ID, DEFAULT_INITIAL_WINDOW, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_UNPRIVILEGED, HelloV2,
-    V2FrameDecoder, decode_exec_result_v2,
+    CLIENT_STREAM_ID, DEFAULT_INITIAL_WINDOW, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_STDIN,
+    FEATURE_EXEC_UNPRIVILEGED, HelloV2, V2FrameDecoder, decode_exec_result_v2,
 };
 use guesthouse_guest_exec::{ExecError, ExecOpen, ExecResult, Frame, FrameType, encode_frame};
 use std::io::{self, ErrorKind};
@@ -31,21 +31,26 @@ pub(crate) const OLD_BROKER: &str = "This machine was started by an older Guesth
 
 pub(crate) const NO_DESKTOP: &str = "This guest can't run a command in its desktop session yet, so update Guesthouse \
      Tools in the guest. If it has the newest, shut the machine down and start it again.";
+pub(crate) const NO_STDIN: &str = "This guest can't take standard input for a command yet, so update Guesthouse \
+     Tools in the guest. If it has the newest, shut the machine down and start it again.";
+pub(crate) const NO_STDIN_SOCKET: &str = "This guest isn't on agent.sock, which exec stdin requires, so update \
+     Guesthouse Tools in the guest and restart the machine.";
 
 /// What a command needs a guest's promise for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Promises {
     unprivileged: bool,
     pub(crate) desktop: bool,
+    pub(crate) stdin: bool,
 }
 
 impl Promises {
     pub(crate) fn of(command: &ExecOpen) -> Self {
-        Self { unprivileged: command.unprivileged, desktop: command.desktop }
+        Self { unprivileged: command.unprivileged, desktop: command.desktop, stdin: command.stdin }
     }
 
     pub(crate) fn is_any(self) -> bool {
-        self.unprivileged || self.desktop
+        self.unprivileged || self.desktop || self.stdin
     }
 
     /// What the command ends with if the other end can't promise all of it. `old` is what to say of the rights.
@@ -56,6 +61,9 @@ impl Promises {
         if self.desktop && !can(FEATURE_EXEC_DESKTOP) {
             return Err(knows_no_desktop());
         }
+        if self.stdin && !can(FEATURE_EXEC_STDIN) {
+            return Err(knows_no_stdin());
+        }
         Ok(())
     }
 }
@@ -63,6 +71,16 @@ impl Promises {
 /// For a command of the desktop session at an agent from before there were any.
 pub(crate) fn knows_no_desktop() -> ExecResult {
     ExecResult::failed(ExecError::StartFailed, NO_DESKTOP)
+}
+
+/// For a command with stdin at an agent or broker from before `exec_stdin`.
+pub(crate) fn knows_no_stdin() -> ExecResult {
+    ExecResult::failed(ExecError::StartFailed, NO_STDIN)
+}
+
+/// For a command with stdin on a non-`agent.sock` v1 transport.
+pub(crate) fn no_stdin_socket() -> ExecResult {
+    ExecResult::failed(ExecError::StartFailed, NO_STDIN_SOCKET)
 }
 
 /// The answer of a way to the guest on which nothing is promised.

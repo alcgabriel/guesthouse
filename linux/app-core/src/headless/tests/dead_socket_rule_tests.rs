@@ -477,3 +477,64 @@ fn dead_agent_sock_desktop_follows_fallback_promise() {
     assert_eq!(spy.open_calls.load(Ordering::Acquire), 1);
     assert_eq!(*spy.desktop_seen.lock().unwrap(), Some(true));
 }
+
+#[test]
+fn dead_agent_sock_refuses_exec_stdin_without_touching_fallback() {
+    use crate::guest_exec::promise::NO_STDIN_SOCKET;
+    use crate::guest_exec::{StdinSource, run_exec_with_stdin};
+
+    struct TouchReader(Arc<AtomicBool>);
+    impl Read for TouchReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.store(true, Ordering::Release);
+            Ok(0)
+        }
+    }
+
+    let scratch = Scratch::new();
+    let sock = scratch.path("agent.sock");
+    drop(UnixListener::bind(&sock).unwrap());
+
+    // 1. Both without and with --wait, a dead agent.sock falling back to a v1 connector refuses
+    //    --stdin immediately with StartFailed(NO_STDIN_SOCKET) without opening the fallback or reading stdin.
+    for wait in [None, Some(Duration::from_secs(2))] {
+        let (fallback, spy) = CountingV1Fallback::new(true);
+        let connector = AgentOrFallback::new(
+            AgentSockConnector::for_socket(sock.clone(), GuestPathStyle::Posix),
+            Box::new(fallback),
+        );
+        let touched = Arc::new(AtomicBool::new(false));
+        let opts = ExecOptions { wait, ..ExecOptions::default() };
+        let res = run_exec_with_stdin(
+            &connector,
+            plain_open("cat", false),
+            StdinSource::Stream(Box::new(TouchReader(touched.clone()))),
+            Output::Kept { limit: 1024 },
+            &opts,
+        );
+        assert_eq!(res.error(), Some(ExecError::StartFailed), "wait={wait:?}: {res:?}");
+        assert_eq!(res.message.as_deref(), Some(NO_STDIN_SOCKET), "wait={wait:?}: {res:?}");
+        assert_eq!(spy.connect_calls.load(Ordering::Acquire), 0, "v1 fallback must not be connected");
+        assert_eq!(spy.open_calls.load(Ordering::Acquire), 0, "v1 fallback must receive no OPEN");
+        assert!(!touched.load(Ordering::Acquire), "stdin must not be read when refused");
+    }
+
+    // 2. unprivileged + stdin on dead agent.sock preserves PermissionDenied(NO_SOCKET) without connecting.
+    let (fallback, spy) = CountingV1Fallback::new(true);
+    let connector =
+        AgentOrFallback::new(AgentSockConnector::for_socket(sock, GuestPathStyle::Posix), Box::new(fallback));
+    let touched = Arc::new(AtomicBool::new(false));
+    let open = ExecOpen { unprivileged: true, ..plain_open("cat", false) };
+    let res = run_exec_with_stdin(
+        &connector,
+        open,
+        StdinSource::Stream(Box::new(TouchReader(touched.clone()))),
+        Output::Kept { limit: 1024 },
+        &ExecOptions::default(),
+    );
+    assert_eq!(res.error(), Some(ExecError::PermissionDenied), "{res:?}");
+    assert_eq!(res.message.as_deref(), Some(NO_SOCKET), "{res:?}");
+    assert_eq!(spy.connect_calls.load(Ordering::Acquire), 0);
+    assert_eq!(spy.open_calls.load(Ordering::Acquire), 0);
+    assert!(!touched.load(Ordering::Acquire));
+}

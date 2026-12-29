@@ -169,6 +169,16 @@ pub trait GuestConnector {
         Err(not_promised(NO_SOCKET))
     }
 
+    /// Connects only over a v2 broker stream (`agent.sock`), refusing non-v2 transports before
+    /// opening them with `refusal`. Waiting connectors may translate a not-yet-ready v1 fallback
+    /// into [`ExecError::AgentUnreachable`] while a machine is starting.
+    fn connect_v2(&self, refusal: &'static str) -> Result<Box<dyn GuestStream>, ConnectError> {
+        if self.wire_mode() != WireMode::V2Broker {
+            return Err(ConnectError { error: ExecError::StartFailed, message: refusal.into() });
+        }
+        self.connect()
+    }
+
     /// Path separator convention used by the target guest.
     fn path_style(&self) -> GuestPathStyle {
         GuestPathStyle::Posix

@@ -26,7 +26,7 @@ pub(super) fn parse_exec<'a>(args: &'a [String]) -> ExecRequest<'a> {
     }
 }
 
-fn exec_usage(args: &[&str]) -> String {
+pub(super) fn exec_usage(args: &[&str]) -> String {
     match parse(&strings(args)) {
         Err(Problem::Usage(text)) => text,
         other => panic!("{args:?} gave {other:?}"),
@@ -47,10 +47,10 @@ pub(super) fn fast_options() -> ExecOptions {
 }
 
 #[derive(Clone, Default)]
-struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
+pub(super) struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
 
 impl SharedBuffer {
-    fn bytes(&self) -> Vec<u8> {
+    pub(super) fn bytes(&self) -> Vec<u8> {
         self.0.lock().unwrap().clone()
     }
 }

@@ -365,6 +365,7 @@ mod cp_tests;
 mod dead_socket_tests;
 mod drive_tests;
 mod exec_io_tests;
+mod exec_stdin_tests;
 mod exec_tests;
 mod host_ram_tests;
 mod idle_tests;

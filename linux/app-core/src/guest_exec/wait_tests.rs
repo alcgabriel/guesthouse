@@ -1,21 +1,23 @@
 //! Commands for the desktop session, and waiting for a guest that isn't there yet.
 
+use super::client::run_exec_with_stdin;
 use super::connect::{ConnectError, is_worth_the_wait};
 use super::copy::{run_cp_get, run_cp_put};
 use super::copy_fs::{AnchoredDir, OpenedLocalSource};
 use super::copy_mcp::{CopyLimits, LimitedCopy, run_cp_get_anchored, run_cp_put_opened};
 use super::mock::{MockBroker, stream_pair};
 use super::mock_guest::MockGuest;
-use super::promise::{NO_DESKTOP, OLD_GUEST};
+use super::promise::{NO_DESKTOP, NO_STDIN_SOCKET, OLD_GUEST};
+use super::stdin::StdinSource;
 use super::tests::{command, quick, run_kept};
 use super::v2_client_tests::{MockV2BrokerEnd, V2Connector, quick_cp};
 use super::{
-    AgentSockConnector, CpOptions, ExecOptions, GuestConnector, GuestPathStyle, GuestStream, WireMode,
+    AgentSockConnector, CpOptions, ExecOptions, GuestConnector, GuestPathStyle, GuestStream, Output, WireMode,
 };
 use crate::testing::Scratch;
 use guesthouse_guest_exec::v2::{
-    DEFAULT_INITIAL_WINDOW, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_UNPRIVILEGED, HelloV2, OpenRequestV2,
-    encode_exec_result_v2,
+    DEFAULT_INITIAL_WINDOW, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_STDIN, FEATURE_EXEC_UNPRIVILEGED, HelloV2,
+    OpenRequestV2, encode_exec_result_v2,
 };
 use guesthouse_guest_exec::{ExecError, ExecOpen, ExecResultPayload, FrameType};
 use std::cell::{Cell, RefCell};
@@ -158,7 +160,8 @@ impl GuestConnector for Rising {
             while is_copy && client.try_next().is_some_and(|data| !data.payload.is_empty()) {}
             let error = if let Some(Try::Says(error)) = next { Some(error) } else { None };
             let exit_code = error.is_none().then_some(0);
-            let said = ExecResultPayload { exit_code, error, ..Default::default() };
+            let duration_ms = if error == Some(ExecError::NoDesktopSession) { 15 } else { 0 };
+            let said = ExecResultPayload { exit_code, error, duration_ms, ..Default::default() };
             let said = if is_copy && error.is_none() {
                 br#"{"files":1,"bytes":3}"#.to_vec()
             } else {
@@ -595,4 +598,336 @@ fn a_copy_begun_in_time_gets_its_whole_timeout() {
     assert!(!message.contains("Nothing was started"), "{message}");
     assert_eq!(late.join(), 1);
     assert_eq!(fs::read(&target).unwrap(), b"keep");
+}
+
+#[test]
+fn stdin_replays_cleanly_on_wait_no_desktop_session_without_dropping_bytes() {
+    struct DesktopStdinRising {
+        attempt: Cell<usize>,
+        received: Arc<std::sync::Mutex<Vec<u8>>>,
+        peers: RefCell<Vec<JoinHandle<()>>>,
+    }
+    impl GuestConnector for DesktopStdinRising {
+        fn connect(&self) -> Result<Box<dyn GuestStream>, ConnectError> {
+            let n = self.attempt.get();
+            self.attempt.set(n + 1);
+            let (ours, theirs) = UnixStream::pair()?;
+            let received = self.received.clone();
+            self.peers.borrow_mut().push(thread::spawn(move || {
+                let mut client = MockV2BrokerEnd::from_stream(theirs);
+                client.handshake_hello(&["exec", FEATURE_EXEC_DESKTOP, FEATURE_EXEC_STDIN]);
+                let open = client.read_open();
+                assert!(matches!(open, OpenRequestV2::Exec { desktop: true, stdin: true, .. }));
+                if n == 0 {
+                    // Drain one DATA frame if client already started pumping, then reply NoDesktopSession.
+                    let _ = client.stream.set_read_timeout(Some(Duration::from_millis(20)));
+                    let mut buf = [0u8; 4096];
+                    let _ = client.stream.read(&mut buf);
+                    let res = ExecResultPayload {
+                        error: Some(ExecError::NoDesktopSession),
+                        duration_ms: 25,
+                        ..Default::default()
+                    };
+                    client.send(FrameType::Result, &encode_exec_result_v2(&res).unwrap());
+                } else {
+                    let mut got = Vec::new();
+                    loop {
+                        let frame = client.next();
+                        assert_eq!(frame.kind, FrameType::Data);
+                        if frame.payload.is_empty() {
+                            break;
+                        }
+                        got.extend_from_slice(&frame.payload);
+                    }
+                    *received.lock().unwrap() = got;
+                    let res = ExecResultPayload { exit_code: Some(0), ..Default::default() };
+                    client.send(FrameType::Result, &encode_exec_result_v2(&res).unwrap());
+                }
+            }));
+            Ok(Box::new(ours))
+        }
+        fn wire_mode(&self) -> WireMode {
+            WireMode::V2Broker
+        }
+    }
+
+    let payload = b"replay-prefix-\x00-complete-payload".to_vec();
+    let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rising =
+        DesktopStdinRising { attempt: Cell::new(0), received: received.clone(), peers: RefCell::default() };
+    let open = ExecOpen { desktop: true, stdin: true, ..command("cat", &[]) };
+    let res = run_exec_with_stdin(
+        &rising,
+        open,
+        StdinSource::Stream(Box::new(std::io::Cursor::new(payload.clone()))),
+        Output::Kept { limit: 1024 },
+        &waiting(Duration::from_secs(10)),
+    );
+    for peer in rising.peers.into_inner() {
+        peer.join().unwrap();
+    }
+    assert_eq!((res.exit_code(), res.error()), (Some(0), None), "{res:?}");
+    assert_eq!(rising.attempt.get(), 2);
+    assert_eq!(*received.lock().unwrap(), payload);
+}
+
+#[test]
+fn wait_with_stdin_retries_past_early_v1_transport_until_v2_appears_and_refuses_when_wait_ends() {
+    struct CountingReader {
+        bytes: Vec<u8>,
+        pos: usize,
+        reads: Arc<AtomicUsize>,
+    }
+    impl Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let n = (self.bytes.len() - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.bytes[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    struct V1ThenV2 {
+        attempt: Cell<usize>,
+        switch_at: usize,
+        v1_bytes: Arc<std::sync::Mutex<Vec<u8>>>,
+        v2_opens: Arc<AtomicUsize>,
+        v2_stdin: Arc<std::sync::Mutex<Vec<u8>>>,
+        stdin_reads_during_v1: Arc<AtomicUsize>,
+        reads_ref: Arc<AtomicUsize>,
+        peers: RefCell<Vec<JoinHandle<()>>>,
+    }
+    impl GuestConnector for V1ThenV2 {
+        fn wire_mode(&self) -> WireMode {
+            if self.attempt.get() < self.switch_at { WireMode::V1Direct } else { WireMode::V2Broker }
+        }
+        fn before_try(&self) {
+            self.attempt.set(self.attempt.get() + 1);
+        }
+        fn connect_v2(&self, refusal: &'static str) -> Result<Box<dyn GuestStream>, ConnectError> {
+            if self.wire_mode() != WireMode::V2Broker {
+                self.stdin_reads_during_v1.store(self.reads_ref.load(Ordering::SeqCst), Ordering::SeqCst);
+                return Err(ConnectError { error: ExecError::AgentUnreachable, message: refusal.into() });
+            }
+            self.connect()
+        }
+        fn connect(&self) -> Result<Box<dyn GuestStream>, ConnectError> {
+            let (ours, mut theirs) = UnixStream::pair()?;
+            if self.wire_mode() == WireMode::V1Direct {
+                self.stdin_reads_during_v1.store(self.reads_ref.load(Ordering::SeqCst), Ordering::SeqCst);
+                let v1_bytes = self.v1_bytes.clone();
+                self.peers.borrow_mut().push(thread::spawn(move || {
+                    let mut got = Vec::new();
+                    let _ = theirs.read_to_end(&mut got);
+                    v1_bytes.lock().unwrap().extend_from_slice(&got);
+                }));
+            } else {
+                let v2_opens = self.v2_opens.clone();
+                let v2_stdin = self.v2_stdin.clone();
+                self.peers.borrow_mut().push(thread::spawn(move || {
+                    let mut client = MockV2BrokerEnd::from_stream(theirs);
+                    client.handshake_hello(&["exec", FEATURE_EXEC_STDIN]);
+                    let open = client.read_open();
+                    assert!(matches!(open, OpenRequestV2::Exec { stdin: true, .. }));
+                    v2_opens.fetch_add(1, Ordering::SeqCst);
+                    let mut got = Vec::new();
+                    loop {
+                        let frame = client.next();
+                        assert_eq!(frame.kind, FrameType::Data);
+                        if frame.payload.is_empty() {
+                            break;
+                        }
+                        got.extend_from_slice(&frame.payload);
+                    }
+                    *v2_stdin.lock().unwrap() = got;
+                    let res = ExecResultPayload { exit_code: Some(0), ..Default::default() };
+                    client.send(FrameType::Result, &encode_exec_result_v2(&res).unwrap());
+                }));
+            }
+            Ok(Box::new(ours))
+        }
+    }
+
+    // 1. Try 1 connects on V1Direct (TCP/SSH reachable before agent.sock), try 2 switches to V2Broker.
+    let reads = Arc::new(AtomicUsize::new(0));
+    let connector = V1ThenV2 {
+        attempt: Cell::new(0),
+        switch_at: 2,
+        v1_bytes: Arc::default(),
+        v2_opens: Arc::default(),
+        v2_stdin: Arc::default(),
+        stdin_reads_during_v1: Arc::default(),
+        reads_ref: reads.clone(),
+        peers: RefCell::default(),
+    };
+    let payload = b"from-v1-wait-to-v2".to_vec();
+    let res = run_exec_with_stdin(
+        &connector,
+        command("cat", &[]),
+        StdinSource::Stream(Box::new(CountingReader {
+            bytes: payload.clone(),
+            pos: 0,
+            reads: reads.clone(),
+        })),
+        Output::Kept { limit: 1024 },
+        &waiting(Duration::from_secs(10)),
+    );
+    for peer in connector.peers.into_inner() {
+        peer.join().unwrap();
+    }
+    assert_eq!((res.exit_code(), res.error()), (Some(0), None), "{res:?}");
+    assert!(connector.v1_bytes.lock().unwrap().is_empty(), "v1 stream must receive zero bytes");
+    assert_eq!(connector.stdin_reads_during_v1.load(Ordering::SeqCst), 0, "no stdin read during v1 try");
+    assert_eq!(connector.v2_opens.load(Ordering::SeqCst), 1, "exactly one OPEN sent on v2");
+    assert_eq!(*connector.v2_stdin.lock().unwrap(), payload);
+
+    // 2. If wait expires while only V1Direct is ever present, returns documented StartFailed(NO_STDIN_SOCKET).
+    let reads2 = Arc::new(AtomicUsize::new(0));
+    let stay_v1 = V1ThenV2 {
+        attempt: Cell::new(0),
+        switch_at: 999,
+        v1_bytes: Arc::default(),
+        v2_opens: Arc::default(),
+        v2_stdin: Arc::default(),
+        stdin_reads_during_v1: Arc::default(),
+        reads_ref: reads2.clone(),
+        peers: RefCell::default(),
+    };
+    let res = run_exec_with_stdin(
+        &stay_v1,
+        command("cat", &[]),
+        StdinSource::Stream(Box::new(CountingReader {
+            bytes: b"never-read".to_vec(),
+            pos: 0,
+            reads: reads2.clone(),
+        })),
+        Output::Kept { limit: 1024 },
+        &waiting(Duration::from_millis(200)),
+    );
+    for peer in stay_v1.peers.into_inner() {
+        peer.join().unwrap();
+    }
+    assert_eq!((res.error(), res.message.as_deref()), (Some(ExecError::StartFailed), Some(NO_STDIN_SOCKET)));
+    assert_eq!(reads2.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn wait_never_retries_after_output_even_on_contradictory_retryable_result_errors() {
+    for contradictory in
+        [ExecError::NoDesktopSession, ExecError::VmNotRunning, ExecError::AgentUnreachable, ExecError::Busy]
+    {
+        struct ContradictoryGuest {
+            error: ExecError,
+            opens: Arc<AtomicUsize>,
+            peers: RefCell<Vec<JoinHandle<()>>>,
+        }
+        impl GuestConnector for ContradictoryGuest {
+            fn connect(&self) -> Result<Box<dyn GuestStream>, ConnectError> {
+                let (ours, theirs) = UnixStream::pair()?;
+                let opens = self.opens.clone();
+                let err = self.error;
+                self.peers.borrow_mut().push(thread::spawn(move || {
+                    let mut client = MockV2BrokerEnd::from_stream(theirs);
+                    client.handshake_hello(&["exec", FEATURE_EXEC_STDIN]);
+                    let _open = client.read_open();
+                    opens.fetch_add(1, Ordering::SeqCst);
+                    client.send(FrameType::Stdout, b"already-ran");
+                    let res = ExecResultPayload { error: Some(err), ..Default::default() };
+                    client.send(FrameType::Result, &encode_exec_result_v2(&res).unwrap());
+                }));
+                Ok(Box::new(ours))
+            }
+            fn wire_mode(&self) -> WireMode {
+                WireMode::V2Broker
+            }
+            fn may_come(&self, error: ExecError) -> bool {
+                is_worth_the_wait(error) || error == ExecError::VmNotRunning
+            }
+        }
+        let guest =
+            ContradictoryGuest { error: contradictory, opens: Arc::default(), peers: RefCell::default() };
+        let res = run_exec_with_stdin(
+            &guest,
+            command("echo", &[]),
+            StdinSource::Bytes(Arc::from(&b"hi"[..])),
+            Output::Kept { limit: 1024 },
+            &waiting(Duration::from_secs(5)),
+        );
+        for peer in guest.peers.into_inner() {
+            peer.join().unwrap();
+        }
+        assert_eq!(res.error(), Some(ExecError::ConnectionLost), "{contradictory:?}: {res:?}");
+        assert_eq!(res.stdout, "already-ran");
+        assert_eq!(guest.opens.load(Ordering::SeqCst), 1, "must never re-execute after output");
+    }
+}
+
+/// `--wait` retries on `busy` without losing any bytes from a live stdin stream.
+#[test]
+fn wait_retries_busy_with_live_stdin_without_losing_input() {
+    struct BusyThenOk {
+        attempts: AtomicUsize,
+        received: Arc<std::sync::Mutex<Vec<u8>>>,
+        peers: RefCell<Vec<JoinHandle<()>>>,
+    }
+    impl GuestConnector for BusyThenOk {
+        fn connect(&self) -> Result<Box<dyn GuestStream>, ConnectError> {
+            let n = self.attempts.fetch_add(1, Ordering::AcqRel);
+            let (ours, theirs) = UnixStream::pair()?;
+            let received = self.received.clone();
+            self.peers.borrow_mut().push(thread::spawn(move || {
+                let mut client = MockV2BrokerEnd::from_stream(theirs);
+                client.handshake_hello(&["exec", FEATURE_EXEC_STDIN]);
+                let open = client.read_open();
+                assert!(matches!(open, OpenRequestV2::Exec { stdin: true, .. }));
+                if n < 2 {
+                    // Simulate both an immediate busy refusal (try 0) and a slightly delayed one (try 1)
+                    // where the client may have already pulled initial chunks into the replay buffer.
+                    if n == 1 {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    let busy = ExecResultPayload { error: Some(ExecError::Busy), ..Default::default() };
+                    client.send(FrameType::Result, &encode_exec_result_v2(&busy).unwrap());
+                    return;
+                }
+                let mut got = Vec::new();
+                loop {
+                    let frame = client.next();
+                    assert_eq!(frame.kind, FrameType::Data);
+                    if frame.payload.is_empty() {
+                        break;
+                    }
+                    got.extend_from_slice(&frame.payload);
+                }
+                *received.lock().unwrap() = got;
+                let ok = ExecResultPayload { exit_code: Some(0), ..Default::default() };
+                client.send(FrameType::Result, &encode_exec_result_v2(&ok).unwrap());
+            }));
+            Ok(Box::new(ours))
+        }
+        fn wire_mode(&self) -> WireMode {
+            WireMode::V2Broker
+        }
+        fn may_come(&self, error: ExecError) -> bool {
+            is_worth_the_wait(error)
+        }
+    }
+
+    let payload: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+    let connector =
+        BusyThenOk { attempts: AtomicUsize::new(0), received: Arc::default(), peers: RefCell::default() };
+    let res = run_exec_with_stdin(
+        &connector,
+        command("cat", &[]),
+        StdinSource::Stream(Box::new(std::io::Cursor::new(payload.clone()))),
+        Output::Kept { limit: 1024 },
+        &waiting(Duration::from_secs(10)),
+    );
+    for peer in connector.peers.into_inner() {
+        peer.join().unwrap();
+    }
+    assert_eq!((res.exit_code(), res.error()), (Some(0), None), "{res:?}");
+    assert_eq!(connector.attempts.load(Ordering::Acquire), 3);
+    assert_eq!(*connector.received.lock().unwrap(), payload);
 }

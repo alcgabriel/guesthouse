@@ -11,6 +11,8 @@ pub mod agent_sock;
 #[cfg(test)]
 mod agent_sock_race_tests;
 #[cfg(test)]
+mod agent_sock_stdin_tests;
+#[cfg(test)]
 mod agent_sock_tests;
 #[cfg(test)]
 pub(crate) mod another_run_tests;
@@ -47,6 +49,7 @@ mod promise_tests;
 pub mod ssh;
 #[cfg(test)]
 mod ssh_tests;
+pub mod stdin;
 pub mod tcp;
 #[cfg(test)]
 mod tcp_tests;
@@ -58,6 +61,8 @@ mod time_tests;
 mod untaken_tests;
 mod v2_client;
 #[cfg(test)]
+mod v2_client_stdin_tests;
+#[cfg(test)]
 mod v2_client_tests;
 mod v2_copy;
 #[cfg(test)]
@@ -66,7 +71,7 @@ mod v2_copy_tests;
 mod wait_tests;
 
 pub use agent_sock::{AgentOrFallback, AgentSockConnector};
-pub use client::{ExecOptions, Output, Timing, run_exec};
+pub use client::{ExecOptions, Output, Timing, run_exec, run_exec_with_stdin};
 pub use connect::{ConnectError, GuestConnector, GuestPathStyle, GuestStream, WireMode};
 pub use copy::{CpOptions, run_cp_get, run_cp_put};
 #[cfg(test)]
@@ -74,6 +79,7 @@ pub(crate) use copy_fs::PUT_UNCONFIRMED_CLEANUP_WARNING;
 pub(crate) use copy_fs::{AnchoredDir, OpenedLocalSource, RESOLVE_CONFINED, walk};
 pub use live::LiveWriter;
 pub use ssh::{SshExecConnector, SshStream};
+pub use stdin::StdinSource;
 pub use tcp::{TcpExecConnector, TcpGuestStream};
 #[cfg(test)]
 pub(crate) use v2_copy::V2_CP_PUT_CANCEL_WAIT;

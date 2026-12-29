@@ -10,7 +10,8 @@ use crate::failure::Failure;
 use crate::guest_exec::connect::WAIT_FOR;
 use crate::guest_exec::{
     AgentOrFallback, AgentSockConnector, ConnectError, ExecOptions, GuestConnector, GuestStream, LiveWriter,
-    Output, SshExecConnector, TcpExecConnector, agent_sock, not_running_message, run_exec,
+    Output, SshExecConnector, StdinSource, TcpExecConnector, agent_sock, not_running_message,
+    run_exec_with_stdin,
 };
 use crate::machine::{Kind, Machine};
 use crate::tasks::{State, status};
@@ -32,6 +33,7 @@ const CWD: &str = "--cwd";
 const ENV: &str = "--env";
 const ADMIN: &str = "--admin";
 const DESKTOP: &str = "--desktop";
+const STDIN: &str = "--stdin";
 pub(super) const WAIT: &str = "--wait";
 const JSON: &str = "--json";
 const SEPARATOR: &str = "--";
@@ -57,6 +59,7 @@ pub(super) struct ExecRequest<'a> {
     pub env: Vec<EnvArg<'a>>,
     pub admin: bool,
     pub desktop: bool,
+    pub stdin: bool,
     pub json: bool,
     pub timeout_ms: Option<u64>,
     /// How long to wait for the machine's agent.
@@ -98,7 +101,7 @@ impl ExecRequest<'_> {
             // The user's own command has the rights that the guest's user has.
             unprivileged: false,
             desktop: self.desktop,
-            stdin: false,
+            stdin: self.stdin,
             timeout_ms: self.timeout_ms,
         })
     }
@@ -127,6 +130,7 @@ pub(super) fn parse(rest: &[String]) -> std::result::Result<ExecRequest<'_>, Pro
     let mut env: Vec<EnvArg<'_>> = Vec::new();
     let mut admin = false;
     let mut desktop = false;
+    let mut stdin = false;
     let mut wait: Option<Duration> = None;
     let mut json = false;
     let mut command_words: Option<&[String]> = None;
@@ -145,6 +149,10 @@ pub(super) fn parse(rest: &[String]) -> std::result::Result<ExecRequest<'_>, Pro
             }
             DESKTOP => {
                 desktop = true;
+                index += 1;
+            }
+            STDIN => {
+                stdin = true;
                 index += 1;
             }
             WAIT => {
@@ -209,7 +217,9 @@ pub(super) fn parse(rest: &[String]) -> std::result::Result<ExecRequest<'_>, Pro
                     TIMEOUT => "exec takes --timeout DURATION, not --timeout=...".to_owned(),
                     CWD => "exec takes --cwd DIR, not --cwd=...".to_owned(),
                     WAIT => "exec takes --wait or --wait DURATION, not --wait=...".to_owned(),
-                    ADMIN | DESKTOP | JSON if other.contains('=') => format!("{option} takes no value."),
+                    ADMIN | DESKTOP | STDIN | JSON if other.contains('=') => {
+                        format!("{option} takes no value.")
+                    }
                     _ => format!("exec has no option {option}."),
                 };
                 return Err(mistake(message));
@@ -254,6 +264,7 @@ pub(super) fn parse(rest: &[String]) -> std::result::Result<ExecRequest<'_>, Pro
         env,
         admin,
         desktop,
+        stdin,
         json,
         timeout_ms,
         wait,
@@ -369,10 +380,25 @@ pub(super) fn run(
     let _signals = SignalRelay::start(options.cancel.clone());
     let find = |machine| connector_for(context.clone(), machine, options.cancel.clone());
     let connector = way_to(context, machine, options.wait, find);
+    let stdin = if request.stdin {
+        match dup_stdin_reader(io::stdin()) {
+            Ok(fd) => StdinSource::Fd(fd),
+            Err(error) => {
+                return report_early_failure(
+                    format!("Could not read standard input: {error}."),
+                    request.json,
+                    out,
+                );
+            }
+        }
+    } else {
+        StdinSource::None
+    };
     if request.json {
-        return execute(
+        return execute_with_stdin(
             connector.as_ref(),
             request,
+            stdin,
             ExecMode::Json { out, limit: DEFAULT_JSON_STREAM_LIMIT },
             &options,
         );
@@ -389,9 +415,10 @@ pub(super) fn run(
         Ok(writer) => writer,
         Err(error) => return report_early_failure(error.to_string(), false, out),
     };
-    execute(
+    execute_with_stdin(
         connector.as_ref(),
         request,
+        stdin,
         ExecMode::Live { stdout, stderr, diagnostics: &mut diagnostics },
         &options,
     )
@@ -468,13 +495,24 @@ impl GuestConnector for NoAgentConnector {
     }
 }
 
+#[cfg(test)]
 pub(super) fn execute(
     connector: &dyn GuestConnector,
     request: &ExecRequest<'_>,
     mode: ExecMode<'_>,
     options: &ExecOptions,
 ) -> std::result::Result<u8, Problem> {
-    finish_open(connector, request.to_open(), mode, options)
+    execute_with_stdin(connector, request, StdinSource::None, mode, options)
+}
+
+pub(super) fn execute_with_stdin(
+    connector: &dyn GuestConnector,
+    request: &ExecRequest<'_>,
+    stdin: StdinSource,
+    mode: ExecMode<'_>,
+    options: &ExecOptions,
+) -> std::result::Result<u8, Problem> {
+    finish_open(connector, request.to_open(), stdin, mode, options)
 }
 
 #[cfg(test)]
@@ -485,12 +523,13 @@ pub(super) fn execute_with_env(
     options: &ExecOptions,
     lookup: impl FnMut(&str) -> std::result::Result<String, std::env::VarError>,
 ) -> std::result::Result<u8, Problem> {
-    finish_open(connector, request.to_open_with(lookup), mode, options)
+    finish_open(connector, request.to_open_with(lookup), StdinSource::None, mode, options)
 }
 
 fn finish_open(
     connector: &dyn GuestConnector,
     open: std::result::Result<ExecOpen, String>,
+    stdin: StdinSource,
     mode: ExecMode<'_>,
     options: &ExecOptions,
 ) -> std::result::Result<u8, Problem> {
@@ -506,11 +545,12 @@ fn finish_open(
     };
     match mode {
         ExecMode::Live { stdout, stderr, diagnostics } => {
-            let result = run_exec(connector, open, Output::Live { stdout, stderr }, options);
+            let result =
+                run_exec_with_stdin(connector, open, stdin, Output::Live { stdout, stderr }, options);
             Ok(finish_live(&result, diagnostics))
         }
         ExecMode::Json { out, limit } => {
-            let result = run_exec(connector, open, Output::Kept { limit }, options);
+            let result = run_exec_with_stdin(connector, open, stdin, Output::Kept { limit }, options);
             finish_json(&result, out)
         }
     }
@@ -578,6 +618,12 @@ fn finish_json(result: &ExecResult, out: &mut dyn Write) -> std::result::Result<
 fn dup_live_writer(stream: impl AsFd) -> io::Result<LiveWriter> {
     let owned = fcntl_dupfd_cloexec(&stream, 0).map_err(io::Error::from)?;
     Ok(Box::new(File::from(owned)))
+}
+
+/// Duplicates standard input into an independent `OwnedFd` marked `CLOEXEC` so the stdin pump can
+/// poll it alongside a wakeup pipe, join cleanly on drop, and never hold `io::Stdin`'s global lock.
+fn dup_stdin_reader(stream: impl AsFd) -> io::Result<OwnedFd> {
+    fcntl_dupfd_cloexec(&stream, 0).map_err(io::Error::from)
 }
 
 pub(super) fn dup_bounded_writer(stream: impl AsFd, budget: Duration) -> io::Result<BoundedFdWriter> {

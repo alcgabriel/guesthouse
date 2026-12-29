@@ -26,7 +26,7 @@ guesthouse-vm launcher NAME add PROGRAM [--json]
 guesthouse-vm launcher NAME remove PROGRAM [--json]
 guesthouse-vm share [--json]
 guesthouse-vm host-ram [desktop|server] [--json]
-guesthouse-vm exec NAME [--timeout DUR] [--cwd DIR] [--env K|K=V] [--admin|--desktop] [--wait [DUR]] [--json] -- CMD [ARGS...]
+guesthouse-vm exec NAME [--timeout DUR] [--cwd DIR] [--env K|K=V] [--admin|--desktop] [--stdin] [--wait [DUR]] [--json] -- CMD [ARGS...]
 guesthouse-vm cp SRC DST [--wait [DUR]] [--json]
 guesthouse-vm mcp-agent NAME
 guesthouse-vm mcp-folder NAME list [--json]
@@ -417,6 +417,8 @@ Remote Desktop signs into the same session the machine's screen shows, so in the
 `exec` runs one command directly inside a running guest without a shell, streaming raw stdout and stderr (or emitting a single JSON object with `--json`) and passing the guest's exit status back to the caller, as [Exit codes](#exit-codes) says. `cp` copies one regular file to or from a running guest (`NAME:PATH` on one side and a local path on the other).
 
 `--env K=V` sets an environment variable for the guest command, which places `V` in `guesthouse-vm`'s command line where other local users can read it from the process list. For secrets, set the variable in your own environment and pass `--env K` instead: `guesthouse-vm` reads `K` from its own environment and fails with an error if it is not set there.
+
+Without `--stdin`, the guest command gets immediate EOF on standard input and `guesthouse-vm` does not read its own standard input. With `--stdin`, `guesthouse-vm` streams raw binary standard input to the command over `agent.sock` v2 alongside `stdout` and `stderr`, using bounded buffers and backpressure, and marks end-of-file with an empty `DATA` frame. It works in both live and `--json` modes, finishes cleanly when a guest command exits early without reading all input, and requires a listening `agent.sock` with up-to-date Guesthouse Tools (older guests, older brokers, a dead `agent.sock`, and non-`agent.sock` v1 transports fail with `start_failed` before reading standard input or starting the command).
 
 When the machine is running and its run folder contains a listening `<run_dir>/agent.sock` — verified not to be a symbolic link, confirmed to be a Unix socket, and owned by the current user — both `exec` and `cp` connect over `agent.sock` using the v2 broker protocol for any machine kind (Windows, Linux, or plain). Otherwise — including when a dead `agent.sock` is left behind after the broker was killed, with no live broker waiting on it — they fall back to the verified loopback TCP agent forward on port 8765 (`frames1` upgrade) for Windows guests, or hardened SSH stdio (`guesthouse-exec-agent`) for Linux guests, without deleting the socket file.
 

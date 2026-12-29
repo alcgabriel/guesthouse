@@ -76,6 +76,10 @@ impl GuestConnector for EachTry<'_> {
         self.around(|| self.to_guest.connect_unprivileged())
     }
 
+    fn connect_v2(&self, refusal: &'static str) -> Result<Box<dyn GuestStream>, ConnectError> {
+        self.around(|| self.to_guest.connect_v2(refusal))
+    }
+
     fn path_style(&self) -> GuestPathStyle {
         self.to_guest.path_style()
     }
