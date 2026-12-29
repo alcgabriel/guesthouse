@@ -55,9 +55,13 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
     area.dialog = state.dialog.as_ref().map(|dialog| NewMachineDialogVm {
         kinds: dialog.pick.is_none().then(kinds),
         details: dialog.pick.map(|pick| details(dialog, pick)),
-        note: (app.vm_running && dialog.pick.is_some()).then(|| {
-            let no_slot = dialog.facts.as_ref().map_or("", |facts| facts.no_slot.as_str());
-            format!("{no_slot} Shut one down first.").trim().to_owned()
+        note: (app.vm_running && dialog.pick.is_some()).then(|| match &app.no_slot {
+            Some(no_slot) if no_slot.has_running_vm => format!("{} Shut one down first.", no_slot.text),
+            Some(no_slot) => no_slot.text.clone(),
+            None => {
+                let no_slot = dialog.facts.as_ref().map(|facts| facts.no_slot.as_str()).unwrap_or("");
+                format!("{no_slot} Shut one down first.").trim().to_owned()
+            }
         }),
         can_create: ready(app, dialog),
         creating: dialog.creating,

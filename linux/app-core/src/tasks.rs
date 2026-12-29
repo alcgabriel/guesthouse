@@ -15,18 +15,24 @@ use crate::linux::{amd_says, guest_says};
 use crate::log::open_for_appending;
 use crate::machine::Machine;
 use crate::process_stat::{self, Seen};
-use crate::processes::{leftovers, memory_taken, running_machine, running_slots, still_running};
+use crate::processes::{running_machine, running_slots, still_running};
 use crate::render_cards::render_card;
 use crate::settings::write_json;
 use crate::setup::cards::{card_in_use_note, nvidia_card_note};
 use crate::slots;
+use crate::tasks_slot::{
+    SLOT_CLEAR_POLL, SLOT_CLEAR_WAIT, SlotChoice, SlotState, choose_free_slot, fixed_slot_text, slot_state,
+    waits_for_clearing_slot,
+};
 use guesthouse_daemon::gpu_note::read_note;
-use guesthouse_daemon::slot::{SLOTS, Slot};
+use guesthouse_daemon::slot::Slot;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+
+pub use crate::tasks_slot::{NoSlot, free_slot, no_slot_reason, no_slot_text, slot_taken_text};
 
 pub const TASK_PROGRAM: &str = "guesthouse-task";
 const TASK_FILE: &str = "guesthouse-task.json";
@@ -38,18 +44,6 @@ const QEMU_PAUSED_WORDS: [&str; 2] = ["paused", "debug"];
 const SCREEN_TASKS: [&str; 6] =
     ["start", "restart", "install", "after_reboot", "install_display", "apply_display"];
 const TASK_DIED: &str = "The task stopped before it finished. The log has more.";
-/// How a machine is told it would be one too many.
-/// Why there's no slot. Slots and their shared memory are the whole PC's, so another user's or another
-/// install's VM really does take one, and it's only fair to say whose they are.
-pub fn no_slot_text(context: &Context) -> String {
-    let ours = running_slots(context).len();
-    match (SLOTS as usize).saturating_sub(ours) {
-        0 => format!("{SLOTS} VMs are running, which is as many as Guesthouse runs at once."),
-        others => {
-            format!("All {SLOTS} slots are taken, {others} of them by another user or install on this PC.")
-        }
-    }
-}
 
 /// Whether QEMU's word for the guest means it was left stopped.
 pub fn is_paused(state: &str) -> bool {
@@ -169,22 +163,6 @@ pub fn slot_of(context: &Context, machine: &Machine) -> Option<Slot> {
             task.machine == machine.id && task_alive(context, &task)
         })
     })
-}
-
-/// The lowest slot with no VM, no task, nothing left behind and no other VM on its memory.
-pub fn free_slot(context: &Context) -> Option<Slot> {
-    let running = running_slots(context);
-    let is_free = |slot: &Slot| {
-        !running.contains_key(&slot.number())
-            && !task_alive(context, &read_task(context, Some(*slot)))
-            && !memory_taken(context, Some(*slot))
-            && leftovers(context, Some(*slot)).is_none()
-    };
-    // A window started with a slot named keeps to it, so it can stay clear of the others.
-    if context.slot.number() != slots::first().number() {
-        return Some(context.slot).filter(is_free);
-    }
-    slots::all().find(is_free)
 }
 
 /// What a guest on an AMD card said of its GPU, which is also kept for its next start: see
@@ -348,7 +326,8 @@ pub(crate) fn wait_for_launch(context: &Context) {
 }
 
 /// Starts a task that will outlive the app, and returns at once. It runs in the machine's slot, or
-/// the one named, or a free one. Everything it does follows from that.
+/// the one named, or a free one. If the only obstacle is a slot clearing out after a VM ended, this
+/// waits briefly (releasing the launch lock between polls) before refusing.
 pub fn launch(
     context: &Context,
     action: &str,
@@ -368,14 +347,52 @@ pub(crate) fn launch_if(
     slot: Option<Slot>,
     still: impl Fn() -> bool,
 ) -> Result<Child> {
-    let _alone = one_launch_at_a_time(context)?;
-    if !still() {
-        return Err(Failure::new(TOO_LATE));
-    }
-    let slot = slot
-        .or_else(|| slot_of(context, machine))
-        .or_else(|| if context.second_instance() { Some(context.slot) } else { free_slot(context) })
-        .ok_or_else(|| Failure(no_slot_text(context)))?;
+    let waits = slot.is_none() && !context.second_instance() && waits_for_clearing_slot(action);
+    let deadline = context.clock.now() + SLOT_CLEAR_WAIT;
+    let (_alone, slot) = loop {
+        let alone = one_launch_at_a_time(context)?;
+        if !still() {
+            return Err(Failure::new(TOO_LATE));
+        }
+        if let Some(explicit) = slot {
+            break (alone, explicit);
+        }
+        let existing = slot_of(context, machine);
+        let running = running_slots(context);
+        if let Some(existing) = existing {
+            match slot_state(context, &running, existing) {
+                SlotState::RunningVm => break (alone, existing),
+                state @ SlotState::TaskInProgress { teardown: true } if waits => {
+                    if context.clock.now() < deadline {
+                        drop(alone);
+                        context.clock.sleep(SLOT_CLEAR_POLL);
+                        continue;
+                    }
+                    return Err(Failure(fixed_slot_text(existing, state)));
+                }
+                SlotState::TaskInProgress { .. } if action == "force" => break (alone, existing),
+                SlotState::TaskInProgress { .. } => return Err(Failure::new(STILL_BUSY)),
+                // The VM or task ended between `slot_of` and `slot_state`: fall through to normal
+                // slot selection so a fixed slot, clearing memory, leftovers, or another user are
+                // still respected instead of blindly reusing `existing`.
+                SlotState::Free | SlotState::ClearingMemory | SlotState::OtherUser | SlotState::Leftovers => {
+                }
+            }
+        }
+        if context.second_instance() {
+            break (alone, context.slot);
+        }
+        match choose_free_slot(context, &running) {
+            SlotChoice::Free(chosen) => break (alone, chosen),
+            SlotChoice::Clearing(_) if waits && context.clock.now() < deadline => {
+                drop(alone);
+                context.clock.sleep(SLOT_CLEAR_POLL);
+            }
+            SlotChoice::Busy(message) | SlotChoice::Clearing(message) => {
+                return Err(Failure(message));
+            }
+        }
+    };
     let task = read_task(context, Some(slot));
     let mut arguments = arguments.to_vec();
     if task_alive(context, &task) {
@@ -414,6 +431,7 @@ mod tests {
     use crate::processes::stand_in::fake_process;
     use crate::testing::{Scratch, scratch_context};
     use guesthouse_daemon::gpu_note::write_note;
+    use guesthouse_daemon::slot::SLOTS;
 
     fn machine() -> Machine {
         Machine::new("sample", "Sample", "/d", "/v")

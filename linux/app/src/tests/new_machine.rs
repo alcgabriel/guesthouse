@@ -358,3 +358,36 @@ fn all_settings_makes_the_machine_without_starting_it_and_shows_its_settings() {
     assert!(app.jobs.whats().iter().all(|what| !what.contains(made.id.as_str())), "{:?}", app.jobs.whats());
     assert!(app.areas.new_machine.unstarted.contains(&made.id));
 }
+
+#[test]
+fn no_slot_note_adds_shut_down_hint_only_when_shutting_a_vm_down_helps() {
+    use guesthouse_app_core::tasks::NoSlot;
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, UiAction::OpenNewMachine);
+    run(&mut app, "new machine facts");
+    act(&mut app, nm(NewMachineAction::Pick(3)));
+    app.vm_running = true;
+
+    for text in [
+        "Slot 5 already has a VM running.",
+        "16 VMs are running, which is as many as Guesthouse runs at once.",
+    ] {
+        app.no_slot = Some(NoSlot { text: text.to_owned(), has_running_vm: true });
+        assert_eq!(
+            dialog(&crate::view_model::build(&app)).note.as_deref(),
+            Some(format!("{text} Shut one down first.").as_str())
+        );
+    }
+
+    for text in [
+        "All 16 slots are busy.",
+        "Slot 5 is still cleaning up after the last VM.",
+        "Slot 5 still has leftover memory from an earlier VM.",
+        "Slot 5 has a task in progress.",
+        "Slot 5 is taken by another user or install on this PC.",
+    ] {
+        app.no_slot = Some(NoSlot { text: text.to_owned(), has_running_vm: false });
+        assert_eq!(dialog(&crate::view_model::build(&app)).note.as_deref(), Some(text));
+    }
+}
