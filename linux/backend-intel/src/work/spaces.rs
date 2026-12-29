@@ -10,7 +10,7 @@ use super::choices;
 use crate::xe::abi::{BindOp, Sync};
 use crate::xe::plan::{self, BindVerdict};
 use guesthouse_backend::{BackendError, GpuRange, MapRequest, MemoryId, SpaceId, UnmapRequest};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -191,6 +191,22 @@ impl CardWork {
         for queue in queues {
             self.close_queue(queue);
         }
+        if self.spaces.contains_key(&space) {
+            let surviving: Vec<MemoryId> = self
+                .blocks
+                .iter()
+                .filter(|(_, block)| block.owner == Some(space))
+                .map(|(&id, _)| id)
+                .collect();
+            for memory in surviving {
+                if let Err(error) = self.make_shared(memory, "owning space destroyed") {
+                    log::warn!(
+                        "intel work: promoting surviving VM-private buffer {memory:?} before destroying \
+                         {space:?} failed: {error}"
+                    );
+                }
+            }
+        }
         let Some(gone) = self.spaces.remove(&space) else { return };
         let vms = if gone.gone { [None, None] } else { [Some(gone.vm), gone.ring.map(|ring| ring.vm)] };
         for vm in vms.into_iter().flatten() {
@@ -229,7 +245,7 @@ impl CardWork {
     /// Ends what a space's work can reach, as xe did not take a mapping back: its queues go, its
     /// address spaces are destroyed, and nothing of it runs again. Its books are emptied, as no
     /// address is bound any more.
-    fn lose_bindings(&mut self, space_id: SpaceId, why: &str) {
+    pub(super) fn lose_bindings(&mut self, space_id: SpaceId, why: &str) {
         let queues: Vec<u32> =
             self.queues.iter().filter(|(_, queue)| queue.space == space_id).map(|(id, _)| *id).collect();
         for queue in queues {
@@ -280,9 +296,14 @@ impl CardWork {
             return Err(BackendError::new("these addresses are taken"));
         }
         if let Some(owner) = block.owner
-            && owner != request.space
+            && (owner != request.space || space.ring.is_some())
         {
-            self.make_shared(request.memory, "mapped in another space")?;
+            let why = if owner != request.space {
+                "mapped in another space"
+            } else {
+                "mapped in a long-running address space"
+            };
+            self.make_shared(request.memory, why)?;
         }
         let block = self
             .blocks
@@ -403,10 +424,11 @@ impl CardWork {
             if let Some(ring) = &space.ring {
                 return Ok(ring.vm);
             }
+            let mut seen = HashSet::new();
             let mut ids = Vec::new();
             for mapping in space.mappings.values() {
                 if self.blocks.get(&mapping.memory).is_some_and(|block| block.owner == Some(space_id))
-                    && !ids.contains(&mapping.memory)
+                    && seen.insert(mapping.memory)
                 {
                     ids.push(mapping.memory);
                 }

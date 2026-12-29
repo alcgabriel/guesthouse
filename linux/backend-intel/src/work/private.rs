@@ -173,8 +173,8 @@ impl CardWork {
             pat_index: pat::for_buffer(batch_req.cpu_caching, BufferUse::HostFilled),
         };
         let mut batch_bound = false;
-        let mut src_bound = false;
-        let mut dst_bound = false;
+        let mut src_bound: Option<u64> = None;
+        let mut dst_bound: Option<u64> = None;
         let mut timed_out = false;
         let mocs = self.copy_mocs();
 
@@ -197,10 +197,10 @@ impl CardWork {
                 let dst_op = bind_window(to, PROMOTE_TARGET_ADDR, offset, length)?;
                 self.bind_in_vm(space_id, &src_op)
                     .map_err(|error| BackendError::new(format!("binding in-space copy source: {error}")))?;
-                src_bound = true;
+                src_bound = Some(length);
                 self.bind_in_vm(space_id, &dst_op)
                     .map_err(|error| BackendError::new(format!("binding in-space copy target: {error}")))?;
-                dst_bound = true;
+                dst_bound = Some(length);
 
                 let last_bind = self
                     .spaces
@@ -223,6 +223,11 @@ impl CardWork {
                         )));
                     }
                     Err(error) => {
+                        timed_out = true;
+                        self.moves.mark_stuck();
+                        log::warn!(
+                            "intel work: waiting for an in-space copy failed ({error}), leaving its window mapped"
+                        );
                         return Err(BackendError::new(format!("waiting for in-space copy: {error}")));
                     }
                 }
@@ -238,20 +243,20 @@ impl CardWork {
                     }
                 }
                 let _ = self.bind_in_vm(space_id, &unbind_window(PROMOTE_SOURCE_ADDR, length));
-                src_bound = false;
+                src_bound = None;
                 let _ = self.bind_in_vm(space_id, &unbind_window(PROMOTE_TARGET_ADDR, length));
-                dst_bound = false;
+                dst_bound = None;
                 offset += length;
             }
             Ok(())
         })();
 
         if !timed_out {
-            if src_bound {
-                let _ = self.bind_in_vm(space_id, &unbind_window(PROMOTE_SOURCE_ADDR, MOVE_PIECE));
+            if let Some(length) = src_bound {
+                let _ = self.bind_in_vm(space_id, &unbind_window(PROMOTE_SOURCE_ADDR, length));
             }
-            if dst_bound {
-                let _ = self.bind_in_vm(space_id, &unbind_window(PROMOTE_TARGET_ADDR, MOVE_PIECE));
+            if let Some(length) = dst_bound {
+                let _ = self.bind_in_vm(space_id, &unbind_window(PROMOTE_TARGET_ADDR, length));
             }
             if batch_bound {
                 let _ = self.bind_in_vm(space_id, &unbind_window(PROMOTE_BATCH_ADDR, batch_req.size));
@@ -338,9 +343,8 @@ impl CardWork {
                     .collect()
             })
             .unwrap_or_default();
-        if (needs_copy || !mappings.is_empty())
-            && !self.spaces.get(&owner_space).is_some_and(|space| !space.gone)
-        {
+        let owner_alive = self.spaces.get(&owner_space).is_some_and(|space| !space.gone);
+        if !owner_alive && (!mappings.is_empty() || (needs_copy && usage == BufferUse::CompressedCard)) {
             return Err(BackendError::new(format!(
                 "cannot promote VM-private buffer ({why}): owning space is closed"
             )));
@@ -364,13 +368,22 @@ impl CardWork {
         };
 
         if needs_copy {
-            let copied = match self.copy_in_space(owner_space, old_backing, new_backing, size) {
-                Ok(()) => Ok(()),
-                Err(copy_err) if usage == BufferUse::CompressedCard => Err(copy_err),
-                Err(copy_err) => {
-                    log::debug!("intel work: promoting VM-private buffer ({why}) by CPU instead: {copy_err}");
-                    self.copy_handle_by_cpu(old_handle, new_handle, size)
+            let copied = if owner_alive {
+                match self.copy_in_space(owner_space, old_backing, new_backing, size) {
+                    Ok(()) => Ok(()),
+                    Err(copy_err) if usage == BufferUse::CompressedCard => Err(copy_err),
+                    Err(copy_err) => {
+                        log::debug!(
+                            "intel work: promoting VM-private buffer ({why}) by CPU instead: {copy_err}"
+                        );
+                        self.copy_handle_by_cpu(old_handle, new_handle, size)
+                    }
                 }
+            } else {
+                log::debug!(
+                    "intel work: promoting VM-private buffer ({why}) by CPU after owning space closed"
+                );
+                self.copy_handle_by_cpu(old_handle, new_handle, size)
             };
             if let Err(error) = copied {
                 let _ = self.xe.close_buffer(new_handle);
@@ -383,10 +396,11 @@ impl CardWork {
             if let Err(error) = self.bind_in_vm(owner_space, &new_op) {
                 for &(_back_addr, back_op) in &mappings[..done] {
                     if let Err(undo) = self.bind_in_vm(owner_space, &back_op) {
-                        log::warn!(
-                            "intel work: rolling back promotion bind at {:#x} failed: {undo}",
-                            back_op.address
+                        self.lose_bindings(
+                            owner_space,
+                            &format!("rolling back promotion bind at {:#x} failed: {undo}", back_op.address),
                         );
+                        break;
                     }
                 }
                 if let Some(held) = self.spaces.get(&owner_space)
@@ -680,5 +694,147 @@ mod tests {
             "exporting an untouched mapped BO must not wait on unrelated in-flight runs"
         );
         let _ = xe.clone().destroy_syncobj(held_syncobj);
+    }
+
+    #[test]
+    fn mapping_unmapped_private_bo_after_ring_vm_promotes_and_binds_in_ring() {
+        let (mut work, xe) = testing::work(Stage::Everything);
+        let space = work.create_space(&GPU_RANGES).unwrap();
+        let (unmapped, _) = work.allocate_in(0x2000, BufferUse::Card, space).unwrap();
+        let (remapped, _) = work.allocate_in(0x2000, BufferUse::Card, space).unwrap();
+        let pattern: Vec<u8> = (0..0x2000u32).map(|i| (i * 17 + 3) as u8).collect();
+        work.map(&map_request(space, remapped, 0x500_0000, 0, 0x2000)).unwrap();
+        assert!(work.cpu_view(remapped).unwrap().write(0, &pattern));
+        work.unmap(&guesthouse_backend::UnmapRequest {
+            space,
+            memory: remapped,
+            address: 0x500_0000,
+            length: 0x2000,
+        })
+        .unwrap();
+
+        let ring = work.ring_vm(space).unwrap();
+        assert_eq!(work.blocks[&unmapped].owner, Some(space));
+        assert_eq!(work.blocks[&remapped].owner, Some(space));
+
+        work.map(&map_request(space, unmapped, 0x400_0000, 0, 0x2000)).unwrap();
+        work.map(&map_request(space, remapped, 0x500_0000, 0, 0x2000)).unwrap();
+        assert_eq!(work.blocks[&unmapped].owner, None);
+        assert_eq!(work.blocks[&remapped].owner, None);
+        let vm = work.spaces[&space].vm;
+        assert!(xe.is_bound(vm, 0x400_0000) && xe.is_bound(ring, 0x400_0000));
+        assert!(xe.is_bound(vm, 0x500_0000) && xe.is_bound(ring, 0x500_0000));
+        let mut read_back = vec![0u8; 0x2000];
+        assert!(work.cpu_view(remapped).unwrap().read(0, &mut read_back));
+        assert_eq!(read_back, pattern);
+    }
+
+    #[test]
+    fn destroy_space_promotes_surviving_private_card_and_compressed_buffers() {
+        let (mut work, xe) = testing::work(Stage::Everything);
+        let owner = work.create_space(&GPU_RANGES).unwrap();
+        let second = work.create_space(&GPU_RANGES).unwrap();
+        let (card, _) = work.allocate_in(0x2000, BufferUse::Card, owner).unwrap();
+        let (comp, _) = work.allocate_in(0x2000, BufferUse::CompressedCard, owner).unwrap();
+        let card_pat: Vec<u8> = (0..0x2000u32).map(|i| (i * 7 + 1) as u8).collect();
+        let comp_pat: Vec<u8> = (0..0x2000u32).map(|i| (i * 11 + 5) as u8).collect();
+        assert!(work.cpu_view(card).unwrap().write(0, &card_pat));
+        assert!(work.cpu_view(comp).unwrap().write(0, &comp_pat));
+
+        work.destroy_space(owner);
+        assert_eq!(work.blocks[&card].owner, None);
+        assert_eq!(work.blocks[&comp].owner, None);
+        assert!(xe.calls_named("exec").len() >= 2, "both surviving BOs copied on GPU before destroy_vm");
+
+        work.map(&map_request(second, card, 0x400_0000, 0, 0x2000)).unwrap();
+        work.map(&map_request(second, comp, 0x500_0000, 0, 0x2000)).unwrap();
+        let vm = work.spaces[&second].vm;
+        assert!(xe.is_bound(vm, 0x400_0000) && xe.is_bound(vm, 0x500_0000));
+        let mut card_out = Vec::new();
+        std::fs::File::from(work.export(card).unwrap()).read_to_end(&mut card_out).unwrap();
+        assert_eq!(card_out, card_pat);
+        let mut comp_out = vec![0u8; 0x2000];
+        assert!(work.cpu_view(comp).unwrap().read(0, &mut comp_out));
+        assert_eq!(comp_out, comp_pat);
+    }
+
+    #[test]
+    fn make_shared_falls_back_to_cpu_for_card_when_owning_space_is_gone() {
+        let (mut work, _xe) = testing::work(Stage::Everything);
+        let owner = work.create_space(&GPU_RANGES).unwrap();
+        let second = work.create_space(&GPU_RANGES).unwrap();
+        let (card, _) = work.allocate_in(0x2000, BufferUse::Card, owner).unwrap();
+        let (comp, _) = work.allocate_in(0x2000, BufferUse::CompressedCard, owner).unwrap();
+        let card_pat: Vec<u8> = (0..0x2000u32).map(|i| (i * 9 + 2) as u8).collect();
+        let comp_pat: Vec<u8> = (0..0x2000u32).map(|i| (i * 13 + 4) as u8).collect();
+        assert!(work.cpu_view(card).unwrap().write(0, &card_pat));
+        assert!(work.cpu_view(comp).unwrap().write(0, &comp_pat));
+
+        work.lose_bindings(owner, "test lost vm");
+        assert!(work.spaces[&owner].gone);
+        work.map(&map_request(second, card, 0x400_0000, 0, 0x2000)).unwrap();
+        assert_eq!(work.blocks[&card].owner, None);
+        let mut out = Vec::new();
+        std::fs::File::from(work.export(card).unwrap()).read_to_end(&mut out).unwrap();
+        assert_eq!(out, card_pat);
+        assert!(work.export(comp).is_err(), "compressed buffer cannot CPU-copy once VM is gone");
+    }
+
+    #[test]
+    fn failed_rebind_rollback_failure_loses_space_bindings() {
+        let (mut work, xe) = testing::work(Stage::Everything);
+        let space = work.create_space(&GPU_RANGES).unwrap();
+        let (memory, _) = work.allocate_in(0x4000, BufferUse::Card, space).unwrap();
+        work.map(&map_request(space, memory, 0x400_0000, 0, 0x2000)).unwrap();
+        work.map(&map_request(space, memory, 0x500_0000, 0x2000, 0x2000)).unwrap();
+
+        let first_rebind = xe.calls().len() + 1; // +1 for create_buffer of shared BO
+        xe.fail_call(first_rebind + 1, libc::ENOMEM);
+        xe.fail_call(first_rebind + 2, libc::ENOMEM);
+        assert!(work.make_shared(memory, "rollback fail test").is_err());
+        assert!(work.spaces[&space].gone);
+        assert!(work.spaces[&space].failed);
+        assert!(work.spaces[&space].mappings.is_empty());
+    }
+
+    #[test]
+    fn copy_in_space_leaves_window_and_queue_when_wait_errors() {
+        let (mut work, xe) = testing::work(Stage::Everything);
+        let space = work.create_space(&GPU_RANGES).unwrap();
+        let vm = work.spaces[&space].vm;
+        let (from, _) = work.allocate_in(0x2000, BufferUse::Card, space).unwrap();
+        let (to, _) = work.allocate(0x2000, BufferUse::Card).unwrap();
+        let (from_backing, to_backing) = (work.blocks[&from].backing, work.blocks[&to].backing);
+
+        xe.fail("point_reached", libc::EIO);
+        assert!(work.copy_in_space(space, from_backing, to_backing, 0x2000).is_err());
+        assert!(!work.can_copy_in_space());
+        assert!(xe.is_bound(vm, PROMOTE_BATCH_ADDR));
+        assert!(xe.is_bound(vm, PROMOTE_SOURCE_ADDR));
+        assert!(xe.is_bound(vm, PROMOTE_TARGET_ADDR));
+        assert!(xe.calls_named("destroy_queue").is_empty());
+    }
+
+    #[test]
+    fn copy_in_space_unbinds_actual_chunk_length_on_exec_error() {
+        let (mut work, xe) = testing::work(Stage::Everything);
+        let space = work.create_space(&GPU_RANGES).unwrap();
+        let (from, _) = work.allocate_in(0x2000, BufferUse::Card, space).unwrap();
+        let (to, _) = work.allocate(0x2000, BufferUse::Card).unwrap();
+        let (from_backing, to_backing) = (work.blocks[&from].backing, work.blocks[&to].backing);
+
+        xe.fail("exec", libc::EINVAL);
+        assert!(work.copy_in_space(space, from_backing, to_backing, 0x2000).is_err());
+        assert!(work.can_copy_in_space());
+        let unbinds: Vec<(u64, u64)> = xe
+            .calls_named("bind")
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::Bind { op, .. } if op.op == abi::BIND_UNMAP => Some((op.address, op.length)),
+                _ => None,
+            })
+            .collect();
+        assert!(unbinds.contains(&(PROMOTE_SOURCE_ADDR, 0x2000)), "got {unbinds:?}");
+        assert!(unbinds.contains(&(PROMOTE_TARGET_ADDR, 0x2000)), "got {unbinds:?}");
     }
 }
