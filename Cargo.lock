@@ -2611,6 +2611,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-exec-agent"
+version = "0.26.0"
+dependencies = [
+ "guesthouse-agent-broker",
+ "guesthouse-guest-exec",
+ "libc",
+]
+
+[[package]]
 name = "guesthouse-firmware-store"
 version = "0.26.0"
 

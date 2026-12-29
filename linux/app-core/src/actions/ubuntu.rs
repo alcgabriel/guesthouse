@@ -21,7 +21,7 @@ use crate::linux::gpu_off::{
 };
 use crate::linux::layout::ALLOW_LIST;
 use crate::linux::seed::make_seed;
-use crate::linux::{guest_sources, sensor_daemon};
+use crate::linux::{exec_agent, guest_sources, sensor_daemon};
 use crate::network::{Protocol, port_taken};
 use crate::start_checks::start_problems;
 use crate::vm_args::{AmdBoot, Boot, INSTALL_LOG, UbuntuBoot, UbuntuInstall, VmPlan, ssh_port};
@@ -159,7 +159,8 @@ pub(super) fn gpu_boot(task: &mut Task) -> Result<UbuntuBoot> {
     let store = &context.paths.store;
     let tree = env_folder("NVIDIA_SOURCE").unwrap_or_else(|| store.join("src/open-gpu-kernel-modules"));
     let host = LoaderHost::of_this_pc(context.driver_version_file.clone());
-    match or_refused(prepare(&host, &sources, &tree, &store.join("linux-driver"))) {
+    let agent = exec_agent::program(context);
+    match or_refused(prepare(&host, &sources, &tree, &store.join("linux-driver"), agent.as_deref())) {
         Outcome::Refused(off) => {
             task.error = format!("Starting without the GPU: {}", off.detail);
             refused(task, off)
@@ -212,7 +213,7 @@ fn amd_boot(task: &Task, pci: &str) -> std::result::Result<AmdBoot, GpuOff> {
 fn setup_image(context: &crate::context::Context) -> Result<PathBuf> {
     let folder = context.paths.store.join("linux-driver");
     fs::create_dir_all(&folder)?;
-    amd_setup_image(&guest_sources(context), &folder)
+    amd_setup_image(&guest_sources(context), exec_agent::program(context).as_deref(), &folder)
 }
 
 /// Anything that goes wrong making the image is a reason to lose the GPU, and never the VM.

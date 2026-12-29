@@ -14,6 +14,7 @@ The app does the host's side of this: the install, the driver image, the QEMU ar
 - **`layer/`** has two Vulkan layers. `wsi_*.c` answers surface calls, as NVIDIA's own WSI wants its X driver: a Vulkan app on Wayland turns it on with `ENABLE_NVFWD_WSI=1`. `zink_on_nvidia.c` corrects a few things for a compositor on Zink.
 - **`cast/`** carries the viewer's keys and pointer into the session, and text for its clipboard from a program on the host that asks (`fwdcast_clipboard.c`), and has a GLX vendor and the Xwayland wrapper for X11 clients, and for a Linux installed by hand an EGL vendor that does the wrapper's job. `session_manager.c` answers for gnome-session, which Ubuntu's desktop here doesn't run, so the shell's menu has Power Off and Restart.
 - **`setup/`** is the guest's side of the install: the seed, first boot, and `gpu-up.sh`, which brings the GPU up on each boot or turns it off and says why.
+- **`exec-agent/`** runs the host's commands and copies: see [Commands and files from the host](#commands-and-files-from-the-host).
 
 A program that ends has its memory unmapped before its files are closed, and the card may still be at work for it. So the guest's module keeps UVM's memory mapped on the host until the control files are closed whose clients registered channels with it, which ends that work. Another process can have been left one, so a program's place among UVM's addresses is the next one's only once nothing is mapped there. Otherwise the work runs into memory that is gone, and the host logs Xid 31.
 
@@ -78,6 +79,14 @@ The viewer shows the GPU's frames once there are some, and the plain screen unti
 Like Ubuntu's, it uses the card setup chose on a PC with more than one, and gets only that card's device files: see [Which card](#which-card).
 
 What's tested: Fedora 45 Workstation and Fedora 45 KDE Plasma, installed by hand, with SELinux enforcing. The setup, `nvfwd-check`, CUDA, Vulkan and `nvidia-smi` all passed. GDM and GNOME, and Plasma Login and Plasma, came up on the GPU in the viewer, with automatic login and without, a Vulkan window and an X11 GL window drew, and Shut Down worked. After `dnf upgrade kernel` the next boot fetched the new kernel's headers and built for it. The build also passed in Debian 13 and Arch containers against their kernel headers. Debian, Ubuntu, Arch and openSUSE haven't run in a real guest yet, and openSUSE not even in a container.
+
+## Commands and files from the host
+
+`guesthouse-exec-agent` ([`exec-agent/`](exec-agent)) runs the host's commands and copies in a Linux guest, on a virtio-serial port of its own, `com.ruxn.guesthouse.agent.v2`, so they need no network and no SSH.
+
+The agent is a program of the host's build, beside `guesthouse-vm`, and comes into the guest with the scripts: on the driver image, on an AMD card's image, and on the seed of Ubuntu's install. `exec-agent.sh` sets it up, from `setup-own.sh`, the first boot and each refresh, so a new image replaces the agent as it does the scripts. One that runs commands or copies just then goes on until none is left, and at the longest until the next boot. Its service, `guesthouse-exec-agent.service`, is started by udev when the port is there and by nothing else. It runs as root in a cgroup it may divide (`Delegate=yes`), with one for each command, and starts again after a failure. A host build without the agent makes images without it, and the guest's scripts say so and go on.
+
+A command for root runs as root. Any other runs as the user in `/etc/nvfwd/account.conf`, a line `user=NAME`. Ubuntu's install writes it. In a Linux you installed, the setup writes whoever ran it with `sudo`, or else the only person with an account, and never changes a name that is there. With several people and no `sudo` it writes nothing, says so, and then only commands for root work until you write the line yourself. Without the file the agent looks for the user `desk` of the first Ubuntu guests, and if there's none the command isn't run. It never falls back to root.
 
 ## Flips and adaptive sync
 

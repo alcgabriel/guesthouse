@@ -14,6 +14,7 @@ previous=$root/var/lib/nvfwd/guest-files.previous
 staged=$installed.new
 # What a build runs. Only when one of these changes does the next build come out any different.
 build_scripts=(build-parts.sh common.sh distro.sh)
+exec_agent=guesthouse-exec-agent
 kept_a_copy=
 
 fail() {
@@ -32,6 +33,7 @@ fail() {
 # has no marker yet, and has nothing to take.
 installed_matches() {
     local name
+    [ -e "$here/$exec_agent" ] || [ ! -e "$installed/$exec_agent" ] || return 1
     while IFS= read -r -d '' name; do
         cmp -s "$here/$name" "$installed/$name" || return 1
     done < <(cd "$here" && find . -type f ! -path '*/__pycache__/*' -print0)
@@ -46,10 +48,11 @@ builds_differently() {
 }
 
 # Ubuntu's own install: these scripts over a copy of the installed ones, which keeps the files the
-# install's seed brought and the image has no copy of, such as the Xwayland wrapper. Then the settings.
+# install's seed brought and the image has no copy of, such as the Xwayland wrapper. The exec agent
+# comes from the image when it carries one, so an older copy is never kept when the image has none.
 refresh_ubuntu() {
     rm -rf "$staged"
-    if ! cp -a "$installed" "$staged" || ! cp -R "$here/." "$staged/"; then
+    if ! cp -a "$installed" "$staged" || ! rm -f "$staged/$exec_agent" || ! cp -R "$here/." "$staged/"; then
         fail "copying the scripts failed"
     fi
     rm -rf "$staged/__pycache__" "$installed"
