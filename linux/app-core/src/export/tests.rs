@@ -236,6 +236,34 @@ fn what_a_killed_export_left_is_taken_away_and_anything_else_stays() {
 }
 
 #[test]
+fn an_export_carries_nothing_of_what_mcp_may_do_here() {
+    use crate::machine::{McpFolder, McpFolderMode};
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = Machine {
+        allow_mcp: true,
+        allow_mcp_exec: true,
+        allow_mcp_admin: true,
+        mcp_folders: vec![McpFolder {
+            name: "in".into(),
+            path: "/srv/in".into(),
+            mode: McpFolderMode::ReadWrite,
+            hidden: true,
+        }],
+        mcp_cp_max_mib: Some(128),
+        ..exportable(&scratch, &context)
+    };
+    let carried = settings_to_carry(&context, &machine);
+    assert!(!carried.allow_mcp && !carried.allow_mcp_exec && !carried.allow_mcp_admin);
+    assert!(carried.mcp_folders.is_empty() && carried.mcp_cp_max_mib.is_none());
+    let to = scratch.path("quiet.guesthouse");
+    exported(&context, &machine, &to).unwrap();
+    let whole = fs::read(&to).unwrap();
+    let text = String::from_utf8_lossy(&whole);
+    assert!(!text[..text.find("vars.fd").unwrap()].contains("mcp"), "nor is it said that it was allowed");
+}
+
+#[test]
 fn an_export_carries_no_passed_through_pci_devices() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);

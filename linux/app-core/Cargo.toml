@@ -94,6 +94,8 @@ guesthouse-relay.workspace = true
 guesthouse-remote-view-core.workspace = true
 # What a bug report is, which every host shares.
 guesthouse-report-core.workspace = true
+# How a command runs in a guest: the frames, a session's rules and what a result means.
+guesthouse-guest-exec.workspace = true
 # The rules for a Windows guest's file names and the folders Defender may leave out.
 guesthouse-guest-names-core.workspace = true
 # Whether a running machine looks idle: the verdict, the reading of the guest's answer and the words.

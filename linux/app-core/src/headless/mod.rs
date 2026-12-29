@@ -4,21 +4,30 @@
 mod app;
 mod apps_page;
 mod args;
+mod awaited;
 mod backend;
 mod change;
 mod copies;
+pub mod cp;
 mod disks;
 mod drive;
+pub mod exec;
 mod host_ram;
 mod idle;
 mod json_out;
 mod make;
+mod mcp_agent;
+mod mcp_down;
+mod mcp_files;
+mod mcp_folder;
 mod mcp_forwarded;
 pub(crate) mod mcp_frames;
 mod mcp_guest;
 mod mcp_pair;
 mod mcp_pointer;
+mod mcp_run;
 mod mcp_screen;
+mod mcp_tries;
 mod open;
 mod pause;
 mod pci;
@@ -45,7 +54,7 @@ use crate::network::{self, InUse};
 use crate::network_settings::network_in_use;
 use crate::setup::checks::machine_gpu_warning;
 use crate::slots;
-use crate::tasks::{State, Status, launch, status, still_working};
+use crate::tasks::{State, Status, launch_if, status, still_working};
 use args::{Command, Parsed, parse};
 use json_out::{Output, non_empty};
 use pick::find;
@@ -88,12 +97,24 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
   status MACHINE             one machine in full
   start MACHINE [--no-wait]  start it, saying each step until it is ready
   stop MACHINE               ask the guest to shut down, and wait for it
-  off MACHINE                cut the power, as Force Off does
+  off MACHINE [--lease LEASE]
+                             cut the power, as Force Off does. With --lease only of the copy that
+                             has that lease
   pause MACHINE              hold a running machine where it is. The video memory of a Windows machine
                              moves into this PC's RAM meanwhile, if there is room
   continue MACHINE           let a paused machine go on
   log MACHINE                where the log is, and the end of it
   command MACHINE            what would start it beside your own QEMU or libvirt, printed
+  exec MACHINE [--timeout DUR] [--cwd DIR] [--env K|K=V]... [--admin|--desktop]
+       [--wait [DUR]] [--json] -- CMD [ARGS...]
+                             run a command in a running guest without a shell, streaming its output
+                             or returning one JSON object with --json. Pass --env K to take the
+                             value from this environment (use this for secrets). --desktop runs
+                             it as a program of the user's desktop, and --wait waits for the agent
+                             of a machine that is starting, for 2 minutes at most unless told
+  cp SRC DST [--wait [DUR]] [--json]
+                             copy one file to or from a running guest (MACHINE:PATH on one side,
+                             a path on this PC on the other), or return one JSON object with --json
   snapshots MACHINE          its snapshots, and which ones Guesthouse took by itself
   take-snapshot MACHINE NAME keep its disk and firmware settings as they are now, by that name
   go-back MACHINE [SNAPSHOT] [--yes]
@@ -122,6 +143,13 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
                              program's path or name. The entries go when the machine is removed
   allow-mcp                  (via set MACHINE allow-mcp on|off)
   mcp-screen MACHINE         local stdio screenshot & input handler for ruxn-mcp
+  mcp-agent MACHINE          runs one command or copies one file for ruxn-mcp, as far as the
+                             machine's settings allow: a line of JSON on its input asks, and a line
+                             of JSON answers. Closing its input cancels what still runs
+  mcp-folder MACHINE list|add NAME PATH read|write|read-write [--hidden]|remove NAME [--json]
+                             the folders of this PC that ruxn-mcp may copy files from (read) or to
+                             (write) for a machine. It is told their names, never their paths.
+                             Hidden names (starting with .) are refused unless --hidden is given
   mcp-pair MACHINE [SECONDS] open pairing for a machine whose remote view is on, for ruxn-mcp: a
                              line of JSON for each change, and accept, decline or close on its
                              input. It stays until the pairing is over
@@ -149,13 +177,19 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
   new NAME --kind android [--iso IMAGE] [--play on|off] [--disk GIB] [--cores N] [--ram GIB]
   install MACHINE [--no-wait]
                              run the install of a Windows or Ubuntu machine
-  remove MACHINE [--yes]     delete it, or forget it if its disk is elsewhere
+  remove MACHINE [--yes] [--lease LEASE]
+                             delete it, or forget it if its disk is elsewhere. With --lease only
+                             the copy that has that lease
   recipes                    the recipes a machine can be set up for
   recipe MACHINE [--no-wait] run a machine's recipe steps again, in the running guest
-  duplicate MACHINE [--name NAME] [--throwaway [--delete-when-stopped]] [--no-wait]
+  duplicate MACHINE [--name NAME] [--throwaway [--delete-when-stopped] [--lease new|LEASE]]
+                             [--no-wait]
                              a copy of a machine that is off, with its own disk.
                              A throwaway starts clean each time, and one made with
-                             --delete-when-stopped is deleted once it has run and stopped
+                             --delete-when-stopped is deleted once it has run and stopped.
+                             --lease is for a program that makes a copy for itself: off, remove and
+                             set of cores, ram and vram take the lease, and do nothing once somebody
+                             has the copy to keep
   refresh-clean MACHINE      for a throwaway that is off: start it once with its changes kept, so
                              the start brings NVIDIA's driver in it up to this PC's, shut it down,
                              and make that its clean state. If that fails, the old one stays
@@ -170,8 +204,13 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
   set MACHINE SETTING VALUE  cores, ram, vram, screen, refresh, network, passt, bridge, only-through,
                              dns, sound, microphone, share, window-speed, dlss, start-unjailed, remote-desktop, ssh,
                              app-windows, remote-view, auto-snapshot, share-read-only, iso,
-                             throwaway, vendor-id, allow-mcp, virtio-net, virtio-disk, backend,
+                             throwaway, vendor-id, allow-mcp, allow-mcp-exec, allow-mcp-admin,
+                             mcp-cp-max-mib, virtio-net, virtio-disk, backend,
                              on-close, pause-on-sleep, idle-action, idle-minutes, system-drive
+                             allow-mcp-exec lets ruxn-mcp run commands in the guest and
+                             allow-mcp-admin lets them ask for administrator rights, both only with
+                             allow-mcp on. mcp-cp-max-mib is the largest file it may copy, from 1 to
+                             512 MiB, or default for 64
                              ram takes a size in GiB or auto for installed Windows guests.
                              only-through is an interface's name, such as wg0, or off. dns is an
                              IPv4 address, or auto. iso is an ISO path, or none. vendor-id takes
@@ -209,13 +248,21 @@ MACHINE is a machine's id, or its name in any case.";
 pub enum Problem {
     Usage(String),
     Failed(Failure),
+    /// The machine doesn't have the lease the command was for, or is gone. Told apart, as whoever has the
+    /// lease can forget it then, and has to try again after any other failure.
+    LeaseEnded(Failure),
 }
+
+/// What `guesthouse-vm` ends with for [`Problem::LeaseEnded`].
+pub const LEASE_ENDED_CODE: u8 = 3;
 
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Usage(text) => f.write_str(text),
-            Self::Failed(failure) => f.write_str(&guesthouse_basics::text::shown(&failure.to_string(), true)),
+            Self::Failed(failure) | Self::LeaseEnded(failure) => {
+                f.write_str(&guesthouse_basics::text::shown(&failure.to_string(), true))
+            }
         }
     }
 }
@@ -232,29 +279,137 @@ impl From<io::Error> for Problem {
     }
 }
 
-/// Runs what the words ask, writing what a person should read to `out`, or with `--json` only that.
+/// Runs the full CLI entry point for `guesthouse-vm`, including signal setup, process context
+/// loading, and bounded sanitized stderr diagnostics for `cp`.
+pub fn run_cli(arguments: &[String]) -> u8 {
+    let mut stdout = io::stdout();
+    run_cli_with_out(arguments, &mut stdout)
+}
+
+/// Same as [`run_cli`], directing stdout writes into `out` so tests can inspect exact stdout
+/// bytes while exercising the real process context and bounded stderr paths.
+pub fn run_cli_with_out(arguments: &[String], out: &mut dyn Write) -> u8 {
+    if matches!(arguments.first().map(String::as_str), Some("exec" | "cp" | "mcp-agent")) {
+        let _ = guesthouse_relay::signal::watch_for_end();
+    }
+    let context = match Context::from_process() {
+        Ok(context) => context,
+        Err(error) => {
+            if exec::wants_json(arguments) {
+                let result = guesthouse_guest_exec::ExecResult::failed(
+                    guesthouse_guest_exec::ExecError::StartFailed,
+                    error.to_string(),
+                );
+                if let Ok(json) = serde_json::to_string(&result) {
+                    let _ = writeln!(out, "{json}");
+                    let _ = out.flush();
+                }
+                return guesthouse_guest_exec::ExecError::StartFailed.cli_exit_code();
+            }
+            if cp::is_cp(arguments) {
+                return cp::report_context_error(arguments, error.to_string(), out);
+            }
+            if matches!(parse(arguments), Ok(Parsed { command: Command::McpAgent(_), .. })) {
+                return mcp_agent::report_context_error(out);
+            }
+            eprintln!("{error}");
+            return 1;
+        }
+    };
+    context.keep_private();
+    match run_with_exit(&context, arguments, out) {
+        Ok(code) => code,
+        Err(problem @ Problem::Usage(_)) => {
+            if cp::is_cp(arguments) {
+                cp::write_bounded_stderr(&problem.to_string());
+            } else {
+                eprintln!("{problem}");
+            }
+            2
+        }
+        Err(problem @ Problem::LeaseEnded(_)) => {
+            eprintln!("{problem}");
+            LEASE_ENDED_CODE
+        }
+        Err(problem) => {
+            if cp::is_cp(arguments) {
+                cp::write_bounded_stderr(&problem.to_string());
+                guesthouse_guest_exec::ExecError::StartFailed.cli_exit_code()
+            } else {
+                eprintln!("{problem}");
+                1
+            }
+        }
+    }
+}
+
+/// Runs what the words ask, writing what a person should read to `out`.
 pub fn run(context: &Context, arguments: &[String], out: &mut dyn Write) -> std::result::Result<(), Problem> {
+    match run_with_exit(context, arguments, out)? {
+        0 => Ok(()),
+        code => Err(Problem::Failed(Failure(format!("Command exited with status {code}.")))),
+    }
+}
+
+/// Runs what the words ask and returns the process exit code to report to the caller.
+pub fn run_with_exit(
+    context: &Context,
+    arguments: &[String],
+    out: &mut dyn Write,
+) -> std::result::Result<u8, Problem> {
     let mut err = io::stderr();
     run_io(context, arguments, out, &mut err)
 }
 
-/// The same with a stderr of its own, for tests too.
-fn run_io(
+/// Runs `arguments` with explicit stdout and stderr sinks (used by [`run_with_exit`] and tests). The four
+/// that are handled first write what they answer themselves, failures included.
+pub(super) fn run_io(
     context: &Context,
     arguments: &[String],
     out: &mut dyn Write,
     err: &mut dyn Write,
-) -> std::result::Result<(), Problem> {
-    let Parsed { command, json } = parse(arguments)?;
-    let mut output = Output::new(json, out, err);
-    dispatch(context, command, &mut output).map_err(|failure| {
-        output.emit_failure_if_needed(&failure);
-        Problem::Failed(failure)
-    })
+) -> std::result::Result<u8, Problem> {
+    let parsed = parse(arguments)?;
+    match parsed.command {
+        // `exec` bypasses `Plain`: live output streams raw bytes and `--json` writes raw JSON.
+        Command::Exec(request) => exec::run(context, &request, out),
+        // `cp` bypasses `Plain`: `--json` writes raw JSON and text mode sanitizes its own output.
+        Command::Cp(request) => cp::run(context, &request, out),
+        // `mcp-agent` bypasses `Plain`: its answer is one raw line of JSON.
+        Command::McpAgent(name) => mcp_agent::run(context, name, out).map(|()| 0),
+        Command::McpFolder { name, change } => {
+            let machine = find(context, name)?;
+            mcp_folder::run(context, machine, &change, parsed.json, &mut plain::Plain(out))?;
+            Ok(0)
+        }
+        command => {
+            let mut output = Output::new(parsed.json, out, err);
+            let leased = command.leased();
+            let Err(failure) = dispatch(context, command, &mut output) else { return Ok(0) };
+            // It can have ended while the command was at it, and never comes back.
+            if let Some((id, lease)) = leased
+                && matches!(crate::lease::find(context, id, lease), Ok(None))
+            {
+                // Such as that it stays, as a file of it is elsewhere.
+                let failure = if failure == crate::lease::ended(id) {
+                    failure
+                } else {
+                    Failure(format!("{failure} {id} does not have that lease any more."))
+                };
+                output.emit_lease_ended(&context.paths.machines, &failure);
+                return Err(Problem::LeaseEnded(failure));
+            }
+            output.emit_failure_if_needed(&failure);
+            Err(Problem::Failed(failure))
+        }
+    }
 }
 
 fn dispatch(context: &Context, command: Command<'_>, out: &mut Output<'_>) -> Result<()> {
     match command {
+        Command::Exec(_) | Command::Cp(_) | Command::McpAgent(_) | Command::McpFolder { .. } => {
+            unreachable!("handled in run_io")
+        }
         Command::Help => writeln!(out.plain(), "{USAGE}")?,
         Command::Plugins(change) => plugins::run(context, &change, out)?,
         Command::List => list(context, out)?,
@@ -274,7 +429,8 @@ fn dispatch(context: &Context, command: Command<'_>, out: &mut Output<'_>) -> Re
         Command::Pause(name) => pause::pause(context, &find(context, name)?, out)?,
         Command::Continue(name) => pause::go_on(context, &find(context, name)?, out)?,
         Command::RefreshClean(name) => snapshots::refresh_clean(context, &find(context, name)?, out)?,
-        Command::Off(name) => stop(context, &find(context, name)?, "force", out)?,
+        Command::Off { name, lease: None } => stop(context, &find(context, name)?, "force", out)?,
+        Command::Off { name, lease: Some(lease) } => copies::off(context, name, lease, out)?,
         Command::Log(name) => show_log(context, &find(context, name)?, &mut out.plain())?,
         Command::Idle { name, minutes } => idle::run(context, &find(context, name)?, minutes, out)?,
         Command::Windows(name) => windows::run(context, &find(context, name)?, out)?,
@@ -287,12 +443,17 @@ fn dispatch(context: &Context, command: Command<'_>, out: &mut Output<'_>) -> Re
         }
         Command::Standalone(name) => standalone::command(context, &find(context, name)?, &mut out.plain())?,
         Command::New { name, options } => make::new_machine(context, name, &options, out)?,
-        Command::Set { name, key, value } => change::set(context, find(context, name)?, key, value, out)?,
+        Command::Set { name, key, value, lease } => {
+            let machine = copies::found(context, name, lease)?;
+            change::set(context, machine, key, value, lease, out)?
+        }
         Command::Forward { name, change } => change::forward(context, find(context, name)?, &change, out)?,
         Command::Disk { name, change } => disks::run(context, find(context, name)?, &change, out)?,
         Command::Pci(change) => pci::run(context, &change, out)?,
         Command::Setup { driver, card } => setup::setup(context, driver, card, out)?,
-        Command::Remove { name, yes } => make::remove(context, &find(context, name)?, yes, out)?,
+        Command::Remove { name, yes, lease } => {
+            make::remove(context, &copies::found(context, name, lease)?, yes, lease, out)?
+        }
         Command::Snapshots(name) => snapshots::list(context, &find(context, name)?, out)?,
         Command::GoBack { name, snapshot: None, yes } => {
             snapshots::go_back(context, &find(context, name)?, yes, out)?
@@ -309,9 +470,10 @@ fn dispatch(context: &Context, command: Command<'_>, out: &mut Output<'_>) -> Re
         Command::OldDisk { name, change, yes } => {
             backend::old(context, &find(context, name)?, change, yes, out)?
         }
-        Command::Duplicate { name, copy, throwaway, delete, wait } => {
+        Command::Duplicate { name, copy, throwaway, delete, lease, wait } => {
             let source = find(context, name)?;
-            copies::duplicate(context, &source, copies::Copy { name: copy, throwaway, delete }, wait, out)?
+            let copy = copies::Copy { name: copy, throwaway, delete, lease };
+            copies::duplicate(context, &source, copy, wait, out)?
         }
         Command::Export { name, file, wait } => {
             copies::export(context, &find(context, name)?, file, wait, out)?
@@ -340,11 +502,14 @@ fn state_text(found: &Status) -> String {
 
 fn list(context: &Context, out: &mut Output<'_>) -> Result<()> {
     crate::duplicate::sweep_abandoned(context);
-    let gone = crate::throwaway::delete_finished(context);
+    // A program that reads the list shows nobody what is said beside it.
+    let finished = crate::throwaway::delete_finished(context, !out.is_json());
     let mut notes = out.progress();
-    for gone in gone {
-        writeln!(notes, "{} had run and stopped, and was deleted, as it was made to be.", gone.id)?;
-        gone.left.map_or(Ok(()), |left| writeln!(notes, "{left}"))?;
+    for id in finished.deleted {
+        writeln!(notes, "{id} had run and stopped, and was deleted, as it was made to be.")?;
+    }
+    for said in finished.stay {
+        writeln!(notes, "{said}")?;
     }
     let (machines, unreadable) = load_all(context);
     for machine in &machines {
@@ -375,6 +540,10 @@ fn list(context: &Context, out: &mut Output<'_>) -> Result<()> {
                     "running": st.state == State::Running,
                     "paused": st.state == State::Paused,
                     "allow_mcp": machine.allow_mcp,
+                    "allow_mcp_exec": machine.allow_mcp_exec,
+                    "allow_mcp_admin": machine.allow_mcp_admin,
+                    "mcp_cp_max_mib": machine.effective_mcp_cp_max_mib(),
+                    "mcp_folders": mcp_folder::without_paths(machine),
                     "remote_view": remote,
                 })
             })
@@ -501,8 +670,21 @@ fn run_task_with(
     wait: bool,
     out: &mut Output<'_>,
 ) -> Result<Option<Status>> {
+    run_task_if(context, machine, action, arguments, wait, out, || true)
+}
+
+/// The same, if `still` says so once no other task can begin before this one.
+fn run_task_if(
+    context: &Context,
+    machine: &Machine,
+    action: &str,
+    arguments: &[String],
+    wait: bool,
+    out: &mut Output<'_>,
+    still: impl Fn() -> bool,
+) -> Result<Option<Status>> {
     let mut steps = Steps::from_end(context, action);
-    let mut task = launch(context, action, machine, arguments, None)?;
+    let mut task = launch_if(context, action, machine, arguments, None, still)?;
     if !wait {
         return Ok(None);
     }
@@ -595,6 +777,18 @@ fn start(context: &Context, machine: &Machine, wait: bool, out: &mut Output<'_>)
 
 /// `stop` asks the guest, and `force` cuts the power. Both leave the machine off.
 fn stop(context: &Context, machine: &Machine, action: &str, out: &mut Output<'_>) -> Result<()> {
+    stop_with(context, machine, action, &[], out, || true)
+}
+
+/// The same, with more words for its task, and as [`run_task_if`] does it.
+fn stop_with(
+    context: &Context,
+    machine: &Machine,
+    action: &str,
+    arguments: &[String],
+    out: &mut Output<'_>,
+    still: impl Fn() -> bool,
+) -> Result<()> {
     let name = &machine.name;
     let forced = action == "force";
     let before = status(context, machine);
@@ -619,7 +813,7 @@ fn stop(context: &Context, machine: &Machine, action: &str, out: &mut Output<'_>
             return Err(Failure(text));
         }
     }
-    let found = run_task(context, machine, action, true, out)?.unwrap_or_default();
+    let found = run_task_if(context, machine, action, arguments, true, out, still)?.unwrap_or_default();
     if found.state != State::Off {
         return Err(follow_up(&found, format!("{name} is still running.")));
     }

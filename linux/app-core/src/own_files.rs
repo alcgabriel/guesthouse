@@ -67,7 +67,7 @@ impl FileId {
 }
 
 /// A file as it was when it was read: which one, and when it was last changed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Stamp {
     file: FileId,
     changed: (i64, i64),
@@ -76,6 +76,11 @@ pub(crate) struct Stamp {
 impl Stamp {
     pub(crate) fn of(path: &Path) -> io::Result<Self> {
         Ok(Self::of_found(&fs::metadata(path)?))
+    }
+
+    /// The same of an open one, whatever has its name by now.
+    pub(crate) fn of_file(file: &File) -> io::Result<Self> {
+        Ok(Self::of_found(&file.metadata()?))
     }
 
     fn of_found(found: &fs::Metadata) -> Self {

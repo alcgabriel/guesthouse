@@ -11,8 +11,9 @@ use crate::display::{forget_note, read_state};
 use crate::failure::{Failure, Result};
 use crate::gpu_identity::{Shown, maker_name, read_state as read_identity, write_state as write_identity};
 use crate::gpu_maker::GpuMaker;
+use crate::lease::By;
 use crate::limits::{cores_range, ram_field};
-use crate::machine::{Kind, Machine, SCREENS, macos_rates, read_refresh};
+use crate::machine::{Kind, MAX_MCP_CP_MAX_MIB, Machine, SCREENS, macos_rates, read_refresh};
 use crate::network::{Forward, Mode, Protocol, read_port};
 use crate::network_settings::{
     add_forward, read_forward, remove_forward, set_bridge, set_dns, set_network, set_only_through,
@@ -30,7 +31,7 @@ use std::path::{Path, PathBuf};
 const MUST_BE_OFF: &str = "The VM must be off to change this.";
 const FOLLOWS_THIS_PC: &str = "Use the entire CPU is on, so the cores follow this PC. Turn it off first, in the \
                                app's Hardware settings under Processor and Memory.";
-const SETTINGS: [&str; 38] = [
+const SETTINGS: [&str; 41] = [
     "cores",
     "ram",
     PROFILE,
@@ -64,6 +65,9 @@ const SETTINGS: [&str; 38] = [
     "backing-files",
     drive::SETTING,
     "allow-mcp",
+    ALLOW_MCP_EXEC,
+    ALLOW_MCP_ADMIN,
+    MCP_CP_MAX_MIB,
     "on-close",
     "pause-on-sleep",
     "idle-action",
@@ -75,6 +79,9 @@ pub(super) const VIRTIO_NET: &str = "virtio-net";
 pub(super) const VIRTIO_DISK: &str = "virtio-disk";
 pub(super) const START_SNAPSHOTS: &str = "start-snapshots";
 pub(super) const PROFILE: &str = "profile";
+pub(super) const ALLOW_MCP_EXEC: &str = "allow-mcp-exec";
+pub(super) const ALLOW_MCP_ADMIN: &str = "allow-mcp-admin";
+pub(super) const MCP_CP_MAX_MIB: &str = "mcp-cp-max-mib";
 const VIRTIO_NET_IS_PLAIN: &str =
     "virtio-net is for a plain machine, whose guest has the driver. Windows has none built in.";
 const FIXED_NETWORK: &str = "An Ubuntu machine's network is fixed, with its SSH port forwarded.";
@@ -100,6 +107,19 @@ fn start_snapshots(text: &str) -> Result<u32> {
         count => count.parse().ok().filter(|kept| (1..=most).contains(kept)).ok_or_else(|| {
             Failure(format!("{START_SNAPSHOTS} is off, or how many to keep, from 1 to {most}."))
         }),
+    }
+}
+
+/// The largest file an MCP copy may move: `default`, or a size in MiB.
+fn mcp_cp_max_mib(text: &str) -> Result<Option<u32>> {
+    if text.eq_ignore_ascii_case("default") {
+        return Ok(None);
+    }
+    match whole_number(MCP_CP_MAX_MIB, text) {
+        Ok(mib) if (1..=MAX_MCP_CP_MAX_MIB).contains(&mib) => Ok(Some(mib)),
+        _ => Err(Failure(format!(
+            "{MCP_CP_MAX_MIB} is default, or a whole number of MiB from 1 to {MAX_MCP_CP_MAX_MIB}."
+        ))),
     }
 }
 
@@ -272,13 +292,20 @@ fn take_to_windows(
     if found.error.is_empty() { Ok(writeln!(out.plain(), "Windows has it now.")?) } else { Ok(()) }
 }
 
+/// `set NAME KEY VALUE`. With a `lease`, only of the copy that has it when the change is saved.
 pub(super) fn set(
     context: &Context,
     mut machine: Machine,
     key: &str,
     value: &str,
+    lease: Option<&str>,
     out: &mut Output<'_>,
 ) -> Result<()> {
+    // From the look at the lease to the save nobody else changes the copy.
+    let mut held = lease.map(|lease| crate::lease::hold(context, &machine.which(), lease)).transpose()?;
+    if let Some(held) = &held {
+        machine = held.machine.clone();
+    }
     drive::refuse_setting(&machine, key)?;
     match key {
         "cores" => {
@@ -381,6 +408,15 @@ pub(super) fn set(
         }
         "allow-mcp" => {
             machine.allow_mcp = on_or_off(key, value)?;
+        }
+        ALLOW_MCP_EXEC => {
+            machine.allow_mcp_exec = on_or_off(key, value)?;
+        }
+        ALLOW_MCP_ADMIN => {
+            machine.allow_mcp_admin = on_or_off(key, value)?;
+        }
+        MCP_CP_MAX_MIB => {
+            machine.mcp_cp_max_mib = mcp_cp_max_mib(value)?;
         }
         "on-close" => {
             let mut settings = crate::pause::read_settings(context, &machine);
@@ -565,6 +601,7 @@ pub(super) fn set(
         VIRTIO_DISK => {
             only_for_windows(&machine, key)?;
             must_be_off(context, &machine)?;
+            crate::lease::end_for_choice(context, &machine)?;
             if machine.installing || machine.throwaway {
                 return Err(Failure::new(
                     "The disk of a throwaway, or of one still to install, stays where it is.",
@@ -616,6 +653,7 @@ pub(super) fn set(
         }
         "vendor-id" => {
             only_for_windows(&machine, key)?;
+            crate::lease::end_for_choice(context, &machine)?;
             return try_vendor_again(context, &machine, value, out);
         }
         "throwaway" => {
@@ -666,7 +704,13 @@ pub(super) fn set(
             return Err(Failure(format!("There is no setting called {other}. They are {known}.")));
         }
     }
-    machine.save(context)?;
+    if let Some(mut held) = held.take() {
+        (held.machine, held.by) = (machine, By::Lease);
+        held.save()?;
+        machine = held.release();
+    } else {
+        machine.save(context)?;
+    }
     if machine.kind == Kind::Windows && matches!(key, "screen" | "refresh") {
         apply_display(context, &machine, out)?;
     }

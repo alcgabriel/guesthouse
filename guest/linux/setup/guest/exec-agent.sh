@@ -1,5 +1,5 @@
 #!/bin/bash
-# Sets up what runs the host's commands and copies in this guest: the service of
+# Sets up what runs the commands of `guesthouse-vm exec` and `cp` in this guest: the service of
 # guesthouse-exec-agent, and the rule that starts it at the host's port. The program comes with these scripts
 # on the driver image, or on the install's seed. setup-own.sh and first-boot.sh run this at each setup and
 # refresh, once the scripts are in place and labelled.
@@ -24,7 +24,7 @@ people() {
         '$3 >= first && $3 <= last && $7 !~ /\/(nologin|false)$/ { print $1 }' "$root/etc/passwd"
 }
 
-# Whom a command that isn't for root runs as. Ubuntu's install wrote that down. In a Linux someone installed it's
+# Whom a command without --admin runs as. Ubuntu's install wrote that down. In a Linux someone installed it's
 # who ran the setup with sudo, or else the one person with an account. With more than one, nobody is guessed.
 name_the_user() {
     local user=
@@ -33,7 +33,7 @@ name_the_user() {
     user=${SUDO_USER:-}
     [ -n "$user" ] && [ "$user" != root ] || user=$(people)
     if [[ ! $user =~ $name_pattern ]] || [ "$user" = root ]; then
-        echo "Commands from the host only run as root so far. For the others, write user=NAME to /etc/nvfwd/account.conf."
+        echo "Commands from the host only run with --admin so far. For the others, write user=NAME to /etc/nvfwd/account.conf."
         return 0
     fi
     mkdir -p "$(dirname "$account_file")"
@@ -75,7 +75,7 @@ replace_the_running() {
 
 if [ ! -x "$installed/$name" ]; then
     retire
-    echo "These scripts came without $name, so the host's commands and copies don't reach this guest through it."
+    echo "These scripts came without $name, so guesthouse-vm exec and cp don't reach this guest through it."
     exit 0
 fi
 name_the_user

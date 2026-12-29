@@ -75,6 +75,11 @@ impl WhichMachine {
         let now = FolderId::of(&context.paths.machines.join(&self.id));
         now.is_some() && (self.folder.is_none() || now == self.folder)
     }
+
+    /// Whether these are two machines, as far as is known of both.
+    pub(crate) fn is_another(&self, other: &Self) -> bool {
+        self.id != other.id || self.folder.is_some() && other.folder.is_some() && self.folder != other.folder
+    }
 }
 
 impl Machine {

@@ -6,7 +6,9 @@ use crate::disk_image::format::{DiskFormat, RAW_DISK_FILE};
 use crate::disk_image::hold::hold;
 use crate::disk_image::whole::{file_of, make_empty};
 use crate::disk_users::{self, But};
-use crate::duplicate::{DISK_IN_USE, disk_in_use, hold_disks_to_delete, removal_problem};
+use crate::duplicate::{
+    DISK_IN_USE, SHUT_DOWN_FIRST, disk_in_use, hold_disks_to_delete, hold_every_disk, removal_problem,
+};
 use crate::failure::{Failure, Result};
 use crate::firmware::make_settings;
 use crate::gpu_maker::GpuMaker;
@@ -17,7 +19,7 @@ use crate::log::write_log;
 use crate::machine::{
     Kind, MACHINE_FILE, MAX_REFRESH_HZ, MIN_REFRESH_HZ, Machine, is_inside, load_all, sorted_names,
 };
-use crate::machine_save::lock_known;
+use crate::machine_save::{Held, lock_known};
 use crate::network;
 use crate::own_files::{self, Stamp};
 use crate::recipe::RecipeKind;
@@ -28,6 +30,7 @@ use crate::snapshots::{list_snapshots, snapshots_folder};
 use crate::tasks::{State, slot_of, status};
 use crate::vm_control::vm_in_slot;
 use crate::vmm_backend::VmmBackend;
+use crate::which_machine::WhichMachine;
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -36,7 +39,7 @@ use std::path::{Path, PathBuf};
 mod removal;
 
 pub(crate) use removal::put_back_undecided;
-use removal::remove_whole;
+use removal::{remove_once_decided, remove_whole};
 
 /// The entry made for the VM from before the library. The user can remove it, and this name in a
 /// mark file then keeps it from being imported again.
@@ -519,6 +522,35 @@ pub fn delete(context: &Context, machine: &Machine) -> Result<()> {
     Ok(())
 }
 
+/// Deletes a machine that nobody has just been asked about. `goes` is asked with the settings held whether it
+/// is to go and all of it lies in its folder, whose place it is told: in the library, and once more when it has
+/// left that and nothing in it is gone yet.
+pub(crate) fn delete_by_itself(
+    context: &Context,
+    which: &WhichMachine,
+    goes: impl Fn(&Machine, &Path) -> Result<()>,
+) -> Result<()> {
+    let settings = Held::of(context, which)?;
+    let machine = &settings.machine;
+    // First of all, as nothing about a disk elsewhere may have to be in order for that to be said.
+    goes(machine, &machine.folder(context))?;
+    if let Some(problem) = removal_problem(context, machine) {
+        return Err(problem);
+    }
+    let folder = folder_to_delete(context, machine)?;
+    let _held = hold_every_disk(context, machine)?;
+    // An app from before the settings were locked can have begun something meanwhile.
+    let found = status(context, machine);
+    if found.state != State::Off || found.busy {
+        return Err(Failure::new(SHUT_DOWN_FIRST));
+    }
+    if !remove_once_decided(context, &folder, |moved| goes(machine, moved))? {
+        return Err(Failure::new("Nothing was deleted, as the machine's folder can't be moved in one step."));
+    }
+    forget(context, machine);
+    Ok(())
+}
+
 /// The machine's folder, if it can be deleted: it has the machine's own files in it and nobody else's, and no
 /// other machine needs any.
 fn folder_to_delete(context: &Context, machine: &Machine) -> Result<PathBuf> {
@@ -615,6 +647,9 @@ pub fn remove_entry(context: &Context, machine: &Machine) -> Result<()> {
         return Ok(());
     }
     fs::remove_file(folder.join(MACHINE_FILE))?;
+    if let Ok(Some(note)) = crate::lease::file_in(&folder) {
+        let _ = fs::remove_file(note);
+    }
     crate::app_windows::launcher::remove_all(context, machine);
     // Anything else in there isn't for here to remove, and then the folder stays.
     let _ = fs::remove_dir(&folder);

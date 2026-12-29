@@ -1,5 +1,5 @@
-//! Running a command in the signed-in user's desktop session for the host, and copying
-//! one file in or out for it.
+//! Running a command in the signed-in user's desktop session for the host, which `guesthouse-vm exec`
+//! asks for, and copying one file in or out for `guesthouse-vm cp`.
 //!
 //! The host asks on the agent's port, where [`door`](crate::agent) turns the connection into one of
 //! frames, wire format v1 of `guesthouse-guest-exec`. Its broker asks on a serial port, in version 2. This

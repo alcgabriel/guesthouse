@@ -175,7 +175,7 @@ fn files_of(context: &Context, machine: &Machine) -> Result<Vec<Carried>> {
     let mut skipped: Vec<&Path> =
         vec![Path::new(&machine.disk), Path::new(&machine.vars), Path::new(&machine.iso)];
     skipped.extend(machine.extra_disks.iter().map(|disk| Path::new(&disk.path)));
-    let kept = no_part_of_it(context, machine);
+    let kept = no_part_of_it(context, machine)?;
     skipped.extend(kept.iter().map(PathBuf::as_path));
     // They go packed below.
     let raw = DiskFormat::of_main(machine) == DiskFormat::Raw;
@@ -252,6 +252,13 @@ fn settings_to_carry(context: &Context, machine: &Machine) -> Machine {
         android_data: android_data.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default(),
         // The card is this PC's.
         android_gpu: String::new(),
+        // What a program may do with the machine is for its user on each PC to say, and the folders are
+        // this PC's.
+        allow_mcp: false,
+        allow_mcp_exec: false,
+        allow_mcp_admin: false,
+        mcp_folders: Vec::new(),
+        mcp_cp_max_mib: None,
         ..machine.clone()
     }
 }

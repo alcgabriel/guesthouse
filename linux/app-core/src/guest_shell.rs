@@ -8,9 +8,12 @@
 use crate::context::Context;
 use crate::machine::Machine;
 use crate::vm_args::ssh_port;
+use rustix::process::{Pid, Signal, kill_process_group};
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,8 +26,9 @@ const KNOWN_HOSTS_FILE: &str = "known_hosts";
 const CONNECT_SECONDS: u64 = 10;
 const SSH_FAILED: i32 = 255;
 /// The end of what a command said is what a person needs: the reason is last.
-const MOST_OUTPUT: usize = 8 * 1024;
+pub(crate) const MOST_OUTPUT: usize = 8 * 1024;
 const WATCH: Duration = Duration::from_millis(100);
+const CANCEL_WATCH: Duration = Duration::from_millis(10);
 /// How long what a command said is waited for once it has ended. All it wrote is in the pipe by then, but
 /// something it started can hold the pipe open for as long as it likes.
 const LAST_WORDS: Duration = Duration::from_secs(2);
@@ -32,7 +36,7 @@ const DRAIN: Duration = Duration::from_millis(5);
 
 /// Reads `stream` to its end and leaves only the last `most` bytes or up to twice that in `kept`, so what
 /// a guest says over a long time takes no more room than that. `heard` is called whenever it says something.
-fn read_tail(stream: &mut impl Read, most: usize, kept: &Mutex<Vec<u8>>, mut heard: impl FnMut()) {
+pub(crate) fn read_tail(stream: &mut impl Read, most: usize, kept: &Mutex<Vec<u8>>, mut heard: impl FnMut()) {
     let mut piece = [0u8; 8192];
     while let Ok(read) = stream.read(&mut piece) {
         if read == 0 {
@@ -49,7 +53,7 @@ fn read_tail(stream: &mut impl Read, most: usize, kept: &Mutex<Vec<u8>>, mut hea
 }
 
 /// The last `most` bytes of what `read_tail` has left in `kept` so far.
-fn last_kept(kept: &Mutex<Vec<u8>>, most: usize) -> Vec<u8> {
+pub(crate) fn last_kept(kept: &Mutex<Vec<u8>>, most: usize) -> Vec<u8> {
     let kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
     kept[kept.len().saturating_sub(most)..].to_vec()
 }
@@ -105,39 +109,94 @@ fn tail(mut bytes: Vec<u8>) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// Hardened SSH arguments for reaching a machine's guest as root over loopback, ignoring the
+/// user's `ssh_config`, agent and known hosts. Returns `None` if a path contains a character SSH
+/// would treat as an option delimiter.
+pub(crate) fn hardened_ssh_args(
+    port: u16,
+    key: &Path,
+    known_hosts: &Path,
+    accept_new_host: bool,
+    command: &str,
+) -> Option<Vec<String>> {
+    let (key, known_hosts) = (option_safe(key)?, option_safe(known_hosts)?);
+    let strict =
+        if accept_new_host { "StrictHostKeyChecking=accept-new" } else { "StrictHostKeyChecking=yes" };
+    Some(vec![
+        // The user's own configuration, agent and keys are not this machine's.
+        "-F".into(),
+        "/dev/null".into(),
+        "-o".into(),
+        "IdentitiesOnly=yes".into(),
+        "-o".into(),
+        "IdentityAgent=none".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "RequestTTY=no".into(),
+        "-o".into(),
+        "ControlPath=none".into(),
+        // The key the guest has is one only the machine's own install made, and its host key is
+        // learned on the first connection of an install and kept in the machine's folder.
+        "-o".into(),
+        strict.into(),
+        "-o".into(),
+        "LogLevel=ERROR".into(),
+        "-o".into(),
+        format!("UserKnownHostsFile=\"{known_hosts}\""),
+        "-o".into(),
+        format!("ConnectTimeout={CONNECT_SECONDS}"),
+        "-o".into(),
+        "ServerAliveInterval=30".into(),
+        "-i".into(),
+        key.into(),
+        "-p".into(),
+        port.to_string(),
+        "root@127.0.0.1".into(),
+        command.into(),
+    ])
+}
+
 impl SshShell {
-    fn ask(&self, request: &ShellRequest, while_heard: bool) -> ShellAnswer {
-        let (Some(key), Some(known_hosts)) = (option_safe(request.key), option_safe(request.known_hosts))
-        else {
-            return ShellAnswer::Unreachable(
+    /// Runs `request`, isolating the child in its own process group and aborting it promptly when
+    /// `cancel` becomes `true`. Returns `None` if cancelled.
+    pub(crate) fn run_cancellable(&self, request: &ShellRequest, cancel: &AtomicBool) -> Option<ShellAnswer> {
+        self.ask(request, false, Some(cancel))
+    }
+
+    /// `None` is a command that was cancelled, which only one with a `cancel` can be.
+    fn ask(
+        &self,
+        request: &ShellRequest,
+        while_heard: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<ShellAnswer> {
+        let is_cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
+        if is_cancelled() {
+            return None;
+        }
+        let Some(args) = hardened_ssh_args(
+            request.port,
+            request.key,
+            request.known_hosts,
+            request.accept_new_host,
+            request.command,
+        ) else {
+            return Some(ShellAnswer::Unreachable(
                 "The machine's folder has a character SSH can't take in a path.".into(),
-            );
+            ));
         };
-        let mut child = match Command::new(&self.program)
-            // The user's own configuration, agent and keys are not this machine's.
-            .args(["-F", "/dev/null", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none"])
-            .args(["-o", "BatchMode=yes", "-o", "RequestTTY=no", "-o", "ControlPath=none"])
-            // The key the guest has is one only the machine's own install made, and its host key is
-            // learned on the first connection of an install and kept in the machine's folder.
-            .args([
-                "-o",
-                if request.accept_new_host {
-                    "StrictHostKeyChecking=accept-new"
-                } else {
-                    "StrictHostKeyChecking=yes"
-                },
-            ])
-            .args(["-o", "LogLevel=ERROR"])
-            .args(["-o", &format!("UserKnownHostsFile=\"{known_hosts}\"")])
-            .args(["-o", &format!("ConnectTimeout={CONNECT_SECONDS}"), "-o", "ServerAliveInterval=30"])
-            .args(["-i", key, "-p", &request.port.to_string(), "root@127.0.0.1", request.command])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
+        let own_process_group = cancel.is_some();
+        let mut command = Command::new(&self.program);
+        command.args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        if own_process_group {
+            // Put prep `ssh` in its own process group so terminal SIGINT hits only the host CLI,
+            // letting cancellation kill the entire prep process group cleanly.
+            command.process_group(0);
+        }
+        let mut child = match command.spawn() {
             Ok(child) => child,
-            Err(error) => return ShellAnswer::Unreachable(format!("ssh could not run: {error}")),
+            Err(error) => return Some(ShellAnswer::Unreachable(format!("ssh could not run: {error}"))),
         };
         // The input goes from a thread of its own, as a guest that stops reading would hold this one.
         let input = request.input.to_vec();
@@ -167,12 +226,18 @@ impl SshShell {
         let since = || {
             if while_heard { *last_heard.lock().unwrap_or_else(PoisonError::into_inner) } else { start }
         };
+        let watch = if cancel.is_some() { CANCEL_WATCH } else { WATCH };
         let status = loop {
+            if is_cancelled() {
+                kill_shell_child(&mut child, own_process_group);
+                let _ = child.wait();
+                return None;
+            }
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
-                Ok(None) if since().elapsed() < patience => thread::sleep(WATCH),
+                Ok(None) if since().elapsed() < patience => thread::sleep(watch),
                 _ => {
-                    let _ = child.kill();
+                    kill_shell_child(&mut child, own_process_group);
                     let _ = child.wait();
                     break None;
                 }
@@ -181,28 +246,44 @@ impl SshShell {
         // None of the threads is waited for to its end: whatever the command started can hold a pipe open,
         // and a thread that is left ends when that does.
         let Some(status) = status else {
-            return ShellAnswer::TimedOut;
+            return (!is_cancelled()).then_some(ShellAnswer::TimedOut);
         };
         let ended = Instant::now();
-        while ended.elapsed() < LAST_WORDS && !readers.iter().all(|(_, reader)| reader.is_finished()) {
+        while ended.elapsed() < LAST_WORDS
+            && !is_cancelled()
+            && !readers.iter().all(|(_, reader)| reader.is_finished())
+        {
             thread::sleep(DRAIN);
+        }
+        if is_cancelled() {
+            return None;
         }
         let output = readers.iter().flat_map(|(kept, _)| last_kept(kept, MOST_OUTPUT)).collect();
         let output = tail(output);
-        match status.code().unwrap_or(SSH_FAILED) {
+        Some(match status.code().unwrap_or(SSH_FAILED) {
             SSH_FAILED => ShellAnswer::Unreachable(output.trim().to_owned()),
             status => ShellAnswer::Ran { status, output },
-        }
+        })
     }
+}
+
+fn kill_shell_child(child: &mut Child, own_process_group: bool) {
+    if own_process_group
+        && let Ok(raw) = i32::try_from(child.id())
+        && let Some(pgid) = Pid::from_raw(raw)
+    {
+        let _ = kill_process_group(pgid, Signal::KILL);
+    }
+    let _ = child.kill();
 }
 
 impl GuestShell for SshShell {
     fn run(&self, request: &ShellRequest) -> ShellAnswer {
-        self.ask(request, false)
+        self.ask(request, false, None).unwrap_or(ShellAnswer::TimedOut)
     }
 
     fn run_while_heard(&self, request: &ShellRequest) -> ShellAnswer {
-        self.ask(request, true)
+        self.ask(request, true, None).unwrap_or(ShellAnswer::TimedOut)
     }
 }
 

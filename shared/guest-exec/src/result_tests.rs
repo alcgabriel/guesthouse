@@ -146,7 +146,7 @@ fn bytes_that_are_no_text_become_the_replacement_character() {
 /// Each byte that is no text becomes three, so the limit has to count what they became.
 #[test]
 fn the_limit_counts_the_text_and_not_the_bytes_it_was_made_of() {
-    for limit in [32 * 1024, DEFAULT_JSON_STREAM_LIMIT] {
+    for limit in [MCP_STREAM_LIMIT, DEFAULT_JSON_STREAM_LIMIT] {
         for length in [limit / 3 + 1, limit - 1, limit, limit + 1, 3 * limit] {
             let result = ExecResult::exited(0)
                 .with_output(bounded(limit, &[&vec![0xFF; length]]), BoundedStream::new(limit));

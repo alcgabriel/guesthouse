@@ -30,6 +30,7 @@ use std::process::{Child, Command, Stdio};
 
 pub const TASK_PROGRAM: &str = "guesthouse-task";
 const TASK_FILE: &str = "guesthouse-task.json";
+const TOO_LATE: &str = "It was no longer wanted once it could start.";
 const STILL_BUSY: &str = "Something else is still in progress.";
 const QEMU_PAUSED_WORDS: [&str; 2] = ["paused", "debug"];
 /// The tasks that set the guest's screen to the size in the machine's settings: the ones that end
@@ -355,7 +356,22 @@ pub fn launch(
     arguments: &[String],
     slot: Option<Slot>,
 ) -> Result<Child> {
+    launch_if(context, action, machine, arguments, slot, || true)
+}
+
+/// The same, if `still` says so once no other task can begin before this one.
+pub(crate) fn launch_if(
+    context: &Context,
+    action: &str,
+    machine: &Machine,
+    arguments: &[String],
+    slot: Option<Slot>,
+    still: impl Fn() -> bool,
+) -> Result<Child> {
     let _alone = one_launch_at_a_time(context)?;
+    if !still() {
+        return Err(Failure::new(TOO_LATE));
+    }
     let slot = slot
         .or_else(|| slot_of(context, machine))
         .or_else(|| if context.second_instance() { Some(context.slot) } else { free_slot(context) })
@@ -366,7 +382,7 @@ pub fn launch(
         if action != "force" {
             return Err(Failure::new(STILL_BUSY));
         }
-        arguments = vec![task.pid.to_string()];
+        arguments.insert(0, task.pid.to_string());
     }
     context.make_run_folder(Some(slot))?;
     let log = open_for_appending(context)?;

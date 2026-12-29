@@ -1,8 +1,11 @@
 //! `show`: prints a machine's settings as aligned text lines or structured JSON.
 
-use super::change::{PROFILE, START_SNAPSHOTS, STREAM_CLOCKS, VIRTIO_DISK, VIRTIO_NET, must_be_off, switch};
+use super::change::{
+    ALLOW_MCP_ADMIN, ALLOW_MCP_EXEC, MCP_CP_MAX_MIB, PROFILE, START_SNAPSHOTS, STREAM_CLOCKS, VIRTIO_DISK,
+    VIRTIO_NET, must_be_off, switch,
+};
 use super::json_out::{Output, non_empty};
-use super::{backend, drive, kind_word};
+use super::{backend, drive, kind_word, mcp_folder};
 use crate::context::Context;
 use crate::display::{Driver, DriverPackage, read_state};
 use crate::failure::Result;
@@ -155,6 +158,11 @@ fn show_text(context: &Context, machine: &Machine, out: &mut dyn Write) -> Resul
     }
     line(out, "start-unjailed", &switch(machine.start_without_jail))?;
     line(out, "allow-mcp", &switch(machine.allow_mcp))?;
+    line(out, ALLOW_MCP_EXEC, &switch(machine.allow_mcp_exec))?;
+    line(out, ALLOW_MCP_ADMIN, &switch(machine.allow_mcp_admin))?;
+    let by_default = if machine.mcp_cp_max_mib.is_none() { " (default)" } else { "" };
+    line(out, MCP_CP_MAX_MIB, &format!("{} MiB{by_default}", machine.effective_mcp_cp_max_mib()))?;
+    line(out, "mcp-folders", &mcp_folder::summary(machine))?;
     let pause_settings = crate::pause::read_settings(context, machine);
     line(out, "on-close", &pause_settings.on_close.name())?;
     line(out, "pause-on-sleep", &switch(pause_settings.pause_on_sleep))?;
@@ -322,12 +330,18 @@ fn show_json(context: &Context, machine: &Machine) -> Result<Value> {
     }
     put(&mut map, "start_unjailed", json!(machine.start_without_jail));
     put(&mut map, "allow_mcp", json!(machine.allow_mcp));
+    put(&mut map, "allow_mcp_exec", json!(machine.allow_mcp_exec));
+    put(&mut map, "allow_mcp_admin", json!(machine.allow_mcp_admin));
+    put(&mut map, "mcp_cp_max_mib", json!(machine.effective_mcp_cp_max_mib()));
+    put(&mut map, "mcp_cp_max_mib_is_default", json!(machine.mcp_cp_max_mib.is_none()));
+    put(&mut map, "mcp_folders", mcp_folder::with_paths(machine));
     let pause_settings = crate::pause::read_settings(context, machine);
     put(&mut map, "on_close", json!(pause_settings.on_close.name()));
     put(&mut map, "pause_on_sleep", json!(pause_settings.pause_on_sleep));
     put(&mut map, "idle_action", json!(pause_settings.idle_action.name()));
     put(&mut map, "idle_minutes", json!(pause_settings.idle_minutes));
     put(&mut map, "throwaway", json!(machine.throwaway));
+    put(&mut map, "lease", json!(crate::lease::of(context, machine)?));
     if machine.kind == Kind::Plain {
         put(&mut map, "virtio_net", json!(machine.virtio_net));
     }

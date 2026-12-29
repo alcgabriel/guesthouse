@@ -170,6 +170,8 @@ pub fn map_cli_exit_code(result: &ExecResult) -> (u8, Option<i64>) {
 
 /// The most of one stream that a result holds for `--json`.
 pub const DEFAULT_JSON_STREAM_LIMIT: usize = 1024 * 1024;
+/// The most of one stream that a tool's answer holds, which goes to a model as text.
+pub const MCP_STREAM_LIMIT: usize = 32 * 1024;
 
 /// What is left of a stream as text.
 #[derive(Debug, Clone, PartialEq, Eq)]

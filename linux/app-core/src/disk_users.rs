@@ -35,10 +35,10 @@ fn real(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
-/// Every full path in it, whatever names it.
-fn paths_in(value: &Value, found: &mut Vec<PathBuf>) {
+/// Every full path in it, as it is written there.
+pub(crate) fn paths_in(value: &Value, found: &mut Vec<PathBuf>) {
     match value {
-        Value::String(text) if text.starts_with('/') => found.push(real(Path::new(text))),
+        Value::String(text) if text.starts_with('/') => found.push(text.into()),
         Value::Array(all) => all.iter().for_each(|value| paths_in(value, found)),
         Value::Object(all) => all.values().for_each(|value| paths_in(value, found)),
         _ => {}
@@ -59,7 +59,7 @@ fn read(file: &Path) -> Result<Value> {
 }
 
 /// What the machine in this folder keeps from before a switch, as its settings were.
-fn kept_settings(folder: &Path) -> Result<Vec<Value>> {
+pub(crate) fn kept_settings(folder: &Path) -> Result<Vec<Value>> {
     let read = |kept: &&str| Ok(read(&folder.join(kept).join(RECORD_FILE))?["kept"].clone());
     FOLDERS.iter().map(read).collect()
 }
@@ -83,6 +83,7 @@ pub(crate) fn check_unneeded(context: &Context, goes: &dyn Fn(&Path) -> bool, bu
         let mut needed = Vec::new();
         paths_in(&settings, &mut needed);
         kept_settings(&folder)?.iter().for_each(|kept| paths_in(kept, &mut needed));
+        needed.iter_mut().for_each(|path| *path = real(path));
         if !matches!(but, But::SnapshotsOf(machine) if is(machine)) {
             let snapshots = folder.join(SNAPSHOTS);
             let disks = sorted_names(&snapshots).into_iter().filter(|name| name.ends_with(DISK_SUFFIX));

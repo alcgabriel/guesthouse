@@ -22,6 +22,7 @@ use crate::host::{GIB, free_gib};
 use crate::library::{DISK_FILE, FIRMWARE_FILE, new_id, unused_mac};
 use crate::log::write_log;
 use crate::machine::{MACHINE_FILE, Machine, sorted_names};
+use crate::one_folder::planned_elsewhere;
 use crate::random::random_hex;
 use crate::settings::{max_vram_gib_for, write_json};
 use crate::snapshots::{files_of_others, list_snapshots, raw::DISK_SUFFIX, snapshot_file};
@@ -80,9 +81,11 @@ const PROBE_RANDOM_BYTES: usize = 4;
 /// Left free beside a full copy, so the drive isn't filled to its last byte.
 const SPARE_GIB: f64 = 2.0;
 const SECTOR_BYTES: u64 = 512;
-const SHUT_DOWN_FIRST: &str = "Shut the VM down first.";
+pub(crate) const SHUT_DOWN_FIRST: &str = "Shut the VM down first.";
 /// How qemu-img ends when somebody else's locks are on a disk.
 const HELD_BY_QEMU: &str = "Is another process using the image";
+const NO_LEASE: &str =
+    "Only a throwaway copy can have a lease, and a lease is 32 to 64 digits of 0-9 and a-f.";
 pub(crate) const DISK_IN_USE: &str = "Its disk is in use by a VM. Stop that VM first.";
 
 /// What a copy is to be, before anything is made.
@@ -102,9 +105,31 @@ pub struct DuplicatePlan {
     pub pci_devices_left_out: usize,
     /// A throwaway copy that's deleted once it has run and stopped.
     pub delete_when_stopped: bool,
+    /// The lease of the program the copy is for ([`crate::lease`]).
+    pub(crate) lease: Option<String>,
 }
 
 impl DuplicatePlan {
+    /// Whether the copy can be deleted without its user's being asked: see [`crate::lease`].
+    fn goes_again(&self) -> bool {
+        self.delete_when_stopped || self.lease.is_some()
+    }
+
+    /// Refuses a copy that is to go by itself, and that would have a disk or another file of its own outside of
+    /// its folder, as such a one is never deleted by itself.
+    pub(crate) fn check_goes_again(&self, context: &Context) -> Result<()> {
+        if !self.goes_again() {
+            return Ok(());
+        }
+        planned_elsewhere(context, &self.copy)?.map_or(Ok(()), |path| {
+            Err(Failure(format!(
+                "Nothing was copied, as this copy could not be deleted by itself: it would have {} outside of its \
+                 own folder. Have it made without that, and delete it yourself once you don't need it.",
+                path.display()
+            )))
+        })
+    }
+
     /// What the copy costs, for the question before it's made.
     pub fn cost_text(&self) -> String {
         let gib = self.disk_gib;
@@ -231,15 +256,29 @@ pub(crate) fn hold_snapshot_disks(context: &Context, machine: &Machine) -> Resul
     snapshot_disks(context, machine).into_iter().map(held).collect()
 }
 
+/// Holds all of the machine's disks, so that no VM starts with one until this is dropped, whichever program
+/// starts it. For whoever has no more use for qemu-img, which wouldn't open the qcow2 ones either.
+pub(crate) fn hold_every_disk(context: &Context, machine: &Machine) -> Result<Vec<HeldDisk>> {
+    let mut held = hold_disks(machine, |_| true)?;
+    held.extend(hold_snapshot_disks(context, machine)?);
+    Ok(held)
+}
+
 /// Holds the machine's own disk and the extra ones that are `wanted`, as far as they are raw, so that no VM
-/// starts with one until this is dropped. Refuses if one is in use. qcow2 disks are left out: qemu-img,
-/// which works on those, has locks of its own.
+/// starts with one until this is dropped. qcow2 disks are left out: qemu-img, which works on those, has locks
+/// of its own.
 fn hold_raw_disks(machine: &Machine, wanted: impl Fn(&str) -> bool) -> Result<Vec<HeldDisk>> {
+    let is_raw = |disk: &str| DiskFormat::of(machine, disk) == DiskFormat::Raw;
+    hold_disks(machine, |disk| is_raw(disk) && (disk == machine.disk || wanted(disk)))
+}
+
+/// Holds those of the machine's disks that are `wanted`. Refuses if one is in use.
+fn hold_disks(machine: &Machine, wanted: impl Fn(&str) -> bool) -> Result<Vec<HeldDisk>> {
     let extra = machine.extra_disks.iter().map(|disk| disk.path.as_str());
     let mut seen = Vec::new();
     std::iter::once(machine.disk.as_str())
-        .chain(extra.filter(|disk| wanted(disk)))
-        .filter(|disk| DiskFormat::of(machine, disk) == DiskFormat::Raw)
+        .chain(extra)
+        .filter(|disk| wanted(disk))
         // A file two of the machine's disks lead to can't be held twice.
         .filter(|disk| {
             let file = fs::metadata(disk).ok().map(|found| (found.dev(), found.ino()));
@@ -325,6 +364,12 @@ fn copy_of(context: &Context, source: &Machine, name: &str, throwaway: bool) -> 
         extra_disks,
         start_with_pc: false,
         throwaway: source.throwaway || throwaway,
+        // `allow_mcp` stays as it is, so a program that made a throwaway copy can use it. What reaches
+        // further, into the guest's commands and this PC's folders, was allowed for the original alone.
+        allow_mcp_exec: false,
+        allow_mcp_admin: false,
+        mcp_folders: Vec::new(),
+        mcp_cp_max_mib: None,
         ..source.clone()
     }
 }
@@ -454,6 +499,7 @@ pub fn plan_duplicate(
         drives_left_out: source.drives.len(),
         pci_devices_left_out: source.pci_devices.len(),
         delete_when_stopped: false,
+        lease: None,
     })
 }
 
@@ -691,13 +737,14 @@ fn copy_far_disks(context: &Context, source: &Machine, copy: &Machine, staging: 
 
 /// What of the machine's folder is no part of the machine as it is, and goes in no copy and no export: any disk
 /// that isn't one of its own, snapshots of such a disk, and what only its own next task needs.
-pub(crate) fn no_part_of_it(context: &Context, machine: &Machine) -> Vec<PathBuf> {
+pub(crate) fn no_part_of_it(context: &Context, machine: &Machine) -> Result<Vec<PathBuf>> {
     let is_attached = |file: &PathBuf| machine.extra_disks.iter().any(|disk| Path::new(&disk.path) == file);
     let mut found = others_in_folder(context, machine);
     found.retain(|file| !is_attached(file));
     found.extend(files_of_others(context, machine));
     found.extend(crate::own_files::notes(context, machine));
-    found
+    found.extend(crate::lease::file_in(&machine.folder(context))?);
+    Ok(found)
 }
 
 /// The copy's files, all in the staging folder.
@@ -725,8 +772,12 @@ fn build(
     let from = source.folder(context);
     if from.is_dir() {
         fs::set_permissions(staging.folder(), fs::metadata(&from)?.permissions())?;
-        let mut files = no_part_of_it(context, source);
+        let mut files = no_part_of_it(context, source)?;
         files.push(PathBuf::from(&source.disk));
+        if plan.goes_again() {
+            // Somebody's own of that name stays with the original.
+            files.push(from.join(crate::lease::LEASE_FILE));
+        }
         // Nor an earlier one of any size, whose name the copy's disk can have, unless it is an extra one.
         let earlier =
             [DISK_FILE, RAW_DISK_FILE].into_iter().filter(|name| !is_extra_disk(source, &from, name));
@@ -740,9 +791,6 @@ fn build(
     if copy.throwaway && !source.throwaway {
         crate::throwaway::keep_notes(&staging.folder())?;
     }
-    if plan.delete_when_stopped {
-        crate::throwaway::mark_for_deletion(&staging.folder())?;
-    }
     let token_file = staging.folder().join(copy.token_file(context).file_name().unwrap_or_default());
     if !waiting_before {
         // The original's waiting token was made by this duplicate, while it was off, so no guest can
@@ -754,7 +802,12 @@ fn build(
     if let Some(problem) = copy.problems(max_vram_gib_for(context, copy)).into_iter().next() {
         return Err(Failure(problem));
     }
-    write_json(&staging.folder().join(MACHINE_FILE), copy)
+    write_json(&staging.folder().join(MACHINE_FILE), copy)?;
+    if plan.goes_again() {
+        // Last, as it holds for the settings as they are now.
+        crate::lease::write(&staging.folder(), &copy.id, plan.lease.as_deref(), plan.delete_when_stopped)?;
+    }
+    Ok(())
 }
 
 /// Puts the copy in place: its disk on another drive first, then the machine, which the library
@@ -767,15 +820,38 @@ fn put_in_place(context: &Context, copy: &Machine, staging: &Staging) -> Result<
     Ok(())
 }
 
-/// The duplicate task: makes the copy called `name`. The original is only read, but for a new token
+/// The duplicate task, by its words: the copy's name, which can be any, and after it what the copy is to be.
+pub(crate) fn run(task: &mut Task, words: &[String]) -> Result<()> {
+    let (name, rest) = words.split_first().map_or(("", words), |(name, rest)| (name.as_str(), rest));
+    let said = |word: &str| rest.iter().any(|given| given == word);
+    duplicate_for(task, name, said(THROWAWAY_WORD), said(DELETE_WORD), crate::lease::said(rest))
+}
+
+/// Makes the copy called `name`. The original is only read, but for a new token
 /// its guest is moved to at its next start.
 pub fn duplicate(task: &mut Task, name: &str, throwaway: bool, delete_when_stopped: bool) -> Result<()> {
+    duplicate_for(task, name, throwaway, delete_when_stopped, None)
+}
+
+/// The same for a program that gets `lease` for the copy, which is a throwaway then.
+fn duplicate_for(
+    task: &mut Task,
+    name: &str,
+    throwaway: bool,
+    delete_when_stopped: bool,
+    lease: Option<&str>,
+) -> Result<()> {
     let (context, source) = (task.context, task.machine.clone());
     sweep_abandoned(context);
     if delete_when_stopped && !throwaway {
         return Err(Failure::new("Only a throwaway copy can be deleted once it has stopped."));
     }
-    let plan = DuplicatePlan { delete_when_stopped, ..plan_duplicate(context, &source, name, throwaway)? };
+    if lease.is_some_and(|lease| !throwaway || !crate::lease::is_lease(lease)) {
+        return Err(Failure::new(NO_LEASE));
+    }
+    let plan = plan_duplicate(context, &source, name, throwaway)?;
+    let plan = DuplicatePlan { delete_when_stopped, lease: lease.map(str::to_owned), ..plan };
+    plan.check_goes_again(context)?;
     let _held = hold_raw_disks(&source, |disk| is_in_own_folders(context, &source, disk))?;
     let _snapshots = hold_snapshot_disks(context, &source)?;
     // A waiting token from before may be the original guest's already, after a change cut short, so

@@ -2348,6 +2348,7 @@ dependencies = [
  "guesthouse-drive-layout",
  "guesthouse-frame-socket",
  "guesthouse-frames-core",
+ "guesthouse-guest-exec",
  "guesthouse-guest-names-core",
  "guesthouse-idle-core",
  "guesthouse-install-steps-core",

@@ -174,7 +174,26 @@ pub(crate) fn ask_qmp_with_listener(socket: &Path, command: &QmpCommand) -> Opti
 /// Translate QMP onto `vmm.sock`, preserving explicit refusals and the verified peer PID. What
 /// [`crate::vm_control::VmmControl`] asks for is not here, and gets no answer.
 pub(crate) fn ask_qmp(socket: &Path, command: &QmpCommand, input: &InputSessions) -> Option<(u32, Value)> {
-    let client = VmmControlClient::new(socket);
+    ask_client(&VmmControlClient::new(socket), command, input)
+}
+
+/// The same of the VMM with this pid only. `input` has to be for that one alone too.
+pub(crate) fn ask_qmp_of(
+    socket: &Path,
+    pid: u32,
+    command: &QmpCommand,
+    input: &InputSessions,
+) -> Option<Value> {
+    let client = VmmControlClient::new(socket).answered_before_by(pid);
+    ask_client(&client, command, input).map(|(_, reply)| reply)
+}
+
+fn ask_client(
+    client: &VmmControlClient,
+    command: &QmpCommand,
+    input: &InputSessions,
+) -> Option<(u32, Value)> {
+    let socket = client.socket();
     match command.name.as_str() {
         // The numbers are the VMM's own, in its own PID namespace if it has one, as QEMU's are. Whoever
         // asks finds this PC's in `/proc` (`vcpu_pin::host_threads`).
@@ -219,7 +238,7 @@ pub(crate) fn ask_qmp(socket: &Path, command: &QmpCommand, input: &InputSessions
         }),
         "input-send-event" => {
             let events = translate_qmp_input_events(&command.arguments)?;
-            input.send(&client, &json!({"op": "send_input", "events": events}))
+            input.send(client, &json!({"op": "send_input", "events": events}))
         }
         "qom-list"
             if command.arguments.get("path").and_then(Value::as_str) == Some("/machine/peripheral") =>

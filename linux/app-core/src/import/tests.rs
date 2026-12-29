@@ -629,6 +629,33 @@ fn firmware_settings_far_larger_than_any_are_refused_in_the_machine_and_in_its_s
 }
 
 #[test]
+fn nothing_an_export_allows_mcp_is_taken() {
+    use crate::machine::{McpFolder, McpFolderMode};
+    let scratch = Scratch::new();
+    let context = roomy_pc(&scratch);
+    let settings = Machine {
+        allow_mcp: true,
+        allow_mcp_exec: true,
+        allow_mcp_admin: true,
+        mcp_folders: vec![McpFolder {
+            name: "in".into(),
+            path: "/srv/in".into(),
+            mode: McpFolderMode::ReadWrite,
+            hidden: true,
+        }],
+        mcp_cp_max_mib: Some(128),
+        ..plain_settings()
+    };
+    let files = [("vars.fd", b"vars".to_vec()), (DISK_FILE, qcow2(&scratch, "d", &[]))];
+    let file = crafted(&scratch, &settings, &files);
+    let made = imported(&context, &file, None).unwrap().machine;
+    for machine in [&made, &load(&context, &made.id).unwrap()] {
+        assert!(!machine.allow_mcp && !machine.allow_mcp_exec && !machine.allow_mcp_admin);
+        assert!(machine.mcp_folders.is_empty() && machine.mcp_cp_max_mib.is_none());
+    }
+}
+
+#[test]
 fn an_import_never_takes_passed_through_pci_devices_and_says_so() {
     let scratch = Scratch::new();
     let context = roomy_pc(&scratch);

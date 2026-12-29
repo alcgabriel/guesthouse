@@ -170,27 +170,21 @@ fn every_disk_in_the_machines_own_folders_is_copied_and_any_other_is_named() {
 }
 
 #[test]
-fn a_copy_deleted_once_it_has_run_takes_no_disk_but_its_own_from_the_other_drive() {
+fn a_copy_that_would_have_disks_on_the_other_drive_is_not_made_to_go_by_itself() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
     let source = with_disks_all_over(&scratch, &context);
     let host = RecordingHost::default();
     let mut task = Task::new(&context, &host, DUPLICATE_TASK, source.clone());
-    duplicate(&mut task, "Once", true, true).unwrap();
-    let mut copy = load(&context, "once").unwrap();
-    // The user moves a disk of the original's there, and attaches it.
-    let moved = Path::new(&copy.disk_folder).join("photos.qcow2").display().to_string();
-    fs::copy(&source.extra_disks[2].path, &moved).unwrap();
-    crate::extra_disks::attach_virtual_disk(&context, &mut copy, &moved).unwrap();
-    crate::throwaway::note_started(&context, &copy);
-    let gone = crate::throwaway::delete_finished(&context);
-    let far = Path::new(&copy.disk_folder).join("disk-2.qcow2").display().to_string();
-    let said = gone[0].left.as_ref().expect("nobody else would say what is still there");
-    assert!(gone[0].id == "once" && said.contains(&moved) && said.contains(&far), "{said}");
-    assert!(holds(&moved, 0x44) && !Path::new(&copy.disk).exists() && !copy.folder(&context).exists());
-    assert_eq!(sorted_names(Path::new(&copy.disk_folder)), ["disk-2.qcow2", "photos.qcow2"]);
-    assert!(crate::log::read_log(&context).contains(&format!("its disk {moved} was kept")));
-    assert!(source.extra_disks.iter().all(|disk| Path::new(&disk.path).exists()));
+    let refused = duplicate(&mut task, "Once", true, true).unwrap_err().0;
+    assert!(refused.contains("Nothing was copied") && refused.contains("deleted by itself"), "{refused}");
+    let words = ["Once", THROWAWAY_WORD, "lease=0123456789abcdef0123456789abcdef"].map(str::to_owned);
+    assert_eq!(run(&mut task, &words).unwrap_err().0, refused);
+    assert_eq!(sorted_names(&scratch.path("other-drive")), ["far"]);
+    assert_eq!(load_all(&context).0.len(), 1);
+    // One to keep is made there as ever.
+    duplicate(&mut task, "Once", true, false).unwrap();
+    assert!(Path::new(&load(&context, "once").unwrap().disk).starts_with(scratch.path("other-drive")));
 }
 
 #[test]
@@ -605,16 +599,16 @@ fn a_copy_asked_to_go_is_deleted_by_the_next_look_once_it_has_run_and_stopped() 
     assert!(duplicate(&mut task, "Plain Copy", false, true).unwrap_err().0.contains("Only a throwaway"));
     duplicate(&mut task, "Once", true, true).unwrap();
     let copy = load(&context, "once").unwrap();
-    assert!(crate::throwaway::delete_finished(&context).is_empty(), "it hasn't run yet");
+    assert!(crate::throwaway::delete_finished(&context, true).deleted.is_empty(), "it hasn't run yet");
     crate::throwaway::note_started(&context, &copy);
     let qemu = context.paths.qemu.display().to_string();
     let socket = format!("unix:{}/qmp.sock,server=on", context.paths.run_folder(slots::first()).display());
     let drive = format!("file={},format=qcow2", copy.disk);
     fake_process(&context, 60, &[&qemu, "-qmp", &socket, "-drive", &drive], &[], "");
-    assert!(crate::throwaway::delete_finished(&context).is_empty(), "it's running");
+    assert!(crate::throwaway::delete_finished(&context, true).deleted.is_empty(), "it's running");
     fs::remove_dir_all(context.processes.join("60")).unwrap();
-    let gone = crate::throwaway::delete_finished(&context);
-    assert_eq!(gone, [crate::throwaway::Finished { id: "once".into(), left: None }]);
+    let gone = crate::throwaway::delete_finished(&context, true);
+    assert_eq!((gone.deleted, gone.stay), (vec!["once".to_owned()], Vec::new()));
     assert!(!copy.folder(&context).exists() && source.folder(&context).exists());
 }
 
@@ -630,11 +624,9 @@ fn only_duplicate_marks_a_machine_to_go_and_nothing_carries_the_mark_on() {
     crate::throwaway::note_started(&context, &copy);
     let mut task = Task::new(&context, &host, DUPLICATE_TASK, copy.clone());
     duplicate(&mut task, "Of Once", false, false).unwrap();
-    assert!(
-        !load(&context, "of-once").unwrap().folder(&context).join(crate::throwaway::DELETE_MARK).exists()
-    );
+    assert_eq!(crate::lease::file_in(&load(&context, "of-once").unwrap().folder(&context)).unwrap(), None);
     crate::throwaway::set_throwaway(&context, &mut copy, false).unwrap();
-    assert!(crate::throwaway::delete_finished(&context).is_empty(), "made ordinary, it's kept");
+    assert!(crate::throwaway::delete_finished(&context, true).deleted.is_empty(), "made ordinary, it's kept");
     assert_eq!(load_all(&context).0.len(), 3);
 }
 
@@ -762,6 +754,38 @@ fn a_raw_machines_copy_has_its_snapshots_and_says_what_they_take() {
     crate::snapshots::go_back(&mut task, &first).unwrap();
     assert_eq!(time_of(&context, &copy).0, 1);
     assert_eq!(time_of(&context, &source), (4, true), "the original goes nowhere");
+}
+
+/// A throwaway that a program made has to answer to it, and gets nothing more than that.
+#[test]
+fn a_copy_keeps_allow_mcp_and_none_of_what_reaches_further() {
+    use crate::machine::{McpFolder, McpFolderMode};
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let source = Machine {
+        allow_mcp: true,
+        allow_mcp_exec: true,
+        allow_mcp_admin: true,
+        mcp_folders: vec![McpFolder {
+            name: "in".into(),
+            path: "/srv/in".into(),
+            mode: McpFolderMode::ReadWrite,
+            hidden: true,
+        }],
+        mcp_cp_max_mib: Some(128),
+        ..create(&context, &new_plain(&scratch, "Lab", "")).unwrap()
+    };
+    source.save(&context).unwrap();
+    let copy = copy_called(&context, &source, "Lab Copy").unwrap();
+    assert!(copy.allow_mcp);
+    assert!(!copy.allow_mcp_exec && !copy.allow_mcp_admin);
+    assert!(copy.mcp_folders.is_empty() && copy.mcp_cp_max_mib.is_none());
+    assert_eq!(
+        load(&context, &source.id).unwrap().mcp_folders,
+        source.mcp_folders,
+        "the original keeps its own"
+    );
+    assert!(!copy_of(&context, &Machine { allow_mcp: false, ..source }, "Other", true).allow_mcp);
 }
 
 #[test]

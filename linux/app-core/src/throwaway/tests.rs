@@ -364,6 +364,30 @@ fn a_macs_opencore_image_and_qemus_home_are_a_runs_own_copies() {
 }
 
 #[test]
+fn a_copy_made_one_to_keep_as_it_was_to_go_stays() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let machine = throwaway(&scratch, &context);
+    let mark = || {
+        crate::lease::write(&machine.folder(&context), &machine.id, None, true).unwrap();
+        note_started(&context, &machine);
+    };
+    mark();
+    let mut now = crate::machine::load(&context, &machine.id).unwrap();
+    let which = now.which();
+    let delete_marked = || crate::lease::delete(&context, &which, Goes::HasRun);
+    set_throwaway(&context, &mut now, false).unwrap();
+    assert!(delete_marked().unwrap_err().0.contains("to keep"));
+    // On again, it is a throwaway nobody asked to have deleted.
+    set_throwaway(&context, &mut now, true).unwrap();
+    assert!(delete_marked().unwrap_err().0.contains("to keep"));
+    assert!(Path::new(&machine.disk).is_file());
+    mark();
+    delete_marked().unwrap();
+    assert!(!machine.folder(&context).exists());
+}
+
+#[test]
 fn an_overlay_is_this_users_alone_and_only_this_machines_leftovers_go() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
@@ -385,7 +409,7 @@ fn an_ended_runs_folder_and_its_token_go_at_the_next_look_and_never_while_the_ru
     let machine = throwaway(&scratch, &context);
     let run = ThrowawayRun::prepare(&context, &machine, VmmBackend::Qemu).unwrap();
     fs::write(run_token_file(&context, &machine), "the run's\n").unwrap();
-    assert!(delete_finished(&context).is_empty());
+    assert!(delete_finished(&context, true).deleted.is_empty());
     assert!(run_token_file(&context, &machine).exists(), "a run being made or started is kept");
     let plan = VmPlan::new(&context, &machine, Boot::Plain { iso: String::new() }, slots::first(), 0);
     let words = run.applied_to(&plan).unwrap().qemu_arguments();
@@ -396,7 +420,7 @@ fn an_ended_runs_folder_and_its_token_go_at_the_next_look_and_never_while_the_ru
     let mut running: Vec<&str> = vec![&qemu, "-qmp", &socket];
     running.extend(words.iter().map(String::as_str));
     fake_process(&context, 61, &running, &[], "");
-    delete_finished(&context);
+    delete_finished(&context, true);
     assert!(run_token_file(&context, &machine).exists(), "kept while its QEMU lives");
     fs::remove_dir_all(context.processes.join("61")).unwrap();
     // A task of the machine's at work, such as a start that has not made its run yet.
@@ -411,14 +435,14 @@ fn an_ended_runs_folder_and_its_token_go_at_the_next_look_and_never_while_the_ru
         error: String::new(),
     };
     crate::tasks::write_task(&context, Some(slots::first()), &record).unwrap();
-    delete_finished(&context);
+    delete_finished(&context, true);
     assert!(run_folder(&context, &machine).exists(), "kept while a task of the machine's is at work");
     fs::remove_dir_all(context.processes.join("62")).unwrap();
     // Another test's child, forked and not yet started, can hold a copy of the lock for a moment, and
     // then the look after takes the folder.
     let mut looks = 0;
     while run_folder(&context, &machine).exists() && looks < 500 {
-        assert!(delete_finished(&context).is_empty(), "the machine itself stays");
+        assert!(delete_finished(&context, true).deleted.is_empty(), "the machine itself stays");
         std::thread::sleep(std::time::Duration::from_millis(10));
         looks += 1;
     }
@@ -467,4 +491,23 @@ fn a_run_on_a_raw_disk_does_not_go_by_a_header_its_guest_forged() {
     ThrowawayRun::prepare(&context, &machine, VmmBackend::Native).unwrap();
     let on_qemu = Machine { vmm_backend: VmmBackend::Qemu, ..machine };
     assert!(ThrowawayRun::prepare(&context, &on_qemu, VmmBackend::Qemu).is_err());
+}
+
+/// The app went in the middle of making a copy that was to go one to keep. Long after, it is a throwaway again.
+#[test]
+fn a_copy_that_is_to_be_kept_is_never_deleted_however_that_was_cut_short() {
+    for points in 0..5 {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let machine = throwaway(&scratch, &context);
+        crate::lease::write(&machine.folder(&context), &machine.id, None, true).unwrap();
+        note_started(&context, &machine);
+        crate::cut::run_cut_at(points, || set_throwaway(&context, &mut machine.clone(), false).unwrap());
+        let mut now = crate::machine::load(&context, &machine.id).unwrap();
+        for on in [false, true] {
+            set_throwaway(&context, &mut now, on).unwrap();
+        }
+        assert!(delete_finished(&context, true).deleted.is_empty(), "cut at {points}");
+        assert!(Path::new(&machine.disk).is_file());
+    }
 }

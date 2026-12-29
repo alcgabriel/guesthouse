@@ -10,6 +10,11 @@ const YES: &str = "--yes";
 const NAME: &str = "--name";
 const THROWAWAY: &str = "--throwaway";
 const DELETE_WHEN_STOPPED: &str = "--delete-when-stopped";
+const LEASE: &str = "--lease";
+/// What `duplicate --lease` takes for one that Guesthouse chooses.
+pub(super) const NEW_LEASE: &str = "new";
+/// What a program sets of a copy by its lease.
+const BY_LEASE: [&str; 3] = ["cores", "ram", "vram"];
 /// The options of `new` that take a value.
 const NEW_OPTIONS: [&str; 18] = [
     "--iso",
@@ -38,6 +43,7 @@ const DELETE: &str = "--delete";
 const MINUTES: &str = "--minutes";
 const JSON: &str = "--json";
 const START_MENU: &str = "--start-menu";
+const HIDDEN: &str = "--hidden";
 
 /// What `new` was told. Whatever it wasn't told, the New Machine dialog's choice stands.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -95,6 +101,14 @@ pub(super) enum PciChange<'a> {
     Setup { bdf: &'a str },
 }
 
+/// `mcp-folder`: the folders of this PC that `ruxn-mcp` may copy files from or to for a machine.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum McpFolderChange<'a> {
+    List,
+    Add { folder: &'a str, path: &'a str, mode: &'a str, hidden: bool },
+    Remove { folder: &'a str },
+}
+
 /// `plugins`: what is on this PC's shelf, and a plugin on a machine. `plugin` is a plugin's id. `yes`
 /// on Enable is the SHA-256 of the plugin's folder the user said yes to, which `--yes` goes with.
 #[derive(Debug, PartialEq, Eq)]
@@ -108,7 +122,8 @@ pub(super) enum PluginsChange<'a> {
     Logs { machine: &'a str, plugin: &'a str },
 }
 
-/// A parsed command together with whether `--json` was requested.
+/// A parsed command together with whether `--json` was requested. `exec` and `cp` read their own words,
+/// and keep it in their request.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Parsed<'a> {
     pub command: Command<'a>,
@@ -122,7 +137,16 @@ pub(super) enum Command<'a> {
     Share,
     /// What this PC is for, or none to ask.
     HostRam(Option<&'a str>),
+    /// Runs one command in a running guest without a shell.
+    Exec(super::exec::ExecRequest<'a>),
+    /// Copies one file to or from a running guest.
+    Cp(super::cp::CpRequest),
     McpScreen(&'a str),
+    McpAgent(&'a str),
+    McpFolder {
+        name: &'a str,
+        change: McpFolderChange<'a>,
+    },
     McpPair {
         machine: &'a str,
         seconds: Option<u64>,
@@ -155,7 +179,11 @@ pub(super) enum Command<'a> {
     Pause(&'a str),
     Continue(&'a str),
     RefreshClean(&'a str),
-    Off(&'a str),
+    /// With a lease, only for the copy that still has it, as `Remove` is.
+    Off {
+        name: &'a str,
+        lease: Option<&'a str>,
+    },
     Log(&'a str),
     Standalone(&'a str),
     Idle {
@@ -187,6 +215,8 @@ pub(super) enum Command<'a> {
         name: &'a str,
         key: &'a str,
         value: &'a str,
+        /// One of [`BY_LEASE`], only for the copy that still has it, as `Off` is.
+        lease: Option<&'a str>,
     },
     Forward {
         name: &'a str,
@@ -204,6 +234,7 @@ pub(super) enum Command<'a> {
     Remove {
         name: &'a str,
         yes: bool,
+        lease: Option<&'a str>,
     },
     Snapshots(&'a str),
     /// Back to the named snapshot, or with none to the one taken before a start that failed.
@@ -232,6 +263,8 @@ pub(super) enum Command<'a> {
         copy: Option<&'a str>,
         throwaway: bool,
         delete: bool,
+        /// A lease for the copy, or [`NEW_LEASE`].
+        lease: Option<&'a str>,
         wait: bool,
     },
     Export {
@@ -243,6 +276,18 @@ pub(super) enum Command<'a> {
         file: &'a str,
         name: Option<&'a str>,
     },
+}
+
+impl<'a> Command<'a> {
+    /// The copy and the lease it is only for, if it is for one.
+    pub fn leased(&self) -> Option<(&'a str, &'a str)> {
+        match *self {
+            Self::Off { name, lease } | Self::Remove { name, lease, .. } | Self::Set { name, lease, .. } => {
+                lease.map(|lease| (name, lease))
+            }
+            _ => None,
+        }
+    }
 }
 
 pub(super) fn mistake(why: impl fmt::Display) -> Problem {
@@ -289,6 +334,15 @@ impl<'a> Split<'a> {
 
     fn has(&self, switch: &str) -> bool {
         self.switches.contains(&switch)
+    }
+
+    fn lease(&self) -> std::result::Result<Option<&'a str>, Problem> {
+        match self.value(LEASE) {
+            Some(lease) if !crate::lease::is_lease(lease) => {
+                Err(mistake(format!("{LEASE} takes 32 to 64 digits of 0-9 and a-f.")))
+            }
+            lease => Ok(lease),
+        }
     }
 
     /// Exactly `count` words, or says what is missing or too much.
@@ -338,10 +392,17 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Parsed<'_>, Pro
             };
             Ok(with_json(Command::HostRam(word), &split))
         }
+        "exec" => super::exec::parse(rest).map(|request| plain(Command::Exec(request))),
+        "cp" => super::cp::parse(rest).map(|request| plain(Command::Cp(request))),
         "mcp-screen" => {
             let split = Split::new(command, rest, &[], &[])?;
             Ok(plain(Command::McpScreen(split.exactly(command, machine, 1)?[0])))
         }
+        "mcp-agent" => {
+            let split = Split::new(command, rest, &[], &[])?;
+            Ok(plain(Command::McpAgent(split.exactly(command, machine, 1)?[0])))
+        }
+        "mcp-folder" => parse_mcp_folder(rest),
         "mcp-pair" => {
             let split = Split::new(command, rest, &[], &[])?;
             let seconds =
@@ -359,14 +420,18 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Parsed<'_>, Pro
             let name = split.exactly(command, machine, 1)?[0];
             Ok(plain(if command == "command" { Command::Standalone(name) } else { Command::Log(name) }))
         }
-        "status" | "show" | "stop" | "off" | "refresh-clean" | "pause" | "continue" => {
+        "off" => {
+            let split = Split::new(command, rest, &[LEASE], &[JSON])?;
+            let name = split.exactly(command, machine, 1)?[0];
+            Ok(with_json(Command::Off { name, lease: split.lease()? }, &split))
+        }
+        "status" | "show" | "stop" | "refresh-clean" | "pause" | "continue" => {
             let split = Split::new(command, rest, &[], &[JSON])?;
             let name = split.exactly(command, machine, 1)?[0];
             let cmd = match command {
                 "status" => Command::Status(name),
                 "show" => Command::Show(name),
                 "stop" => Command::Stop(name),
-                "off" => Command::Off(name),
                 "pause" => Command::Pause(name),
                 "continue" => Command::Continue(name),
                 _ => Command::RefreshClean(name),
@@ -481,9 +546,9 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Parsed<'_>, Pro
             Ok(with_json(Command::OldDisk { name, change, yes: split.has(YES) }, &split))
         }
         "remove" => {
-            let split = Split::new(command, rest, &[], &[YES, JSON])?;
+            let split = Split::new(command, rest, &[LEASE], &[YES, JSON])?;
             let name = split.exactly(command, machine, 1)?[0];
-            Ok(with_json(Command::Remove { name, yes: split.has(YES) }, &split))
+            Ok(with_json(Command::Remove { name, yes: split.has(YES), lease: split.lease()? }, &split))
         }
         "export" => {
             let split = Split::new(command, rest, &[], &[NO_WAIT, JSON])?;
@@ -499,14 +564,19 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Parsed<'_>, Pro
         }
         "duplicate" => {
             let switches = [NO_WAIT, THROWAWAY, DELETE_WHEN_STOPPED, JSON];
-            let split = Split::new(command, rest, &[NAME], &switches)?;
+            let split = Split::new(command, rest, &[NAME, LEASE], &switches)?;
             let name = split.exactly(command, machine, 1)?[0];
             let (copy, throwaway, wait) = (split.value(NAME), split.has(THROWAWAY), !split.has(NO_WAIT));
             let delete = split.has(DELETE_WHEN_STOPPED);
             if delete && !throwaway {
                 return Err(mistake("--delete-when-stopped is for a --throwaway copy."));
             }
-            Ok(with_json(Command::Duplicate { name, copy, throwaway, delete, wait }, &split))
+            let lease = match split.value(LEASE) {
+                Some(_) if !throwaway => return Err(mistake("--lease is for a --throwaway copy.")),
+                Some(NEW_LEASE) => Some(NEW_LEASE),
+                _ => split.lease()?,
+            };
+            Ok(with_json(Command::Duplicate { name, copy, throwaway, delete, lease, wait }, &split))
         }
         "new" => {
             let split = Split::new(command, rest, &NEW_OPTIONS, &[YES, JSON])?;
@@ -543,11 +613,15 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Parsed<'_>, Pro
             Ok(with_json(Command::New { name, options: Box::new(options) }, &split))
         }
         "set" => {
-            let split = Split::new(command, rest, &[], &[JSON])?;
+            let split = Split::new(command, rest, &[LEASE], &[JSON])?;
             let [name, key, value] = split.exactly(command, "a machine, a setting and a value", 3)? else {
                 unreachable!("exactly three words")
             };
-            Ok(with_json(Command::Set { name, key, value }, &split))
+            let lease = split.lease()?;
+            if lease.is_some() && !BY_LEASE.contains(key) {
+                return Err(mistake(format!("{LEASE} is only for {}.", BY_LEASE.join(", "))));
+            }
+            Ok(with_json(Command::Set { name, key, value, lease }, &split))
         }
         "forward" => {
             let split = Split::new(command, rest, &[], &[JSON])?;
@@ -633,6 +707,22 @@ fn parse_disk(rest: &[String]) -> std::result::Result<Parsed<'_>, Problem> {
         }
     };
     Ok(Parsed { command, json })
+}
+
+fn parse_mcp_folder(rest: &[String]) -> std::result::Result<Parsed<'_>, Problem> {
+    let split = Split::new("mcp-folder", rest, &[], &[HIDDEN, JSON])?;
+    let hidden = split.has(HIDDEN);
+    let (name, change) = match *split.words.as_slice() {
+        [name, "list"] if !hidden => (name, McpFolderChange::List),
+        [name, "add", folder, path, mode] => (name, McpFolderChange::Add { folder, path, mode, hidden }),
+        [name, "remove", folder] if !hidden => (name, McpFolderChange::Remove { folder }),
+        _ => {
+            return Err(mistake(
+                "mcp-folder needs a machine and list, add NAME PATH read|write|read-write [--hidden], or remove NAME.",
+            ));
+        }
+    };
+    Ok(Parsed { command: Command::McpFolder { name, change }, json: split.has(JSON) })
 }
 
 fn parse_pci(rest: &[String]) -> std::result::Result<Parsed<'_>, Problem> {

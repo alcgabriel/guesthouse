@@ -1,5 +1,5 @@
-//! Puts virtio-win's serial driver (vioser) in a Windows guest. The host's commands and copies reach the
-//! guest's agent on a virtio serial port, and Windows has no driver of its own for one. A new
+//! Puts virtio-win's serial driver (vioser) in a Windows guest. `guesthouse-vm exec`, `cp` and `ruxn-mcp`
+//! reach the guest's agent on a virtio serial port, and Windows has no driver of its own for one. A new
 //! install gets it from its install disc. Any other gets it here, through the agent on the network, at its
 //! next start: Windows puts it on the controller at once, so nothing has to start again.
 //!

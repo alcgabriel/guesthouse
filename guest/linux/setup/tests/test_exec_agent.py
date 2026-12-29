@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The agent for the host's commands and copies in a guest: its unit and rule, exec-agent.sh in a scratch root with
+"""The agent for guesthouse-vm exec and cp in a guest: its unit and rule, exec-agent.sh in a scratch root with
 fake commands, and that every way a guest is set up or refreshed gets to it."""
 import os
 import re
@@ -196,7 +196,7 @@ class Setup(unittest.TestCase):
     def test_nobody_is_guessed(self):
         for people in ("", ANA + BEN, ANA.replace("ana", "a na"), ANA.replace("ana", "zoë")):
             with self.subTest(people):
-                self.assertIn("only run as root", self.run_it(PASSWD + people))
+                self.assertIn("only run with --admin", self.run_it(PASSWD + people))
                 self.assertIsNone(self.account())
 
     def test_a_name_that_is_there_stays(self):
