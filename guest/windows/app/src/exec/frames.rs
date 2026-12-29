@@ -31,6 +31,8 @@
 //! - Another worker, which is to remove the file of one that is over, gets its name in the DATA too, then a
 //!   CANCEL, and an OPEN with the number of a handle for the folder that the agent made in that worker. It
 //!   never hears of a path.
+//! - A whole folder is copied in just the same way. What comes in place of the file is an archive of the
+//!   folder, and what isn't whole yet is a folder.
 //!
 //! So the pipe never holds output that the host has no credit for, and what has no output in it is never
 //! held up behind some.
@@ -222,7 +224,11 @@ mod tests {
         let put = |name: &str| Asked::Put { open: open.clone(), temporary: name.to_owned() };
         let clear = |name: &str, folder| Asked::Clear { temporary: name.to_owned(), folder };
         let name = ".gh-cp-01.tmp";
-        for whole in [Asked::Open(get.clone()), put(name), clear(name, 0x1A4)] {
+        let get_folder = OpenKind::CpGet(CpOpen { path: "a".to_owned(), recursive: true });
+        let put_folder =
+            Asked::Put { open: CpPutOpen { recursive: true, ..open.clone() }, temporary: name.to_owned() };
+        let folders = [Asked::Open(get_folder), put_folder];
+        for whole in [Asked::Open(get.clone()), put(name), clear(name, 0x1A4)].into_iter().chain(folders) {
             let frames = whole.frames().unwrap();
             assert_eq!(asked(&frames), Some(whole));
             assert_eq!(asked(&frames[..frames.len() - 1]), None);

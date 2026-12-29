@@ -479,6 +479,42 @@ fn a_file_goes_in_and_comes_out_as_it_was() {
 }
 
 #[test]
+fn a_folder_goes_in_and_comes_out_as_it_was_and_replaces_nothing() {
+    let scratch = Scratch::new();
+    let (from, to) = (scratch.path("from"), scratch.path("to"));
+    std::fs::create_dir_all(format!(r"{from}\a\empty")).unwrap();
+    std::fs::write(format!(r"{from}\a\file"), "some text").unwrap();
+    std::fs::write(format!(r"{from}\nothing"), "").unwrap();
+    let get = |path: &str| OpenKind::CpGet(CpOpen { path: path.to_owned(), recursive: true });
+    let (archive, _, copied) = Agent::with(&get(&from)).finish_copy();
+    assert_eq!(copied, CpResultPayload { files: 2, bytes: 9, ..Default::default() });
+    let put = |archive: &[u8]| {
+        let open = CpPutOpen { path: to.clone(), size_hint: None, mode: None, recursive: true };
+        let mut agent = Agent::with(&OpenKind::CpPut(open));
+        // The worker's first word is where the folder is to be, or that there is no place for it.
+        let first = agent.hear();
+        if first.kind == FrameType::Result {
+            assert_eq!(agent.working.join().unwrap(), Some(()));
+            return match ResultPayload::decode(&first.payload).unwrap() {
+                ResultPayload::Cp(result) => result,
+                other => panic!("it is a copy's: {other:?}"),
+            };
+        }
+        agent.folder = Some(taken(&first));
+        agent.send(FrameType::Open, &[]);
+        agent.send(FrameType::Data, archive);
+        agent.send(FrameType::Data, &[]);
+        agent.finish_copy().2
+    };
+    assert_eq!(put(&archive), copied);
+    assert!(Agent::with(&get(&to)).finish_copy().0 == archive);
+    let again = put(&archive);
+    assert_eq!(again.error, Some(ExecError::StartFailed));
+    assert!(again.message.unwrap().contains("already exists"));
+    assert_eq!(scratch.names(), ["from", "to"]);
+}
+
+#[test]
 fn a_worker_sends_no_more_than_the_window_it_was_told() {
     let scratch = Scratch::new();
     let path = scratch.path("file");

@@ -101,6 +101,104 @@ fn a_folder_is_refused_as_one() {
 }
 
 #[test]
+fn a_folders_path_is_taken_apart_and_may_end_with_a_slash() {
+    let found = |path, side| {
+        let Names { drive, names } = dir_names(path, side).unwrap();
+        (drive, names.into_iter().map(|(name, end)| (name, &path[..end])).collect::<Vec<_>>())
+    };
+    for side in [Side::Source, Side::Destination] {
+        for path in [r"C:\work\dir", r"C:\work\dir\", "C:/work/dir", "C:/work/dir//", r"C:\work/.\dir\."] {
+            let (drive, names) = found(path, side);
+            assert_eq!(drive, Some('C'), "{path}");
+            assert_eq!(names.iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["work", "dir"], "{path}");
+            assert!(names[1].1.ends_with("dir"), "{path}");
+        }
+        assert_eq!(found(r"Desktop\a\", side), (None, vec![("Desktop", "Desktop"), ("a", r"Desktop\a")]));
+        assert_eq!(found("é b", side), (None, vec![("é b", "é b")]));
+    }
+    // What has no name can be read, and can't be made.
+    for (path, drive) in [(r"C:\", Some('C')), ("d:/", Some('d')), (".", None), ("./", None)] {
+        assert_eq!(found(path, Side::Source), (drive, Vec::new()), "{path}");
+        let refusal = dir_names(path, Side::Destination).unwrap_err();
+        assert!(refusal.message.contains("a name of its own"), "{path}: {refusal:?}");
+    }
+}
+
+#[test]
+fn a_folders_path_that_leads_elsewhere_or_that_windows_has_no_name_for_is_refused() {
+    let long = format!(r"C:\{}", "x".repeat(256));
+    for (path, why) in [
+        ("", "the path is empty"),
+        ("C:", "no slash after it"),
+        ("C:dir", "no slash after it"),
+        (r"\dir", "has no drive"),
+        ("/", "has no drive"),
+        (r"\\server\share\dir", "has no drive"),
+        (r"\\?\C:\dir", "has no drive"),
+        ("..", ".. in it"),
+        (r"C:\a\..", ".. in it"),
+        (r"C:\a\..\b\", ".. in it"),
+        (r"C:\dir:stream", "a colon"),
+        (r"C:\dir::$INDEX_ALLOCATION\a", "a colon"),
+        (r"C:\CON", "devices"),
+        (r"C:\nul\dir", "devices"),
+        (r"C:\a\COM1.d\", "devices"),
+        (r"C:\LPT³", "devices"),
+        (r"C:\dir.", "a dot or a space"),
+        (r"C:\dir \", "a dot or a space"),
+        ("C:\\a\nb", "a control character"),
+        (r"C:\a<b", "does not allow"),
+        (r"C:\a>b", "does not allow"),
+        (r"C:\a|b\c", "does not allow"),
+        (r"C:\what?", "does not allow"),
+        (r"C:\*", "does not allow"),
+        ("C:\\a\"b", "does not allow"),
+        (&long, "longer than 255"),
+    ] {
+        for side in [Side::Source, Side::Destination] {
+            let refusal = dir_names(path, side).unwrap_err();
+            assert!(refusal.message.contains(why) && refusal.skipped.is_empty(), "{path:?}: {refusal:?}");
+        }
+    }
+    for (path, why) in [
+        ("..", ".. in it"),
+        (r"C:\a\..", ".. in it"),
+        (r"C:\a\..\b", ".. in it"),
+        (r"C:\dir:stream", "a colon"),
+        (r"C:\CON", "devices"),
+        (r"C:\dir.", "a dot or a space"),
+        ("C:\\a\nb", "a control character"),
+        (r"C:\a<b", "does not allow"),
+        (&long, "longer than 255"),
+    ] {
+        for side in [Side::Source, Side::Destination] {
+            let refusal = dir_names(path, side).unwrap_err();
+            assert!(refusal.message.contains(why), "{path:?}: {refusal:?}");
+            assert_eq!(
+                refusal.failure_kind,
+                Some(guesthouse_guest_exec::CpFailureKind::PolicyDenied),
+                "{path:?} ({side:?}): {refusal:?}"
+            );
+        }
+    }
+    assert!(dir_names(&format!("C:{}", r"\x".repeat(MOST_PATH_BYTES / 2)), Side::Source).is_err());
+}
+
+#[test]
+fn a_result_says_how_many_files_were_copied() {
+    for (outcome, files, bytes) in [
+        (CopyOutcome::one_file(7), 1, 7),
+        (CopyOutcome::one_file(0), 1, 0),
+        (CopyOutcome { files: 3, bytes: 9 }, 3, 9),
+        // As of an empty folder.
+        (CopyOutcome::default(), 0, 0),
+    ] {
+        let whole = CpResultPayload { files, bytes, ..Default::default() };
+        assert_eq!(result_of(Ok(outcome)), Some(whole));
+    }
+}
+
+#[test]
 fn a_result_has_room_for_the_longest_path() {
     let path = format!(r"C:\{}", r"\".repeat(MOST_PATH_BYTES - 3));
     let result = result_of(Err(Refusal::link("a folder of the path", &path).into())).unwrap();
@@ -170,7 +268,7 @@ fn a_file_that_cant_be_read_to_its_end_is_broken_off() {
     }
     let broken = send_file(&Talk::default(), Failing(0), |_, _| true);
     assert!(matches!(&broken, Err(Failure::Broken(why)) if why.contains("the disk is gone")));
-    let result = result_of(broken).unwrap();
+    let result = result_of(broken.map(CopyOutcome::one_file)).unwrap();
     assert_eq!((result.error, result.files, result.bytes), (Some(ExecError::ConnectionLost), 0, 0));
 }
 

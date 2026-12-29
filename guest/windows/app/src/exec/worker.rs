@@ -8,19 +8,22 @@
 
 use super::child::Child;
 use super::command::is_pipe_name;
-use super::copy::{Failure, Side, Talk, result_of, send_file, take_file};
+use super::copy::{CopyOutcome, Failure, Side, Talk, result_of, send_file, take_file};
+use super::dir_copy::{send_dir, take_dir};
 use super::flow::{End, Flow, Rest};
 use super::frames::{Asked, Frames, STREAM, folder_payload};
 use super::handover::{given_folder, number_of};
 use super::place::{Place, remove_temporary_in_folder};
+use super::place_dir::{DirPlace, open_source};
 use super::wire::Protocol;
 use crate::broker::SYSTEM_SID;
 use crate::helper::windows::pipe::SessionPipe;
 use guesthouse_guest_exec::frame::encode_hello;
 use guesthouse_guest_exec::{
-    CreditPayload, ExecError, ExecOpen, ExecResultPayload, FrameType, Hello, OpenKind, ResultPayload,
-    encode_frame, windows_exit_code,
+    CpPutOpen, CreditPayload, ExecError, ExecOpen, ExecResultPayload, FrameType, Hello, OpenKind,
+    ResultPayload, encode_frame, windows_exit_code,
 };
+use std::os::windows::io::OwnedHandle;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -85,19 +88,28 @@ fn copy(pipe: &Arc<SessionPipe>, mut frames: Frames, asked: &Asked, window: u32)
         |kind, payload: &[u8]| encode_frame(kind, STREAM, payload).is_ok_and(|frame| pipe.write(&frame));
     let home = std::env::var("USERPROFILE").ok();
     let done = match asked {
+        Asked::Open(OpenKind::CpGet(open)) if open.recursive => open_source(&open.path, home.as_deref())
+            .map_err(Failure::from)
+            .and_then(|source| send_dir(&talk, &source, &open.path, say)),
         Asked::Open(OpenKind::CpGet(open)) => Place::find(&open.path, Side::Source, home.as_deref())
             .and_then(|place| place.open())
             .map_err(Failure::from)
-            .and_then(|file| send_file(&talk, file, say)),
+            .and_then(|file| send_file(&talk, file, say))
+            .map(CopyOutcome::one_file),
         Asked::Clear { temporary, folder } => {
             // SAFETY: only the agent is at the other end of the pipe, which is SYSTEM's. It made this handle
             // for this process and says its number once.
             unsafe { given_folder(*folder) }
                 .and_then(|folder| remove_temporary_in_folder(&folder, temporary))
-                .map(|()| 0)
+                .map(|()| CopyOutcome::default())
                 .map_err(Failure::from)
         }
-        Asked::Put { open, temporary } => put(&talk, &open.path, home.as_deref(), temporary, say),
+        Asked::Put { open: CpPutOpen { path, recursive: true, .. }, temporary } => {
+            put_dir(&talk, path, home.as_deref(), temporary, say)
+        }
+        Asked::Put { open, temporary } => {
+            put(&talk, &open.path, home.as_deref(), temporary, say).map(CopyOutcome::one_file)
+        }
         Asked::Open(_) => return None,
     };
     // Everything of the copy is closed by now.
@@ -114,19 +126,36 @@ fn put(
 ) -> Result<u64, Failure> {
     let place = Place::find(path, Side::Destination, home)?;
     place.check()?;
-    // If this process is ended, the agent has another one look for the file in this very folder.
-    if !say(FrameType::Open, &folder_payload(number_of(place.folder()))) {
-        return Err(Failure::Unheard);
-    }
-    talk.wait_for_folder()?;
+    hand_over(talk, place.folder(), &mut say)?;
     let mut file = place.begin(temporary)?;
     take_file(talk, |piece| file.write(piece), say)?;
-    file.finish(|| talk.goes_on().is_ok())?.map_or_else(|| Err(over(talk)), Ok)
+    file.finish(|| talk.goes_on().is_ok())?.map_or_else(|| Err(talk.why_over()), Ok)
 }
 
-/// Why a copy that didn't go on is over.
-fn over(talk: &Talk) -> Failure {
-    talk.goes_on().err().unwrap_or(Failure::Cancelled)
+fn put_dir(
+    talk: &Talk,
+    path: &str,
+    home: Option<&str>,
+    temporary: &str,
+    mut say: impl FnMut(FrameType, &[u8]) -> bool,
+) -> Result<CopyOutcome, Failure> {
+    let place = DirPlace::find(path, home)?;
+    place.check()?;
+    hand_over(talk, place.folder(), &mut say)?;
+    take_dir(talk, place.begin(temporary)?, say)
+}
+
+/// Has the agent take the folder in which something unfinished is about to be made. If this process is ended,
+/// the agent has another one look for that in this very folder.
+fn hand_over(
+    talk: &Talk,
+    folder: &OwnedHandle,
+    say: &mut impl FnMut(FrameType, &[u8]) -> bool,
+) -> Result<(), Failure> {
+    if !say(FrameType::Open, &folder_payload(number_of(folder))) {
+        return Err(Failure::Unheard);
+    }
+    talk.wait_for_folder()
 }
 
 /// Takes what the agent says until it is gone. It never waits for the program, so a CANCEL always gets through.

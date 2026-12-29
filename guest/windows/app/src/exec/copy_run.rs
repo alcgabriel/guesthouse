@@ -31,6 +31,9 @@ use std::time::{Duration, Instant};
 /// How long another worker has to start and to remove the unfinished file. The first look at a file that
 /// somebody has open takes the worker a second.
 const CLEAR_FOR: Duration = Duration::from_secs(5);
+/// The same for an unfinished folder, which can have many files in it. A connection that is over waits ten
+/// seconds for its work, so it is less than that.
+const CLEAR_FOLDER_FOR: Duration = Duration::from_secs(8);
 
 const NOT_STARTED: &str = "the copy's worker can't be started";
 const NOT_TAKEN: &str = "the copy's worker didn't take what came for it";
@@ -67,14 +70,20 @@ pub fn serve(ticket: Ticket, open: OpenKind) {
             (*running, Talked { result, folder: None })
         }
     };
-    let temporary = if let Asked::Put { temporary, .. } = asked { temporary } else { String::new() };
-    settle(ticket, Copy { running, temporary }, talked);
+    let (temporary, clear_for) = match asked {
+        Asked::Put { open, temporary } if open.recursive => (temporary, CLEAR_FOLDER_FOR),
+        Asked::Put { temporary, .. } => (temporary, CLEAR_FOR),
+        _ => (String::new(), CLEAR_FOR),
+    };
+    settle(ticket, Copy { running, temporary, clear_for }, talked);
 }
 
-/// A copy's worker, and the name that it was given for an unfinished file.
+/// A copy's worker, and the name that it was given for an unfinished file or folder.
 struct Copy {
     running: Running,
     temporary: String,
+    /// How long another worker has to remove that.
+    clear_for: Duration,
 }
 
 impl Processes for Copy {
@@ -96,7 +105,7 @@ impl Processes for Copy {
                 last.give(hear_cleared(running, temporary, folder, &connected));
                 wake.raise();
             });
-            let until = Instant::now() + CLEAR_FOR;
+            let until = Instant::now() + self.clear_for;
             let mut said = None;
             while listener.is_ok() {
                 if let Some(last) = last.take() {

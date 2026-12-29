@@ -1,5 +1,5 @@
 //! Running a command in the signed-in user's desktop session for the host, which `guesthouse-vm exec`
-//! asks for, and copying one file in or out for `guesthouse-vm cp`.
+//! asks for, and copying a file or a folder in or out for `guesthouse-vm cp`.
 //!
 //! The host asks on the agent's port, where [`door`](crate::agent) turns the connection into one of
 //! frames, wire format v1 of `guesthouse-guest-exec`. Its broker asks on a serial port, in version 2. This
@@ -26,6 +26,8 @@
 //! - [`copy_run`] is the agent's side of one copy, [`copy`] what its worker makes of the path and of what
 //!   the agent says, and [`place`] how that opens the file without following a link. [`handover`] gives the
 //!   agent the file's folder, and [`settle`] is the copy's end, and that nothing is left of it there.
+//! - [`dir_copy`] is what is more to a copy of a whole folder, whose files come one after another in a `tar`
+//!   stream, with [`listing`], what is in a folder, and [`place_dir`], how Windows opens and changes that.
 //! - [`job`] holds a command's processes together, and ends them.
 //!
 //! What an OPEN holds can be a secret, so none of it is ever in a log or on the worker's command line.
@@ -46,6 +48,7 @@ mod control;
 mod copy;
 #[cfg(windows)]
 mod copy_run;
+mod dir_copy;
 mod flow;
 mod frames;
 #[cfg(windows)]
@@ -57,10 +60,13 @@ mod link;
 mod listen;
 #[cfg(all(test, unix))]
 mod listen_broker_tests;
+mod listing;
 #[cfg(windows)]
 mod pipe;
 #[cfg(windows)]
 mod place;
+#[cfg(windows)]
+mod place_dir;
 #[cfg(windows)]
 mod run;
 #[cfg(windows)]

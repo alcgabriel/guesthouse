@@ -1,11 +1,12 @@
 //! What a copy's worker makes of the path and of what the agent says. Nothing here opens a file or a
 //! pipe, so it is tested on any system. What does is in [`place`](super::place) and
-//! [`worker`](super::worker).
+//! [`worker`](super::worker). What is more to the copy of a whole folder is in [`dir_copy`](super::dir_copy).
 
 use super::control::{Arriving, Input, lock};
 use guesthouse_guest_exec::paths::{NameError, validate_file_name};
+use guesthouse_guest_exec::pax::{PaxError, validate_pack_component};
 use guesthouse_guest_exec::{
-    CpResultPayload, CreditPayload, CreditWindow, ExecError, Frame, FrameType, MAX_PAYLOAD_LEN,
+    CpFailureKind, CpResultPayload, CreditPayload, CreditWindow, ExecError, Frame, FrameType, MAX_PAYLOAD_LEN,
 };
 use std::io::{self, ErrorKind, Read};
 use std::sync::{Condvar, Mutex, PoisonError};
@@ -39,16 +40,22 @@ pub struct Refusal {
     pub message: String,
     /// The path as far as the link that wasn't followed, as it was given.
     pub skipped: Vec<String>,
+    pub failure_kind: Option<CpFailureKind>,
 }
 
 impl Refusal {
     pub fn new(message: impl Into<String>) -> Self {
-        Self { message: message.into(), skipped: Vec::new() }
+        Self { message: message.into(), skipped: Vec::new(), failure_kind: None }
+    }
+
+    pub fn with_kind(mut self, kind: CpFailureKind) -> Self {
+        self.failure_kind = Some(kind);
+        self
     }
 
     pub fn link(what: &str, path: &str) -> Self {
         let message = format!("{what} is a link or a junction, and those are not followed");
-        Self { message, skipped: vec![path.to_owned()] }
+        Self { message, skipped: vec![path.to_owned()], failure_kind: None }
     }
 }
 
@@ -97,19 +104,39 @@ impl From<Refusal> for Failure {
     }
 }
 
+/// How much a copy that went well has copied. Folders aren't counted, so an empty one is no files.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CopyOutcome {
+    pub files: u64,
+    pub bytes: u64,
+}
+
+impl CopyOutcome {
+    /// Of a copy of just one file.
+    pub fn one_file(bytes: u64) -> Self {
+        Self { files: 1, bytes }
+    }
+}
+
 /// What the worker tells the agent of how it went, if there is anyone to tell.
-pub fn result_of(done: Result<u64, Failure>) -> Option<CpResultPayload> {
-    let failed = |error, message, skipped| {
-        Some(CpResultPayload { error: Some(error), message: Some(message), skipped, ..Default::default() })
+pub fn result_of(done: Result<CopyOutcome, Failure>) -> Option<CpResultPayload> {
+    let failed = |error, message, skipped, failure_kind| {
+        Some(CpResultPayload {
+            error: Some(error),
+            message: Some(message),
+            skipped,
+            failure_kind,
+            ..Default::default()
+        })
     };
     match done {
-        Ok(bytes) => Some(CpResultPayload { files: 1, bytes, ..Default::default() }),
+        Ok(CopyOutcome { files, bytes }) => Some(CpResultPayload { files, bytes, ..Default::default() }),
         Err(Failure::Unheard) => None,
-        Err(Failure::Cancelled) => failed(ExecError::Cancelled, CANCELLED.to_owned(), Vec::new()),
-        Err(Failure::Refused(Refusal { message, skipped })) => {
-            failed(ExecError::StartFailed, message, skipped)
+        Err(Failure::Cancelled) => failed(ExecError::Cancelled, CANCELLED.to_owned(), Vec::new(), None),
+        Err(Failure::Refused(Refusal { message, skipped, failure_kind })) => {
+            failed(ExecError::StartFailed, message, skipped, failure_kind)
         }
-        Err(Failure::Broken(why)) => failed(ExecError::ConnectionLost, why, Vec::new()),
+        Err(Failure::Broken(why)) => failed(ExecError::ConnectionLost, why, Vec::new(), None),
     }
 }
 
@@ -124,11 +151,12 @@ pub struct Names<'a> {
     pub names: Vec<(&'a str, usize)>,
 }
 
-/// Takes a path apart that is to be of a file. Both kinds of slash part names.
-///
-/// Every name has to be a plain one, so that it is a file's or a folder's and the one it says: none with
-/// a colon, which is another stream of a file, no device's, and none that Windows would shorten.
-pub fn names(path: &str, side: Side) -> Result<Names<'_>, Refusal> {
+/// Names with how far into the path each ends, as they are written, so there can be empty ones and dots.
+type Parts<'a> = Vec<(&'a str, usize)>;
+
+/// Parts a path at slashes of both kinds, below the drive that it may start with. `bare_drive` is what is
+/// said of a drive alone.
+fn parts(path: &str, bare_drive: Refusal) -> Result<(Option<char>, Parts<'_>), Refusal> {
     const SLASHES: [char; 2] = ['/', '\\'];
     if path.is_empty() {
         return Err(Refusal::new("the path is empty"));
@@ -143,10 +171,8 @@ pub fn names(path: &str, side: Side) -> Result<Names<'_>, Refusal> {
     let rest = &path[start..];
     let starts_with_slash = rest.starts_with(SLASHES);
     match drive {
-        Some(_) if rest.is_empty() => return Err(side.is_folder()),
-        Some(_) if !starts_with_slash => {
-            return Err(Refusal::new("the path has a drive and no slash after it, as in C:\\file"));
-        }
+        Some(_) if rest.is_empty() => return Err(bare_drive),
+        Some(_) if !starts_with_slash => return Err(no_slash_after_drive()),
         None if starts_with_slash => {
             return Err(Refusal::new("the path starts with a slash and has no drive, as in C:\\file"));
         }
@@ -158,16 +184,55 @@ pub fn names(path: &str, side: Side) -> Result<Names<'_>, Refusal> {
         end = at + 1;
         (name, at)
     });
-    let parts: Vec<_> = parts.collect();
-    if parts.last().is_none_or(|(name, _)| matches!(*name, "" | "." | "..")) {
-        return Err(side.is_folder());
-    }
+    Ok((drive, parts.collect()))
+}
+
+fn no_slash_after_drive() -> Refusal {
+    Refusal::new("the path has a drive and no slash after it, as in C:\\file")
+}
+
+/// Leaves out what names nothing. Every name that is left has to be a plain one, so that it is a file's or
+/// a folder's and the one it says: none with a colon, which is another stream of a file, no device's, and
+/// none that Windows would shorten.
+fn plain_names(parts: Parts<'_>) -> Result<Parts<'_>, Refusal> {
     let names: Vec<_> = parts.into_iter().filter(|(name, _)| !matches!(*name, "" | ".")).collect();
     for (name, _) in &names {
         validate_file_name(name).map_err(|error| match error {
             NameError::Dots => Refusal::new("the path has a .. in it, which is not followed"),
             error => Refusal::new(format!("the path can't be used: {error}")),
         })?;
+    }
+    Ok(names)
+}
+
+/// Takes a path apart that is to be of a file. Both kinds of slash part names.
+pub fn names(path: &str, side: Side) -> Result<Names<'_>, Refusal> {
+    let (drive, parts) = parts(path, side.is_folder())?;
+    if parts.last().is_none_or(|(name, _)| matches!(*name, "" | "." | "..")) {
+        return Err(side.is_folder());
+    }
+    Ok(Names { drive, names: plain_names(parts)? })
+}
+
+/// Takes a path apart that is to be of a folder, so it may end with a slash. Its names keep to the same
+/// rules as those in the folder.
+///
+/// A source can be the root of a drive or the user's folder, which have no name here. A destination can't,
+/// as it isn't to be there yet.
+pub fn dir_names(path: &str, side: Side) -> Result<Names<'_>, Refusal> {
+    let (drive, parts) = parts(path, no_slash_after_drive())?;
+    let names = plain_names(parts).map_err(|refusal| refusal.with_kind(CpFailureKind::PolicyDenied))?;
+    for (name, _) in &names {
+        validate_pack_component(name, true).map_err(|error| {
+            let refusal = match error {
+                PaxError::UnsafePath(why) => Refusal::new(format!("the path can't be used: {why}")),
+                error => Refusal::new(format!("the path can't be used: {error}")),
+            };
+            refusal.with_kind(CpFailureKind::PolicyDenied)
+        })?;
+    }
+    if side == Side::Destination && names.is_empty() {
+        return Err(Refusal::new("the destination needs a name of its own, as in C:\\folder"));
     }
     Ok(Names { drive, names })
 }
@@ -252,6 +317,11 @@ impl Talk {
         lock(&self.state).over()
     }
 
+    /// Why a copy that didn't go on is over.
+    pub fn why_over(&self) -> Failure {
+        self.goes_on().err().unwrap_or(Failure::Cancelled)
+    }
+
     /// Waits until the agent has the folder that it was given. No file may be made there before that, nor
     /// after an error.
     pub fn wait_for_folder(&self) -> Result<(), Failure> {
@@ -266,7 +336,7 @@ impl Talk {
     }
 
     /// Takes as much of the credit as there is, up to `most`, and waits for some if there is none.
-    fn take_credit(&self, most: usize) -> Result<usize, Failure> {
+    pub fn take_credit(&self, most: usize) -> Result<usize, Failure> {
         let mut state = lock(&self.state);
         loop {
             state.over()?;
