@@ -239,10 +239,12 @@ misses_nothing() {
     # shellcheck disable=SC2086 # Each is a folder of its own.
     owners=$newline$(stat -c '%u %n' $folders 2>/dev/null)$newline || :
     for one in $refused; do
-        # One that has ended and is only there for its parent to see. Some kernels refuse it, others say
-        # that it has no environment.
+        # One without memory, whose size is the 21st word after its name: it has ended and is only there for
+        # its parent to see, or is just about to. Some kernels refuse it, others say that it has no environment.
         state=$(cat "/proc/$one/stat" 2>/dev/null) || state=
-        case ${state##*) } in Z* | X*) continue ;; esac
+        # shellcheck disable=SC2086 # Each word is one of its own.
+        set -- ${state##*) }
+        [ "${21:-unknown}" != 0 ] || continue
         [ -d "/proc/$one" ] || continue
         [ "$account" -ne 0 ] || return 1
         case $owners in
