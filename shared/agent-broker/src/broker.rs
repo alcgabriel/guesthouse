@@ -1,30 +1,77 @@
+use crate::client::{handle_client, refuse};
+use crate::from_guest::{GuestFrames, GuestHellos, GuestRuns, drop_old_words};
 use crate::mailbox::ClientSink;
+use crate::patient::Patient;
 use crate::scheduler::RoundRobinQueue;
 use guesthouse_agent_proto::{
-    CLIENT_STREAM_ID, DEFAULT_INITIAL_WINDOW, DEFAULT_MAX_STREAMS, ExecError, ExecResult, Frame, FrameType,
-    Hello, MAX_PAYLOAD, PROTOCOL_VERSION, STREAM_CONTROL, read_frame, write_frame,
+    CLIENT_STREAM_ID, DEFAULT_INITIAL_WINDOW, DEFAULT_MAX_STREAMS, ExecError, ExecResult,
+    FEATURE_EXEC_DESKTOP, FEATURE_EXEC_UNPRIVILEGED, Frame, FrameType, Hello, MAX_PAYLOAD, OpenRequest,
+    PROTOCOL_VERSION, STREAM_CONTROL, WireError, read_frame, write_frame,
 };
+use guesthouse_guest_exec::v2::NO_SESSION;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, ErrorKind, Read, Write};
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::io::{self, Cursor, ErrorKind, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// How long it takes to find out that a client is gone, or wants the end, whose frames have to wait.
+const LOOK_FOR_CLIENT: Duration = Duration::from_millis(100);
+/// A guest's agent ends all that is left of the last session before it answers, for which it takes up to ten
+/// seconds.
+const HELLO_WAIT: Duration = Duration::from_secs(15);
+/// How long an answer without a session's number waits for one with it. By then an agent of today that is there has
+/// answered, or has asked for another HELLO as the one before it got this one.
+const NUMBERED_WITHIN: Duration = Duration::from_secs(1);
+/// How often HELLO is said to a guest that asks for one again. Its agent asks twice at once, and in [`HELLO_WAIT`]
+/// that can be some sixty times.
+const MOST_HELLOS: u32 = 100;
+/// A guest that runs has a frame whole before it begins with it, and the host takes that as fast as it comes. So
+/// this is only for a guest with a lot to do.
+const FRAME_WAIT: Duration = Duration::from_secs(5);
+/// A client sends its OPEN right after it connected.
+const OPEN_WAIT: Duration = Duration::from_secs(10);
+/// Beside those with a stream there are the ones before their OPEN, and those that still read what is left of
+/// a stream that is over. Each takes two threads and two files at most.
+const MOST_CLIENTS: usize = 4 * DEFAULT_MAX_STREAMS as usize;
+/// How long the last of what a guest said may take to be read, which is here already: by the broker, and once the
+/// session is over by the clients, however little each of them reads.
+const LAST_WORDS: Duration = Duration::from_secs(1);
+/// How much of a silence of the guest's counts as time that it had for a cancelled stream, as a part of all that
+/// it has. That much may be too much each time that the VM is paused, and its agent stops a second earlier.
+const SILENCE_THAT_COUNTS: u32 = 20;
 const OWNER_ONLY_SOCKET_MODE: u32 = 0o600;
+/// What the broker knows of. A session has those of them that its guest names too.
+const FEATURES: [&str; 5] = ["exec", "cp_in", "cp_out", FEATURE_EXEC_UNPRIVILEGED, FEATURE_EXEC_DESKTOP];
+/// Those that a guest has to promise, as one that doesn't know them leaves their field of an OPEN unread.
+const PROMISES: [&str; 2] = [FEATURE_EXEC_UNPRIVILEGED, FEATURE_EXEC_DESKTOP];
 
 #[derive(Debug, Clone)]
 pub struct BrokerConfig {
     pub socket_path: PathBuf,
     pub max_streams: u32,
     pub initial_window: u32,
+    /// How long there may be frames of a stream after its CANCEL went out, in the [`GuestTime`].
     pub tombstone_ttl: Duration,
+    /// How long the guest has for the answer to the HELLO.
+    pub hello_wait: Duration,
+    /// How long the guest has for all of a frame that it began, as far as it runs meanwhile. Whoever gave up
+    /// in the middle of one won't go on with it, and all that comes would count as the rest of it.
+    pub frame_wait: Duration,
+    pub guest_runs: GuestRuns,
+    /// How long a client has for its OPEN, all of it.
+    pub open_wait: Duration,
+    /// The most connections to clients at once, whatever they are at.
+    pub most_clients: usize,
 }
 
 impl BrokerConfig {
@@ -34,6 +81,11 @@ impl BrokerConfig {
             max_streams: DEFAULT_MAX_STREAMS,
             initial_window: DEFAULT_INITIAL_WINDOW,
             tombstone_ttl: Duration::from_secs(5),
+            hello_wait: HELLO_WAIT,
+            frame_wait: FRAME_WAIT,
+            guest_runs: GuestRuns::default(),
+            open_wait: OPEN_WAIT,
+            most_clients: MOST_CLIENTS,
         }
     }
 }
@@ -43,12 +95,33 @@ struct Upstream {
     closed: bool,
 }
 
+/// The time that the guest had, as far as what it says shows that. A silence can be a pause of the VM of any
+/// length, or this PC's sleep, so next to nothing of it counts. With a guest that says little this goes far too
+/// slowly, which only has the broker know of some numbers for longer.
+#[derive(Default)]
+struct GuestTime {
+    passed: Duration,
+    heard: Option<Instant>,
+}
+
+impl GuestTime {
+    /// The guest said something now.
+    fn hear(&mut self, now: Instant, most: Duration) {
+        let since =
+            self.heard.replace(now).map_or(Duration::ZERO, |heard| now.saturating_duration_since(heard));
+        self.passed += since.min(most);
+    }
+}
+
+/// Whoever needs both locks takes this one before the one of [`Upstream`].
 struct BrokerState {
     next_stream_id: u32,
     active: HashMap<u32, Arc<ClientSink>>,
-    tombstones: HashMap<u32, Instant>,
+    /// The streams that were cancelled, and since when the guest can know that, in its own time. `None` is that
+    /// the CANCEL is still here, as with a guest that doesn't read.
+    tombstones: HashMap<u32, Option<Duration>>,
+    guest_time: GuestTime,
     max_streams: u32,
-    initial_window: u32,
     tombstone_ttl: Duration,
     failed: bool,
 }
@@ -70,34 +143,128 @@ impl BrokerState {
         }
     }
 
-    fn prune_tombstones(&mut self, now: Instant) {
+    /// The guest said something, and forgets the streams that it had enough time for.
+    fn hear(&mut self, now: Instant) {
         let ttl = self.tombstone_ttl;
-        self.tombstones.retain(|_, cancelled_at| now.saturating_duration_since(*cancelled_at) < ttl);
+        self.guest_time.hear(now, ttl / SILENCE_THAT_COUNTS);
+        let now = self.guest_time.passed;
+        self.tombstones.retain(|_, told_at| told_at.is_none_or(|at| now.saturating_sub(at) < ttl));
     }
 }
 
-struct Shared {
+pub(crate) struct Shared {
+    listener: UnixListener,
     state: Mutex<BrokerState>,
     upstream: Mutex<Upstream>,
     upstream_wake: Condvar,
-    stop: AtomicBool,
+    /// A stream has more room than before, or none any more.
+    room: Condvar,
+    /// Since when the session is over.
+    over: OnceLock<Instant>,
     alive: AtomicBool,
+    clients: AtomicUsize,
+    pub(crate) most_clients: usize,
+    pub(crate) open_wait: Duration,
+    /// What the guest of this session and the broker agreed on. Another session has a broker of its own.
+    pub(crate) agreed: Hello,
+}
+
+/// A client's place among the most there may be, for as long as anything here is still busy with it.
+pub(crate) struct Place(Arc<Shared>);
+
+impl Place {
+    /// `None` if all are taken. Only the thread that accepts clients gives them out.
+    pub(crate) fn take(shared: &Arc<Shared>) -> Option<Self> {
+        if shared.clients.load(Ordering::SeqCst) >= shared.most_clients {
+            return None;
+        }
+        shared.clients.fetch_add(1, Ordering::SeqCst);
+        Some(Self(Arc::clone(shared)))
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.clients.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Shared {
-    fn enqueue_upstream(&self, frame: Frame) {
-        let mut guard = self.upstream.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.closed {
-            guard.queue.push(frame);
-            self.upstream_wake.notify_one();
-        }
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.over.get().is_some()
     }
 
-    fn open_upstream_stream(&self, stream_id: u32) {
-        let mut guard = self.upstream.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.closed {
-            guard.queue.open_stream(stream_id);
+    /// Whether a client may still take its time to read what is left for it.
+    pub(crate) fn may_read_on(&self) -> bool {
+        self.over.get().is_none_or(|over| over.elapsed() < LAST_WORDS)
+    }
+
+    /// Passes a client's frame on to the guest once there is room for it, which only the frames that are ahead
+    /// of it make. Says whether that came to be: it doesn't if the stream is over or `is_over` says so of
+    /// the client's side, which is asked now and then.
+    pub(crate) fn enqueue_upstream(&self, frame: Frame, mut is_over: impl FnMut() -> bool) -> bool {
+        let mut look_at = Instant::now() + LOOK_FOR_CLIENT;
+        let mut up = self.upstream.lock().unwrap_or_else(|e| e.into_inner());
+        while !up.closed {
+            match up.queue.has_room(frame.stream_id) {
+                None => return false,
+                Some(true) => {
+                    up.queue.push(frame);
+                    self.upstream_wake.notify_one();
+                    return true;
+                }
+                Some(false) => {
+                    let left = look_at.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        // The others don't wait for that.
+                        drop(up);
+                        if is_over() {
+                            return false;
+                        }
+                        look_at = Instant::now() + LOOK_FOR_CLIENT;
+                        up = self.upstream.lock().unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                    // The other streams' frames end this wait as well, however long this one stands still.
+                    up = self.room.wait_timeout(up, left).unwrap_or_else(|e| e.into_inner()).0;
+                }
+            }
         }
+        false
+    }
+
+    /// Whether this session's guest promised what the OPEN needs of it, or what the client is to hear. A guest
+    /// that doesn't know `unprivileged` would run the command with whatever rights there are, and one that
+    /// doesn't know `desktop` without the desktop.
+    fn check_promises(&self, open: &Frame) -> Result<(), ExecResult> {
+        let promises = |name| self.agreed.features.iter().any(|feature| feature == name);
+        // One that can't be read is for the guest to refuse.
+        let Ok(OpenRequest::Exec { unprivileged, desktop, .. }) = open.decode_json() else { return Ok(()) };
+        if unprivileged && !promises(FEATURE_EXEC_UNPRIVILEGED) {
+            return Err(ExecResult::permission_denied());
+        }
+        if desktop && !promises(FEATURE_EXEC_DESKTOP) {
+            return Err(ExecResult::knows_no_desktop());
+        }
+        Ok(())
+    }
+
+    /// Gives a client its stream and passes its OPEN on. That is one step, so the guest sees the numbers in
+    /// their order. Otherwise nothing was started, and this is what the client is to hear.
+    pub(crate) fn open_stream(&self, open: Frame) -> Result<(u32, Arc<ClientSink>), ExecResult> {
+        self.check_promises(&open)?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.failed {
+            return Err(ExecResult::failed(ExecError::AgentUnreachable, 0));
+        }
+        let stream_id = st.allocate_stream_id().ok_or_else(ExecResult::busy)?;
+        let sink = ClientSink::new();
+        st.active.insert(stream_id, Arc::clone(&sink));
+        let mut up = self.upstream.lock().unwrap_or_else(|e| e.into_inner());
+        up.queue.open_stream(stream_id);
+        up.queue.push(open.with_stream_id(stream_id));
+        self.upstream_wake.notify_one();
+        Ok((stream_id, sink))
     }
 
     fn add_upstream_credit(&self, stream_id: u32, bytes: u32) {
@@ -108,65 +275,96 @@ impl Shared {
         }
     }
 
-    fn cancel_stream(&self, stream_id: u32) {
-        let removed_sink = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.prune_tombstones(Instant::now());
-            let sink = st.active.remove(&stream_id);
-            if sink.is_some() {
-                st.tombstones.insert(stream_id, Instant::now());
-            }
-            sink
-        };
-        if let Some(sink) = removed_sink {
-            sink.close();
-            let mut up = self.upstream.lock().unwrap_or_else(|e| e.into_inner());
-            up.queue.remove_stream(stream_id);
-            if !up.closed {
-                up.queue.push(Frame::cancel(stream_id));
-                self.upstream_wake.notify_one();
-            }
-        }
-    }
-
-    fn finish_stream(&self, stream_id: u32) {
-        let sink = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.active.remove(&stream_id)
-        };
-        if let Some(sink) = sink {
-            sink.close();
-        }
+    /// Whether the guest had credit for a frame, or `None` if the stream is over.
+    fn receive(&self, frame: &Frame) -> Option<bool> {
         let mut up = self.upstream.lock().unwrap_or_else(|e| e.into_inner());
-        up.queue.remove_stream(stream_id);
+        up.queue.receive(frame.stream_id, frame.consumes_window().unwrap_or(0))
     }
 
+    /// Tells the guest that a client has read so much of its stream.
+    pub(crate) fn grant(&self, stream_id: u32, bytes: u32) {
+        let mut guard = self.upstream.lock().unwrap_or_else(|e| e.into_inner());
+        guard.queue.grant(stream_id, bytes);
+        self.upstream_wake.notify_one();
+    }
+
+    /// Ends a stream whose client is gone. The guest only hears of it if it knows the stream.
+    pub(crate) fn cancel_stream(&self, stream_id: u32) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(sink) = st.active.remove(&stream_id) else { return };
+        let mut up = self.upstream.lock().unwrap_or_else(|e| e.into_inner());
+        if up.queue.cancel_stream(stream_id) {
+            st.tombstones.insert(stream_id, None);
+            self.upstream_wake.notify_one();
+        }
+        drop((up, st));
+        self.room.notify_all();
+        sink.close();
+    }
+
+    /// Ends a stream with its RESULT. Its place is free before the client reads that, as the next one may come
+    /// right after.
+    fn finish_stream(&self, stream_id: u32, result: Frame) {
+        let sink = self.state.lock().unwrap_or_else(|e| e.into_inner()).active.remove(&stream_id);
+        self.upstream.lock().unwrap_or_else(|e| e.into_inner()).queue.remove_stream(stream_id);
+        self.room.notify_all();
+        if let Some(sink) = sink {
+            sink.push(&result.with_stream_id(CLIENT_STREAM_ID));
+            sink.close();
+        }
+    }
+
+    /// Nothing gets to the guest any more, but what it said before it left may still be to be read, even the
+    /// RESULT of all that runs. Whoever reads that comes to its end and then ends the rest.
+    fn hear_guest_out(&self) {
+        let up = self.upstream.lock().unwrap_or_else(|e| e.into_inner());
+        let waited = self.upstream_wake.wait_timeout_while(up, LAST_WORDS, |up| !up.closed);
+        let is_over = waited.unwrap_or_else(|e| e.into_inner()).0.closed;
+        if !is_over {
+            self.fail_all();
+        }
+    }
+
+    /// The connection to the guest is over, and what waits for it is thrown away. Every client hears whether
+    /// something of its request may have been started, which holds as no frame is taken out after this.
     fn fail_all(&self) {
         self.alive.store(false, Ordering::SeqCst);
-        self.stop.store(true, Ordering::SeqCst);
-        let sinks: Vec<(u32, Arc<ClientSink>)> = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.failed = true;
-            st.tombstones.clear();
-            st.active.drain().collect()
-        };
-        let err_res = ExecResult::failed(ExecError::AgentUnreachable, 0);
-        for (_, sink) in sinks {
-            if let Ok(frame) = Frame::json(FrameType::Result, CLIENT_STREAM_ID, &err_res) {
-                let _ = sink.push(frame, MAX_PAYLOAD * 2);
+        // Before anybody hears of the end: whoever asks again right then is turned away at the door, and not left
+        // to wonder what became of its command.
+        let _ = rustix::net::shutdown(&self.listener, rustix::net::Shutdown::Both);
+        self.over.get_or_init(Instant::now);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.failed = true;
+        st.tombstones.clear();
+        let mut up = self.upstream.lock().unwrap_or_else(|e| e.into_inner());
+        up.closed = true;
+        for (stream_id, sink) in st.active.drain() {
+            // Whether the guest did something with an OPEN that went out is for nobody to know now.
+            let result = if up.queue.is_known(stream_id) {
+                ExecResult::connection_lost()
+            } else {
+                ExecResult::failed(ExecError::AgentUnreachable, 0)
+            };
+            if let Ok(frame) = Frame::json(FrameType::Result, CLIENT_STREAM_ID, &result) {
+                sink.push(&frame);
             }
             sink.close();
         }
-        let mut up = self.upstream.lock().unwrap_or_else(|e| e.into_inner());
-        up.closed = true;
+        up.queue.clear();
         self.upstream_wake.notify_all();
+        self.room.notify_all();
     }
 }
+
+/// Waits for the guest's next frame. An error is the end of the session.
+type NextFrame = Box<dyn FnMut() -> Result<Frame, WireError> + Send>;
 
 pub struct Broker;
 
 pub struct BrokerHandle {
     socket_path: PathBuf,
+    /// Which file the socket is, as another broker may have put its own in that place since.
+    socket_file: (u64, u64),
     shared: Arc<Shared>,
     guest_shutdown: Option<Box<dyn FnOnce() + Send>>,
     threads: Vec<JoinHandle<()>>,
@@ -181,6 +379,8 @@ impl BrokerHandle {
         self.shared.alive.load(Ordering::SeqCst)
     }
 
+    /// Ends the session. A client that still has something to read has [`LAST_WORDS`] for that, which nobody waits
+    /// for here.
     pub fn shutdown(mut self) {
         self.stop_inner();
     }
@@ -193,7 +393,9 @@ impl BrokerHandle {
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
-        let _ = fs::remove_file(&self.socket_path);
+        if file_at(&self.socket_path).is_ok_and(|file| file == self.socket_file) {
+            let _ = fs::remove_file(&self.socket_path);
+        }
     }
 }
 
@@ -207,34 +409,51 @@ impl Drop for BrokerHandle {
 
 impl Broker {
     pub fn start_unix(config: BrokerConfig, guest_conn: UnixStream) -> io::Result<BrokerHandle> {
-        let reader = guest_conn.try_clone()?;
-        let writer = guest_conn.try_clone()?;
-        let shutdown_conn = guest_conn;
-        Self::start_with_shutdown(
-            config,
-            Box::new(reader),
-            Box::new(writer),
-            Some(Box::new(move || {
-                let _ = shutdown_conn.shutdown(Shutdown::Both);
-            })),
-        )
+        Self::start_unix_unless(config, guest_conn, &AtomicBool::new(false))
     }
 
-    pub fn start(
+    /// Starts with a guest that answers the HELLO in time. Otherwise the guest may never have got it: it may
+    /// have no agent, or one that closed the port with the HELLO in it. Only a new connection and another
+    /// HELLO go on from there. An error too once `stop` is set.
+    pub fn start_unix_unless(
         config: BrokerConfig,
-        guest_reader: Box<dyn Read + Send>,
-        guest_writer: Box<dyn Write + Send>,
+        guest_conn: UnixStream,
+        stop: &AtomicBool,
     ) -> io::Result<BrokerHandle> {
-        Self::start_with_shutdown(config, guest_reader, guest_writer, None)
+        let (from_guest, mut writer) = (guest_conn.try_clone()?, guest_conn.try_clone()?);
+        let until = Cell::new(Instant::now() + config.hello_wait);
+        let is_wanted = || Instant::now() < until.get() && !stop.load(Ordering::SeqCst);
+        drop_old_words(&guest_conn, is_wanted)?;
+        let guest = Patient::new(&guest_conn, is_wanted)?;
+        let (agreed, begun) = handshake(&config, guest, &mut writer, Some(&until))?;
+        if stop.load(Ordering::SeqCst) {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        let mut frames = GuestFrames::new(begun, from_guest, config.frame_wait, config.guest_runs.clone());
+        let close = move || {
+            let _ = guest_conn.shutdown(Shutdown::Both);
+        };
+        Self::serve(config, agreed, Box::new(move || frames.next()), Box::new(writer), Some(Box::new(close)))
     }
 
-    fn start_with_shutdown(
+    /// The same for a guest behind anything else, which has as long as it likes for each frame.
+    pub fn start(
         config: BrokerConfig,
         mut guest_reader: Box<dyn Read + Send>,
         mut guest_writer: Box<dyn Write + Send>,
+    ) -> io::Result<BrokerHandle> {
+        let (agreed, begun) = handshake(&config, &mut guest_reader, &mut guest_writer, None)?;
+        let mut guest_reader = Cursor::new(begun).chain(guest_reader);
+        Self::serve(config, agreed, Box::new(move || read_frame(&mut guest_reader)), guest_writer, None)
+    }
+
+    fn serve(
+        config: BrokerConfig,
+        agreed: Hello,
+        next_frame: NextFrame,
+        guest_writer: Box<dyn Write + Send>,
         guest_shutdown: Option<Box<dyn FnOnce() + Send>>,
     ) -> io::Result<BrokerHandle> {
-        let (max_streams, initial_window) = handshake(&config, &mut guest_reader, &mut guest_writer)?;
         match fs::remove_file(&config.socket_path) {
             Err(err) if err.kind() != ErrorKind::NotFound => return Err(err),
             _ => {}
@@ -247,32 +466,43 @@ impl Broker {
         let listener = UnixListener::bind(&config.socket_path)?;
         fs::set_permissions(&config.socket_path, fs::Permissions::from_mode(OWNER_ONLY_SOCKET_MODE))?;
         listener.set_nonblocking(true)?;
+        let socket_file = file_at(&config.socket_path)?;
 
         let shared = Arc::new(Shared {
+            listener,
             state: Mutex::new(BrokerState {
                 next_stream_id: 1,
                 active: HashMap::new(),
                 tombstones: HashMap::new(),
-                max_streams,
-                initial_window,
+                guest_time: GuestTime::default(),
+                max_streams: agreed.max_streams,
                 tombstone_ttl: config.tombstone_ttl,
                 failed: false,
             }),
-            upstream: Mutex::new(Upstream { queue: RoundRobinQueue::new(initial_window), closed: false }),
+            upstream: Mutex::new(Upstream {
+                queue: RoundRobinQueue::new(agreed.initial_window),
+                closed: false,
+            }),
             upstream_wake: Condvar::new(),
-            stop: AtomicBool::new(false),
+            room: Condvar::new(),
+            over: OnceLock::new(),
             alive: AtomicBool::new(true),
+            clients: AtomicUsize::new(0),
+            most_clients: config.most_clients,
+            open_wait: config.open_wait,
+            agreed,
         });
 
         let up_shared = Arc::clone(&shared);
         let up_thread = thread::spawn(move || upstream_loop(up_shared, guest_writer));
         let guest_shared = Arc::clone(&shared);
-        let guest_thread = thread::spawn(move || guest_read_loop(guest_shared, guest_reader));
+        let guest_thread = thread::spawn(move || guest_read_loop(guest_shared, next_frame));
         let accept_shared = Arc::clone(&shared);
-        let accept_thread = thread::spawn(move || accept_loop(accept_shared, listener));
+        let accept_thread = thread::spawn(move || accept_loop(accept_shared));
 
         Ok(BrokerHandle {
             socket_path: config.socket_path,
+            socket_file,
             shared,
             guest_shutdown,
             threads: vec![accept_thread, up_thread, guest_thread],
@@ -280,36 +510,95 @@ impl Broker {
     }
 }
 
+/// The device and the number of what is at `path` itself, whatever a link there leads to.
+fn file_at(path: &Path) -> io::Result<(u64, u64)> {
+    fs::symlink_metadata(path).map(|about| (about.dev(), about.ino()))
+}
+
+/// Comes to a session with the guest, by the rule of [`start`](guesthouse_guest_exec::start). Gives what both ends
+/// agreed on, and what was read beyond that.
+///
+/// `until` is when the guest's reads end, which is moved closer once there is an answer without a number. Without
+/// it they never end, and such an answer counts at once.
 fn handshake(
     config: &BrokerConfig,
-    reader: &mut Box<dyn Read + Send>,
-    writer: &mut Box<dyn Write + Send>,
-) -> io::Result<(u32, u32)> {
-    let host_hello = Hello {
-        version: PROTOCOL_VERSION,
-        features: vec!["exec".into(), "cp_in".into(), "cp_out".into()],
-        max_streams: config.max_streams,
-        initial_window: config.initial_window,
-    };
-    let hello_frame = Frame::json(FrameType::Hello, STREAM_CONTROL, &host_hello)
-        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
-    write_frame(writer, &hello_frame).map_err(|e| io::Error::new(ErrorKind::BrokenPipe, e.to_string()))?;
+    guest: impl Read,
+    writer: &mut impl Write,
+    until: Option<&Cell<Instant>>,
+) -> io::Result<(Hello, Vec<u8>)> {
+    let last = until.map(Cell::get);
+    let mut answers = GuestHellos::new(guest);
+    for _ in 0..MOST_HELLOS {
+        let session = new_session();
+        let own = Hello {
+            version: PROTOCOL_VERSION,
+            features: FEATURES.map(str::to_owned).into(),
+            max_streams: config.max_streams,
+            initial_window: config.initial_window,
+            session: Some(session),
+        };
+        let hello = Frame::json(FrameType::Hello, STREAM_CONTROL, &own)
+            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
+        write_frame(writer, &hello).map_err(|e| io::Error::new(ErrorKind::BrokenPipe, e.to_string()))?;
+        // It may be an agent's that is gone, and the one that is there may still say its own.
+        let mut unnumbered: Option<Hello> = None;
+        loop {
+            let answer = match (answers.next(), &unnumbered) {
+                (Err(error), Some(guest)) if error.kind() == ErrorKind::TimedOut => {
+                    // No guest has anything to say before it is asked, so that is the rest of something.
+                    if answers.said_more() {
+                        return Err(ErrorKind::InvalidData.into());
+                    }
+                    return Ok((agree(own, guest), Vec::new()));
+                }
+                (answer, _) => answer?,
+            };
+            if answer.version != PROTOCOL_VERSION {
+                let why = format!("unsupported guest protocol version {}", answer.version);
+                return Err(io::Error::new(ErrorKind::InvalidData, why));
+            }
+            match answer.session {
+                // It never got that HELLO.
+                Some(NO_SESSION) => break,
+                Some(other) if other != session => {}
+                None if let Some(until) = until => {
+                    if unnumbered.is_none() {
+                        until.set(until.get().min(Instant::now() + NUMBERED_WITHIN));
+                    }
+                    unnumbered = Some(answer);
+                }
+                _ => return Ok((agree(own, &answer), answers.rest())),
+            }
+        }
+        if let Some((until, last)) = until.zip(last) {
+            until.set(last);
+        }
+    }
+    Err(io::Error::new(ErrorKind::InvalidData, "the guest asks for a session and never takes one"))
+}
 
-    let reply = read_frame(reader).map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
-    if reply.frame_type != FrameType::Hello || reply.stream_id != STREAM_CONTROL {
-        return Err(io::Error::new(ErrorKind::InvalidData, "guest did not reply with HELLO on stream 0"));
+/// Any but [`NO_SESSION`]. Every hasher std makes has random keys of its own.
+fn new_session() -> u64 {
+    RandomState::new().build_hasher().finish().max(NO_SESSION + 1)
+}
+
+/// What both ends take: the most streams at once, the window of each, and the features that both know.
+fn agree(own: Hello, guest: &Hello) -> Hello {
+    let mut features = own.features;
+    // In the broker's own words, so nothing that a guest makes up goes on to a client.
+    features.retain(|feature| {
+        // Without the number it may be the answer of an agent that is gone, and none that keeps to this leaves
+        // the number out.
+        let can_be_its = guest.session.is_some() || !PROMISES.contains(&feature.as_str());
+        can_be_its && guest.features.contains(feature)
+    });
+    Hello {
+        version: PROTOCOL_VERSION,
+        features,
+        max_streams: own.max_streams.min(guest.max_streams).max(1),
+        initial_window: own.initial_window.min(guest.initial_window).max(MAX_PAYLOAD as u32),
+        session: None,
     }
-    let guest_hello: Hello =
-        reply.decode_json().map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
-    if guest_hello.version != PROTOCOL_VERSION {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            format!("unsupported guest protocol version {}", guest_hello.version),
-        ));
-    }
-    let max_streams = config.max_streams.min(guest_hello.max_streams).max(1);
-    let initial_window = config.initial_window.min(guest_hello.initial_window).max(MAX_PAYLOAD as u32);
-    Ok((max_streams, initial_window))
 }
 
 fn upstream_loop(shared: Arc<Shared>, mut writer: Box<dyn Write + Send>) {
@@ -317,30 +606,35 @@ fn upstream_loop(shared: Arc<Shared>, mut writer: Box<dyn Write + Send>) {
         let frame = {
             let mut guard = shared.upstream.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(frame) = guard.queue.pop_next() {
-                    break Some(frame);
-                }
-                if guard.closed || shared.stop.load(Ordering::SeqCst) {
+                // First of all: whoever waits for one of these frames has heard by now that it never went out.
+                if guard.closed {
                     break None;
+                }
+                if let Some(frame) = guard.queue.pop_next() {
+                    shared.room.notify_all();
+                    break Some(frame);
                 }
                 guard = shared.upstream_wake.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
         };
         let Some(frame) = frame else { break };
         if write_frame(&mut writer, &frame).is_err() {
-            shared.fail_all();
+            shared.hear_guest_out();
             break;
+        }
+        if frame.frame_type == FrameType::Cancel {
+            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = st.guest_time.passed;
+            if let Some(told_at) = st.tombstones.get_mut(&frame.stream_id) {
+                *told_at = Some(now);
+            }
         }
     }
 }
 
-fn guest_read_loop(shared: Arc<Shared>, mut reader: Box<dyn Read + Send>) {
-    let max_client_bytes = {
-        let st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        (st.initial_window as usize).saturating_add(MAX_PAYLOAD * 2)
-    };
-    while !shared.stop.load(Ordering::SeqCst) {
-        let Ok(frame) = read_frame(&mut reader) else {
+fn guest_read_loop(shared: Arc<Shared>, mut next_frame: NextFrame) {
+    while !shared.is_stopping() {
+        let Ok(frame) = next_frame() else {
             shared.fail_all();
             break;
         };
@@ -356,7 +650,7 @@ fn guest_read_loop(shared: Arc<Shared>, mut reader: Box<dyn Read + Send>) {
         }
         let route = {
             let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.prune_tombstones(Instant::now());
+            st.hear(Instant::now());
             if let Some(sink) = st.active.get(&sid) {
                 Route::Active(Arc::clone(sink))
             } else if st.tombstones.contains_key(&sid) {
@@ -383,17 +677,17 @@ fn guest_read_loop(shared: Arc<Shared>, mut reader: Box<dyn Read + Send>) {
                     }
                 },
                 FrameType::Stdout | FrameType::Stderr | FrameType::Data => {
-                    if !sink.push(frame.with_stream_id(CLIENT_STREAM_ID), max_client_bytes) {
-                        shared.cancel_stream(sid);
+                    match shared.receive(&frame) {
+                        Some(true) => sink.push(&frame.with_stream_id(CLIENT_STREAM_ID)),
+                        // Its client left a moment ago.
+                        None => {}
+                        Some(false) => {
+                            shared.fail_all();
+                            break;
+                        }
                     }
                 }
-                FrameType::Result => {
-                    let _ = sink.push(
-                        frame.with_stream_id(CLIENT_STREAM_ID),
-                        max_client_bytes.saturating_add(MAX_PAYLOAD),
-                    );
-                    shared.finish_stream(sid);
-                }
+                FrameType::Result => shared.finish_stream(sid, frame),
                 FrameType::Hello | FrameType::Open | FrameType::Cancel => {
                     shared.fail_all();
                     break;
@@ -403,78 +697,21 @@ fn guest_read_loop(shared: Arc<Shared>, mut reader: Box<dyn Read + Send>) {
     }
 }
 
-fn accept_loop(shared: Arc<Shared>, listener: UnixListener) {
-    while !shared.stop.load(Ordering::SeqCst) {
-        match listener.accept() {
-            Ok((stream, _)) => handle_client(Arc::clone(&shared), stream),
+fn accept_loop(shared: Arc<Shared>) {
+    while !shared.is_stopping() {
+        match shared.listener.accept() {
+            Ok((stream, _)) => handle_client(&shared, stream),
             Err(err) if err.kind() == ErrorKind::WouldBlock => thread::sleep(ACCEPT_POLL_INTERVAL),
             Err(_) => {
-                if !shared.stop.load(Ordering::SeqCst) {
+                if !shared.is_stopping() {
                     shared.fail_all();
                 }
                 break;
             }
         }
     }
-}
-
-fn handle_client(shared: Arc<Shared>, mut stream: UnixStream) {
-    let _ = stream.set_nonblocking(false);
-    let assigned = {
-        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.failed {
-            None
-        } else {
-            st.allocate_stream_id().map(|sid| {
-                let sink = ClientSink::new();
-                st.active.insert(sid, Arc::clone(&sink));
-                (sid, sink)
-            })
-        }
-    };
-    let Some((guest_sid, sink)) = assigned else {
-        let res = ExecResult::failed(ExecError::AgentUnreachable, 0);
-        if let Ok(frame) = Frame::json(FrameType::Result, CLIENT_STREAM_ID, &res) {
-            let _ = write_frame(&mut stream, &frame);
-        }
-        return;
-    };
-    shared.open_upstream_stream(guest_sid);
-    let Ok(mut writer_stream) = stream.try_clone() else {
-        shared.cancel_stream(guest_sid);
-        return;
-    };
-    let writer_shared = Arc::clone(&shared);
-    thread::spawn(move || {
-        while let Some(frame) = sink.pop_wait() {
-            let credit_back = frame.consumes_window();
-            if write_frame(&mut writer_stream, &frame).is_err() {
-                writer_shared.cancel_stream(guest_sid);
-                return;
-            }
-            if let Some(bytes) = credit_back {
-                writer_shared.enqueue_upstream(Frame::credit(guest_sid, bytes));
-            }
-        }
-    });
-    let reader_shared = Arc::clone(&shared);
-    thread::spawn(move || {
-        while let Ok(frame) = read_frame(&mut stream) {
-            if frame.stream_id != CLIENT_STREAM_ID {
-                break;
-            }
-            match frame.frame_type {
-                FrameType::Open | FrameType::Data => {
-                    reader_shared.enqueue_upstream(frame.with_stream_id(guest_sid));
-                }
-                FrameType::Credit => {}
-                FrameType::Cancel
-                | FrameType::Hello
-                | FrameType::Stdout
-                | FrameType::Stderr
-                | FrameType::Result => break,
-            }
-        }
-        reader_shared.cancel_stream(guest_sid);
-    });
+    // These knocked before the door was shut, and nothing of theirs was read.
+    while let Ok((mut stream, _)) = shared.listener.accept() {
+        refuse(&mut stream, &ExecResult::failed(ExecError::AgentUnreachable, 0));
+    }
 }

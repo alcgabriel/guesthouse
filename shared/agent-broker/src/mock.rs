@@ -69,6 +69,7 @@ pub fn run_mock_guest(
         features: vec!["exec".into(), "cp_in".into(), "cp_out".into()],
         max_streams,
         initial_window,
+        session: host_hello.session,
     };
     write_frame(&mut writer, &Frame::json(FrameType::Hello, STREAM_CONTROL, &reply)?)?;
 
@@ -148,14 +149,7 @@ fn handle_mock_request(shared: Arc<GuestShared>, sid: u32, req: OpenRequest) {
         OpenRequest::Exec { argv, .. } => {
             let line = format!("mock exec: {}\n", argv.join(" "));
             let _ = shared.send_with_credit(&Frame::new(FrameType::Stdout, sid, line.into_bytes()));
-            let res = ExecResult {
-                exit_code: Some(0),
-                error: None,
-                duration_ms: 1,
-                stdout: String::new(),
-                stderr: String::new(),
-                truncated: false,
-            };
+            let res = ExecResult { exit_code: Some(0), duration_ms: 1, ..ExecResult::default() };
             if let Ok(frame) = Frame::json(FrameType::Result, sid, &res) {
                 let _ = shared.send(&frame);
             }

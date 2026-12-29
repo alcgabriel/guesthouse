@@ -2286,6 +2286,8 @@ name = "guesthouse-agent-broker"
 version = "0.26.0"
 dependencies = [
  "guesthouse-agent-proto",
+ "guesthouse-guest-exec",
+ "rustix",
  "serde",
  "serde_json",
 ]
@@ -2671,6 +2673,14 @@ dependencies = [
  "raw-window-handle",
  "windows-sys 0.61.2",
  "winresource",
+]
+
+[[package]]
+name = "guesthouse-guest-exec"
+version = "0.26.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

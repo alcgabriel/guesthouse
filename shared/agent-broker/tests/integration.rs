@@ -45,6 +45,7 @@ fn handshake_fake_guest(guest_end: &mut UnixStream) {
         features: vec!["exec".into()],
         max_streams: 32,
         initial_window: 256 * 1024,
+        session: None,
     };
     write_frame(guest_end, &Frame::json(FrameType::Hello, STREAM_CONTROL, &reply).unwrap()).unwrap();
 }
@@ -55,6 +56,8 @@ fn exec_req(argv: &[&str]) -> OpenRequest {
         cwd: None,
         env: BTreeMap::new(),
         admin: false,
+        unprivileged: false,
+        desktop: false,
         timeout_ms: Some(5000),
     }
 }
@@ -162,10 +165,12 @@ fn slow_reader_does_not_stall_other_stream() {
 fn cancel_tombstone_drops_trailing_frames_without_killing_other_streams() {
     let sock = temp_socket("tombstone");
     let (host_end, mut guest_end) = UnixStream::pair().unwrap();
+    let (open_tx, open_rx) = mpsc::channel();
     let (cancel_tx, cancel_rx) = mpsc::channel();
     let guest_thread = thread::spawn(move || {
         handshake_fake_guest(&mut guest_end);
         let sid_a = read_frame(&mut guest_end).unwrap().stream_id;
+        open_tx.send(()).unwrap();
         let cancel_a = read_frame(&mut guest_end).unwrap();
         assert_eq!(cancel_a.frame_type, FrameType::Cancel);
         assert_eq!(cancel_a.stream_id, sid_a);
@@ -177,14 +182,7 @@ fn cancel_tombstone_drops_trailing_frames_without_killing_other_streams() {
         let sid_b = read_frame(&mut guest_end).unwrap().stream_id;
         assert_ne!(sid_a, sid_b);
         write_frame(&mut guest_end, &Frame::new(FrameType::Stdout, sid_b, b"ok-b".to_vec())).unwrap();
-        let res_b = ExecResult {
-            exit_code: Some(0),
-            error: None,
-            duration_ms: 2,
-            stdout: String::new(),
-            stderr: String::new(),
-            truncated: false,
-        };
+        let res_b = ExecResult { exit_code: Some(0), duration_ms: 2, ..ExecResult::default() };
         write_frame(&mut guest_end, &Frame::json(FrameType::Result, sid_b, &res_b).unwrap()).unwrap();
     });
 
@@ -195,7 +193,8 @@ fn cancel_tombstone_drops_trailing_frames_without_killing_other_streams() {
         &Frame::json(FrameType::Open, CLIENT_STREAM_ID, &exec_req(&["sleep"])).unwrap(),
     )
     .unwrap();
-    thread::sleep(Duration::from_millis(20));
+    // The guest hears nothing of a client that leaves before that.
+    open_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     drop(client_a);
     cancel_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
@@ -226,7 +225,7 @@ fn untrusted_guest_unknown_stream_id_closes_connection() {
     write_frame(&mut client, &Frame::json(FrameType::Open, CLIENT_STREAM_ID, &exec_req(&["run"])).unwrap())
         .unwrap();
     let res: ExecResult = read_frame(&mut client).unwrap().decode_json().unwrap();
-    assert_eq!(res.error, Some(ExecError::AgentUnreachable));
+    assert_eq!(res, ExecResult::connection_lost());
     assert!(!broker.is_alive());
     broker.shutdown();
     guest_thread.join().unwrap();
@@ -251,7 +250,7 @@ fn untrusted_guest_oversize_frame_closes_connection() {
     write_frame(&mut client, &Frame::json(FrameType::Open, CLIENT_STREAM_ID, &exec_req(&["run"])).unwrap())
         .unwrap();
     let res: ExecResult = read_frame(&mut client).unwrap().decode_json().unwrap();
-    assert_eq!(res.error, Some(ExecError::AgentUnreachable));
+    assert_eq!(res, ExecResult::connection_lost());
     assert!(!broker.is_alive());
     broker.shutdown();
     guest_thread.join().unwrap();
