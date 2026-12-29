@@ -63,8 +63,8 @@ pub struct Blocks {
 fn blocks(surface: &StandardSurface) -> Option<Blocks> {
     let pitch = surface.width.checked_mul(PIXEL_BYTES)?.checked_next_multiple_of(PITCH_ALIGN)?;
     let gobs_high = u64::from(surface.height).div_ceil(GOB_HEIGHT);
-    // Match the driver's block height selection: heights up to 512 rows (64 GOBs) use block 3, taller use block 4.
-    let block = (0..SCREEN_BLOCK).find(|&block| (8u64 << block) >= gobs_high).unwrap_or(SCREEN_BLOCK);
+    // Heights up to 512 rows (64 GOBs) use block 3; taller screens use block 4.
+    let block = if gobs_high <= 64 { 3 } else { SCREEN_BLOCK };
     let bytes = surface_bytes(pitch, surface.height, block)?;
     Some(Blocks { pitch, block, bytes })
 }
@@ -186,6 +186,12 @@ mod tests {
     fn the_guest_is_told_what_was_described() {
         let told = allocation::described(&data(LAYOUT, &surface(1, 21)).unwrap()).unwrap();
         assert_eq!((told.width, told.height, told.refresh), (1920, 1080, (0xFFFF_FFFE, 0xFFFF_FFFE)));
+    }
+
+    #[test]
+    fn a_short_screen_uses_block_three() {
+        let short = StandardSurface { height: 60, ..surface(1, 21) };
+        assert_eq!(blocks_of(&short).unwrap().block, 3);
     }
 
     #[test]
