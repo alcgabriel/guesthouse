@@ -230,6 +230,7 @@ impl Pipes {
 pub enum GpuVendor {
     Amd,
     Nvidia,
+    Intel,
 }
 
 impl GpuVendor {
@@ -237,6 +238,7 @@ impl GpuVendor {
         match id {
             0x1002 => Some(Self::Amd),
             0x10DE => Some(Self::Nvidia),
+            0x8086 => Some(Self::Intel),
             _ => None,
         }
     }
@@ -245,6 +247,7 @@ impl GpuVendor {
         match self {
             Self::Amd => "amd",
             Self::Nvidia => "nvidia",
+            Self::Intel => "intel",
         }
     }
 }

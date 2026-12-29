@@ -710,9 +710,12 @@ fn the_pcs_graphics_card_is_off_unless_it_is_asked_for() {
     // The one that has hardly been tried has a note where it's chosen.
     assert!(CLI_USAGE.contains("nvidia (only tried on"));
 
-    for (name, choice) in
-        [("amd", GpuCardChoice::Amd), ("nvidia", GpuCardChoice::Nvidia), ("standin", GpuCardChoice::StandIn)]
-    {
+    for (name, choice) in [
+        ("amd", GpuCardChoice::Amd),
+        ("nvidia", GpuCardChoice::Nvidia),
+        ("intel", GpuCardChoice::Intel),
+        ("standin", GpuCardChoice::StandIn),
+    ] {
         let asked = with(&["--guest", "linux", "--gpu-card", name, "--gpu-hold-submissions", "/held"]);
         if cfg!(windows) {
             let cfg = asked.unwrap();
@@ -724,7 +727,7 @@ fn the_pcs_graphics_card_is_off_unless_it_is_asked_for() {
         }
     }
     let refused: [(&[&str], &str); 7] = [
-        (&["--gpu-card", "intel"], "expected amd, nvidia, or standin"),
+        (&["--gpu-card", "other"], "expected amd, nvidia, intel, or standin"),
         (&["--gpu-card"], "--gpu-card"),
         (&["--gpu-hold-submissions", "/held"], "needs --gpu-card"),
         (&["--gpu-memory-mb", "64"], "needs --gpu-card"),

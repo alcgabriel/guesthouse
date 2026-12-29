@@ -17,10 +17,14 @@ use crate::{Place, Vendor};
 const ROW_STEP: u32 = 256;
 /// The most that Direct3D may write about a surface. It's some hundred bytes.
 pub const MOST_DATA: usize = LONGEST_TEXT;
+/// Maximum byte length of an allocation or resource description returned with `Word::PrimaryData`.
+pub const MOST_PRIMARY_PART: usize = 4096;
 
 /// The longest word, with a reason in it, and the longest text in one.
 const LONGEST: usize = 1024;
 const LONGEST_TEXT: usize = LONGEST - 16;
+/// Maximum encoded length accepted from the pipe (covers `Word::PrimaryData` payloads).
+const MOST_WORD: usize = 8192;
 
 /// Which card the copies are made on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,6 +171,10 @@ pub enum Word {
     /// From a program to the VMM: copy a desktop surface, using GPU present if a viewer is connected
     /// or falling back to CPU staging readback with the exact `part` rectangle otherwise.
     ScreenCopy(Order),
+    /// Ask the copier for the host driver's allocation, resource, and Direct3D runtime data of a shared 2D texture.
+    Primary { number: u64, size: Size },
+    /// Response to [`Word::Primary`].
+    PrimaryData { number: u64, allocation: Vec<u8>, resource: Vec<u8>, runtime: Vec<u8> },
 }
 
 impl Word {
@@ -187,6 +195,8 @@ impl Word {
     const PRESENT_RING: u32 = 15;
     const PRESENTED: u32 = 16;
     const SCREEN_COPY: u32 = 17;
+    const PRIMARY: u32 = 18;
+    const PRIMARY_DATA: u32 = 19;
 
     pub fn encode(&self) -> Vec<u8> {
         match self {
@@ -208,6 +218,7 @@ impl Word {
                 let (screen, at) = match *screen {
                     Screen::Card(Vendor::Amd, at) => (1, at),
                     Screen::Card(Vendor::Nvidia, at) => (2, at),
+                    Screen::Card(Vendor::Intel, at) => (4, at),
                     Screen::Warp => (3, None),
                 };
                 let [bus, device, function] = at.map_or([0; 3], |at| [at.bus, at.device, at.function]);
@@ -240,6 +251,20 @@ impl Word {
             Self::Presented { number, generation, slot, width, height, format, by_card } => {
                 let short = [Self::PRESENTED, *generation, *slot, *width, *height, *format as u32, *by_card];
                 words(&short, &[*number], "")
+            }
+            Self::Primary { number, size } => words(&[Self::PRIMARY, size.0, size.1], &[*number], ""),
+            Self::PrimaryData { number, allocation, resource, runtime } => {
+                let short = [
+                    Self::PRIMARY_DATA,
+                    allocation.len() as u32,
+                    resource.len() as u32,
+                    runtime.len() as u32,
+                ];
+                let mut bytes = words(&short, &[*number], "");
+                bytes.extend_from_slice(allocation);
+                bytes.extend_from_slice(resource);
+                bytes.extend_from_slice(runtime);
+                bytes
             }
         }
     }
@@ -289,6 +314,7 @@ impl Word {
                 Self::Start(match (short(1)?, at) {
                     (1, at) => Screen::Card(Vendor::Amd, at),
                     (2, at) => Screen::Card(Vendor::Nvidia, at),
+                    (4, at) => Screen::Card(Vendor::Intel, at),
                     (3, None) => Screen::Warp,
                     _ => return None,
                 })
@@ -355,6 +381,27 @@ impl Word {
                     by_card: short(6)?,
                 }
             }
+            Self::PRIMARY => {
+                is_long(3, 1)?;
+                Self::Primary { number: long(3, 0)?, size: (short(1)?, short(2)?) }
+            }
+            Self::PRIMARY_DATA => {
+                let (alloc_len, res_len, rt_len) =
+                    (short(1)? as usize, short(2)? as usize, short(3)? as usize);
+                if alloc_len > MOST_PRIMARY_PART || res_len > MOST_PRIMARY_PART || rt_len > MOST_DATA {
+                    return None;
+                }
+                let head: usize = 4 * 4 + 8;
+                let total = head.checked_add(alloc_len)?.checked_add(res_len)?.checked_add(rt_len)?;
+                if bytes.len() != total {
+                    return None;
+                }
+                let allocation = bytes[head..head + alloc_len].to_vec();
+                let res_at = head + alloc_len;
+                let resource = bytes[res_at..res_at + res_len].to_vec();
+                let runtime = bytes[res_at + res_len..total].to_vec();
+                Self::PrimaryData { number: long(4, 0)?, allocation, resource, runtime }
+            }
             _ => return None,
         })
     }
@@ -380,7 +427,7 @@ impl Word {
         }
         from.read_exact(&mut length[1..])?;
         let length = u32::from_le_bytes(length) as usize;
-        if length > LONGEST {
+        if length > MOST_WORD {
             return Err(io::Error::other(format!("a word of {length} bytes")));
         }
         let mut bytes = vec![0; length];

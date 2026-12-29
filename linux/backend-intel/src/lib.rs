@@ -60,7 +60,7 @@ use guesthouse_backend::{
     UnmapRequest, VendorQuery, Work, WorkSource, WorkStart,
 };
 pub use ioctl::{INTEL_VENDOR, intel_render_node};
-use protocol::allocation::Resource;
+use protocol::allocation::{Resource, ResourceExt};
 use protocol::command_header::Header;
 use protocol::context::Context;
 use protocol::escape::Escape;

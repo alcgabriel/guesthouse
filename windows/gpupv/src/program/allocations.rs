@@ -142,8 +142,15 @@ impl Session {
             None
         };
         let of_runtime = model.as_ref().map_or(runtime_data.len(), |model| model.data.len());
+        let of_resource = if resource_data.is_empty() {
+            model
+                .as_ref()
+                .map_or(resource_data.len(), |model| model.resource_data.len().max(resource_data.len()))
+        } else {
+            resource_data.len()
+        };
         // What describes a new resource is there once. Otherwise each allocation has it for itself.
-        let of_all = of_runtime + resource_data.len();
+        let of_all = of_runtime + of_resource;
         let descriptions = entries
             .iter()
             .enumerate()
@@ -179,7 +186,7 @@ impl Session {
             self.say(format_args!("{kind} was refused: {why}"));
             INVALID
         })?;
-        let make = |flags, runtime_data| {
+        let make = |flags, runtime_data, resource_data| {
             self.driver.create_allocations(NewAllocations {
                 device: device.handle,
                 resource,
@@ -210,13 +217,24 @@ impl Session {
         } else {
             flags
         };
-        let with_model = model.as_ref().map(|model| make(to_be_shown, &model.data));
+        let model_resource_data = model.as_ref().map(|model| {
+            if resource_data.is_empty() && !model.resource_data.is_empty() {
+                model.resource_data.as_slice()
+            } else {
+                resource_data
+            }
+        });
+        let with_model = model
+            .as_ref()
+            .zip(model_resource_data)
+            .map(|(model, model_res)| make(to_be_shown, &model.data, model_res));
         if let Some(Err(status)) = &with_model {
             self.say(format_args!("a screen's surface isn't made with that: {:#x}", status.0));
         }
-        let (made, rows, is_for_copier) = match (with_model, &model) {
-            (Some(Ok(made)), Some(model)) => (Ok(made), model.pitch, true),
-            _ => (make(to_be_shown, runtime_data), None, false),
+        let (made, rows, is_for_copier, used_resource_data) = match (with_model, &model, model_resource_data)
+        {
+            (Some(Ok(made)), Some(model), Some(model_res)) => (Ok(made), model.pitch, true, model_res),
+            _ => (make(to_be_shown, runtime_data, resource_data), None, false, resource_data),
         };
         if is_screen {
             let how = made.as_ref().map_or_else(|status| format!("{:#x}", status.0), |_| "made".into());
@@ -230,7 +248,7 @@ impl Session {
         }
         let (made, passed) = match made {
             // It can be drawn on at least, if not shown.
-            Err(_) if to_be_shown != flags => (make(flags, runtime_data)?, flags),
+            Err(_) if to_be_shown != flags => (make(flags, runtime_data, resource_data)?, flags),
             made => (made?, to_be_shown),
         };
         let promoted = !new && resource == 0 && passed & NEW_RESOURCE != 0 && made.resource != 0;
@@ -264,7 +282,7 @@ impl Session {
         if by_number {
             CreateAllocationAnswer::set_global_share(asked.number, &mut out.bytes);
         }
-        let resource_data: Arc<[u8]> = resource_data.into();
+        let resource_data: Arc<[u8]> = used_resource_data.into();
         let runtime_data: Arc<[u8]> = runtime_data.into();
         let places = places(memories);
         for (index, ((handle, private), (memory, place))) in made.each.into_iter().zip(places).enumerate() {

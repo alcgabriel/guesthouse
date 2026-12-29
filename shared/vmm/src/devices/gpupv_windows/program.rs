@@ -627,6 +627,7 @@ impl Program {
                             | Word::Presented { .. }
                             | Word::NotCopied { .. }
                             | Word::Modelled { .. }
+                            | Word::PrimaryData { .. }
                     ) {
                         self.copies.fetch_sub(1, Ordering::Relaxed);
                     }
@@ -757,8 +758,14 @@ impl Program {
         if self.common.records.is_some() {
             return Err(io::Error::other("there are no copies of the screen for it"));
         }
-        let is_order =
-            matches!(word, Word::Copy(_) | Word::Model(_) | Word::ScreenCopy(_) | Word::PresentCopy { .. });
+        let is_order = matches!(
+            word,
+            Word::Copy(_)
+                | Word::Model(_)
+                | Word::Primary { .. }
+                | Word::ScreenCopy(_)
+                | Word::PresentCopy { .. }
+        );
         if is_order && self.copies.fetch_add(1, Ordering::Relaxed) >= MOST_QUESTIONS {
             return Err(io::Error::other("it asks for copies and doesn't listen"));
         }
