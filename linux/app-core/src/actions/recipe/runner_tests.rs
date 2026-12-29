@@ -534,6 +534,9 @@ fn an_environment_that_is_refused_is_nothing_only_when_its_process_is_gone_or_an
     let real = text(&Command::new("sh").args(["-c", "command -v grep"]).output().unwrap().stdout);
     let refused = |pid: u32| format!("grep: /proc/{pid}/environ: Permission denied");
     let (live, gone) = (std::process::id(), 4_194_998);
+    // Ended, and there until it is waited for.
+    let mut ended = Command::new("true").spawn().unwrap();
+    within(5, || !there(&ended.id().to_string()));
     let gone_too = "grep: /proc/4194997/environ: No such file or directory";
     // What `id` says when it is not the real one: root, and an account that has none of these processes.
     let (root, stranger) = (Some("echo 0"), Some("echo 4294967294"));
@@ -548,6 +551,9 @@ fn an_environment_that_is_refused_is_nothing_only_when_its_process_is_gone_or_an
         (refused(live), stranger, true),
         (refused(gone), None, true),
         (refused(gone), root, true),
+        (refused(ended.id()), None, true),
+        (refused(ended.id()), root, true),
+        (format!("{}\n{}", refused(ended.id()), refused(live)), None, false),
         (gone_too.to_owned(), root, true),
         // One of the kernel's own is there and has no environment.
         (format!("grep: /proc/{live}/environ: No such process"), root, true),
@@ -576,6 +582,7 @@ fn an_environment_that_is_refused_is_nothing_only_when_its_process_is_gone_or_an
             cannot_tell(&guest, &note, Some(seen.as_bytes()), &what);
         }
     }
+    ended.wait().unwrap();
 }
 
 /// One that fails after the step was asked to end leaves the note too, and the next try finds the rest.
