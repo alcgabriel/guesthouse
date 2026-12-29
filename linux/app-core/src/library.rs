@@ -14,9 +14,12 @@ use crate::gpu_support::{NO_GPU_PART, gpu_ready};
 use crate::host::{GIB, free_gib, host_ram_limit, plain_ram_limit};
 use crate::kept_logs;
 use crate::log::write_log;
-use crate::machine::{Kind, MAX_REFRESH_HZ, MIN_REFRESH_HZ, Machine, is_inside, load_all, sorted_names};
+use crate::machine::{
+    Kind, MACHINE_FILE, MAX_REFRESH_HZ, MIN_REFRESH_HZ, Machine, is_inside, load_all, sorted_names,
+};
+use crate::machine_save::lock_known;
 use crate::network;
-use crate::own_files;
+use crate::own_files::{self, Stamp};
 use crate::recipe::RecipeKind;
 use crate::remote_access::{Access, access_problem, write_access};
 use crate::settings::with_suffix;
@@ -29,6 +32,11 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+
+mod removal;
+
+pub(crate) use removal::put_back_undecided;
+use removal::remove_whole;
 
 /// The entry made for the VM from before the library. The user can remove it, and this name in a
 /// mark file then keeps it from being imported again.
@@ -491,9 +499,29 @@ pub fn left_behind(context: &Context, machine: &Machine, kept: &[String]) -> Opt
 /// another drive. Any other disk outside the folder is never touched, and such a machine can only
 /// lose its entry. With any other file in the folder that may be a disk, nothing is deleted.
 pub fn delete(context: &Context, machine: &Machine) -> Result<()> {
+    // Until all of it is gone nobody changes or starts it.
+    let _settings = lock_known(context, &machine.which())?;
     if let Some(problem) = removal_problem(context, machine) {
         return Err(problem);
     }
+    let folder = folder_to_delete(context, machine)?;
+    disk_users::check_file(context, Path::new(&machine.disk), But::Machine(machine))?;
+    let _held = hold_disks_to_delete(context, machine)?;
+    let as_agreed = Stamp::of(&folder.join(MACHINE_FILE))?;
+    remove_disk_folder(machine)?;
+    // A disk beside its own may be one the user put there or another machine has, whoever made the folder.
+    let stay = extra_disks_that_stay(context, machine, true);
+    remove_whole(context, &folder, &as_agreed)?;
+    for disk in stay {
+        let _ = write_log(context, &format!("{} was deleted, and its disk {disk} was kept", machine.id));
+    }
+    forget(context, machine);
+    Ok(())
+}
+
+/// The machine's folder, if it can be deleted: it has the machine's own files in it and nobody else's, and no
+/// other machine needs any.
+fn folder_to_delete(context: &Context, machine: &Machine) -> Result<PathBuf> {
     if !machine.owns_files(context) {
         return Err(Failure::new(
             "This machine's disk is not in its folder, so only its entry can be removed.",
@@ -516,19 +544,14 @@ pub fn delete(context: &Context, machine: &Machine) -> Result<()> {
         )));
     }
     disk_users::check_folder(context, &folder, But::Machine(machine))?;
-    disk_users::check_file(context, Path::new(&machine.disk), But::Machine(machine))?;
-    let _held = hold_disks_to_delete(context, machine)?;
-    remove_disk_folder(machine)?;
-    // A disk beside its own may be one the user put there or another machine has, whoever made the folder.
-    let stay = extra_disks_that_stay(context, machine, true);
-    fs::remove_dir_all(folder)?;
-    for disk in stay {
-        let _ = write_log(context, &format!("{} was deleted, and its disk {disk} was kept", machine.id));
-    }
+    Ok(folder)
+}
+
+/// Takes away what is kept of a machine that is gone, elsewhere than in its folder.
+fn forget(context: &Context, machine: &Machine) {
     kept_logs::forget(context, &machine.id);
     crate::usb::alias::forget(context, &machine.id);
     crate::app_windows::launcher::remove_all(context, machine);
-    Ok(())
 }
 
 /// Forgets a machine whose files live elsewhere. Only its own settings file goes.
@@ -591,7 +614,7 @@ pub fn remove_entry(context: &Context, machine: &Machine) -> Result<()> {
         crate::app_windows::launcher::remove_all(context, machine);
         return Ok(());
     }
-    fs::remove_file(folder.join("machine.json"))?;
+    fs::remove_file(folder.join(MACHINE_FILE))?;
     crate::app_windows::launcher::remove_all(context, machine);
     // Anything else in there isn't for here to remove, and then the folder stays.
     let _ = fs::remove_dir(&folder);

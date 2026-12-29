@@ -144,6 +144,7 @@ pub mod vm_control;
 pub mod vm_host;
 pub mod vmm_backend;
 pub mod vmm_control;
+pub mod which_machine;
 pub mod writable_copy;
 pub mod zones;
 
