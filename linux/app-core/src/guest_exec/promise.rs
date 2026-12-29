@@ -9,15 +9,17 @@
 
 use crate::guest_exec::client::ExecOptions;
 use crate::guest_exec::connect::{ConnectError, GuestStream};
+use crate::guest_exec::copy::CpOptions;
+use crate::guest_exec::copy_fs::{cp_cancelled_before_start, cp_failed};
 use crate::guest_exec::v2_client::{
     BoundedWrite, FrameWriteError, NOT_TAKEN, READ_PIECE, exec_cancelled_before_start, write_all_bounded,
 };
 use guesthouse_guest_exec::frame::CONNECTION_STREAM;
 use guesthouse_guest_exec::v2::{
-    CLIENT_STREAM_ID, DEFAULT_INITIAL_WINDOW, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_STDIN,
-    FEATURE_EXEC_UNPRIVILEGED, HelloV2, V2FrameDecoder, decode_exec_result_v2,
+    CLIENT_STREAM_ID, DEFAULT_INITIAL_WINDOW, FEATURE_CP_DIR, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_STDIN,
+    FEATURE_EXEC_UNPRIVILEGED, HelloV2, V2FrameDecoder, decode_cp_result_v2, decode_exec_result_v2,
 };
-use guesthouse_guest_exec::{ExecError, ExecOpen, ExecResult, Frame, FrameType, encode_frame};
+use guesthouse_guest_exec::{CpResult, ExecError, ExecOpen, ExecResult, Frame, FrameType, encode_frame};
 use std::io::{self, ErrorKind};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -35,6 +37,13 @@ pub(crate) const NO_STDIN: &str = "This guest can't take standard input for a co
      Tools in the guest. If it has the newest, shut the machine down and start it again.";
 pub(crate) const NO_STDIN_SOCKET: &str = "This guest isn't on agent.sock, which exec stdin requires, so update \
      Guesthouse Tools in the guest and restart the machine.";
+
+pub(crate) const NO_CP_DIR: &str = "This guest doesn't support folder copy yet, so update Guesthouse Tools \
+     in the guest. If it has the newest, shut the machine down and start it again.";
+pub(crate) const NO_CP_DIR_V1: &str = "Folder copy requires agent.sock v2; update Guesthouse Tools in the \
+     guest and restart the machine.";
+pub(crate) const OLD_BROKER_CP_DIR: &str = "This machine was started by an older Guesthouse, which doesn't \
+     support folder copy yet, so shut the machine down and start it again.";
 
 /// What a command needs a guest's promise for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +172,76 @@ fn read_answer(frame: &Frame, promises: Promises) -> Result<(), ExecResult> {
             match said.payload.error {
                 Some(_) => Err(ExecResult::from_guest(said.payload)),
                 None => Err(wrong("The broker answered a question as if it were a command.".into())),
+            }
+        }
+        _ => Err(wrong("The broker's answer has no place here.".into())),
+    }
+}
+
+/// Verifies with the broker that the current guest session negotiated [`FEATURE_CP_DIR`] before any
+/// recursive `OPEN` is sent.
+pub(crate) fn ask_broker_cp_dir(stream: &mut dyn GuestStream, options: &CpOptions) -> Result<(), CpResult> {
+    let is_cancelled = || options.cancel.load(Ordering::Acquire);
+    let unreachable = |error: io::Error| cp_failed(ExecError::AgentUnreachable, error.to_string());
+    let deadline = Instant::now() + options.timing.hello;
+    let hello = HelloV2::new(1, DEFAULT_INITIAL_WINDOW).encode().map_err(io::Error::other);
+    let hello = hello.and_then(|hello| {
+        encode_frame(FrameType::Hello, CONNECTION_STREAM, &hello).map_err(io::Error::other)
+    });
+    let hello = hello.map_err(unreachable)?;
+    stream.set_timeouts(options.timing.look, options.timing.look).map_err(unreachable)?;
+    let asked = BoundedWrite {
+        deadline,
+        cancel: &options.cancel,
+        abort_on_cancel: true,
+        flush_after: true,
+        open_sent: None,
+        started: None,
+    };
+    write_all_bounded(stream, &hello, asked).map_err(|error| match error {
+        FrameWriteError::Cancelled => cp_cancelled_before_start(),
+        FrameWriteError::Io(error) => unreachable(error),
+    })?;
+    let (mut decoder, mut piece) = (V2FrameDecoder::new(), vec![0; READ_PIECE]);
+    loop {
+        if is_cancelled() {
+            return Err(cp_cancelled_before_start());
+        }
+        if Instant::now() >= deadline {
+            return Err(cp_failed(
+                ExecError::AgentUnreachable,
+                "The guest's agent didn't say what it can do.",
+            ));
+        }
+        let mut left = match stream.read(&mut piece) {
+            Ok(read @ 1..) => &piece[..read],
+            Ok(0) => return Err(cp_failed(ExecError::StartFailed, OLD_BROKER_CP_DIR)),
+            Err(error) => match error.kind() {
+                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted => continue,
+                ErrorKind::ConnectionReset => return Err(cp_failed(ExecError::AgentUnreachable, NOT_TAKEN)),
+                _ => return Err(unreachable(error)),
+            },
+        };
+        match decoder.next_frame(&mut left) {
+            Ok(None) => {}
+            Ok(Some(frame)) if left.is_empty() => return read_cp_dir_answer(&frame),
+            _ => return Err(unreachable(ErrorKind::InvalidData.into())),
+        }
+    }
+}
+
+fn read_cp_dir_answer(frame: &Frame) -> Result<(), CpResult> {
+    let wrong = |error: String| cp_failed(ExecError::AgentUnreachable, error);
+    match (frame.kind, frame.stream_id) {
+        (FrameType::Hello, CONNECTION_STREAM) => {
+            let hello = HelloV2::decode(&frame.payload).map_err(|error| wrong(error.to_string()))?;
+            if hello.has(FEATURE_CP_DIR) { Ok(()) } else { Err(cp_failed(ExecError::StartFailed, NO_CP_DIR)) }
+        }
+        (FrameType::Result, CLIENT_STREAM_ID) => {
+            let said = decode_cp_result_v2(&frame.payload).map_err(|error| wrong(error.to_string()))?;
+            match said.error {
+                Some(_) => Err(CpResult::from(said)),
+                None => Err(wrong("The broker answered a question as if it were a copy.".into())),
             }
         }
         _ => Err(wrong("The broker's answer has no place here.".into())),

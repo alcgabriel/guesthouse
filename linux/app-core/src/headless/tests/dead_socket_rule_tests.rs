@@ -538,3 +538,38 @@ fn dead_agent_sock_refuses_exec_stdin_without_touching_fallback() {
     assert_eq!(spy.open_calls.load(Ordering::Acquire), 0);
     assert!(!touched.load(Ordering::Acquire));
 }
+
+#[test]
+fn dead_agent_sock_refuses_recursive_cp_without_touching_fallback() {
+    use crate::guest_exec::promise::NO_CP_DIR_V1;
+    use crate::guest_exec::{run_cp_get_dir, run_cp_put_dir};
+
+    let scratch = Scratch::new();
+    let sock = scratch.path("agent.sock");
+    drop(UnixListener::bind(&sock).unwrap());
+    let local_dir = scratch.path("src-dir");
+    fs::create_dir_all(&local_dir).unwrap();
+    fs::write(local_dir.join("a.txt"), b"hello").unwrap();
+
+    for wait in [None, Some(Duration::from_secs(2))] {
+        let (fallback, spy) = CountingV1Fallback::new(true);
+        let connector = AgentOrFallback::new(
+            AgentSockConnector::for_socket(sock.clone(), GuestPathStyle::Posix),
+            Box::new(fallback),
+        );
+        let opts = CpOptions { wait, ..CpOptions::default() };
+
+        let dst = scratch.path(&format!("out-{wait:?}"));
+        let get_res = run_cp_get_dir(&connector, "/guest/dir", dst.to_str().unwrap(), &opts);
+        assert_eq!(get_res.error, Some(ExecError::StartFailed), "get wait={wait:?}: {get_res:?}");
+        assert_eq!(get_res.message.as_deref(), Some(NO_CP_DIR_V1), "get wait={wait:?}: {get_res:?}");
+        assert!(!dst.exists());
+
+        let put_res = run_cp_put_dir(&connector, local_dir.to_str().unwrap(), "/guest/out", &opts);
+        assert_eq!(put_res.error, Some(ExecError::StartFailed), "put wait={wait:?}: {put_res:?}");
+        assert_eq!(put_res.message.as_deref(), Some(NO_CP_DIR_V1), "put wait={wait:?}: {put_res:?}");
+
+        assert_eq!(spy.connect_calls.load(Ordering::Acquire), 0, "v1 fallback must not be connected");
+        assert_eq!(spy.open_calls.load(Ordering::Acquire), 0, "v1 fallback must receive no OPEN");
+    }
+}

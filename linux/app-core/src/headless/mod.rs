@@ -113,9 +113,10 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
                              to take the value from this environment (use this for secrets). --desktop
                              runs it as a program of the user's desktop, and --wait waits for the
                              agent of a machine that is starting, for 2 minutes at most unless told
-  cp SRC DST [--wait [DUR]] [--json]
-                             copy one file to or from a running guest (MACHINE:PATH on one side,
-                             a path on this PC on the other), or return one JSON object with --json
+  cp [-r|-R|--recursive] SRC DST [--wait [DUR]] [--json]
+                             copy one file, or with -r a directory tree over agent.sock v2, to or
+                             from a running guest (MACHINE:PATH on one side, a path on this PC on
+                             the other), or return one JSON object with --json
   snapshots MACHINE          its snapshots, and which ones Guesthouse took by itself
   take-snapshot MACHINE NAME keep its disk and firmware settings as they are now, by that name
   go-back MACHINE [SNAPSHOT] [--yes]

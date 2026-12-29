@@ -45,7 +45,7 @@ pub(crate) const RESOLVE_CONFINED: ResolveFlags =
     ResolveFlags::BENEATH.union(ResolveFlags::NO_SYMLINKS).union(ResolveFlags::NO_MAGICLINKS);
 
 pub(crate) const FOLDER_UNSUPPORTED_MESSAGE: &str =
-    "Folder copy is not supported yet until the folder entry format is confirmed.";
+    "Source or destination is a directory; pass -r (or --recursive) to copy directories.";
 
 /// Receives streamed bytes for a `CpGet` transfer and commits them only on verified EOF + `RESULT`.
 pub(crate) trait CpSink: Send {
@@ -165,7 +165,7 @@ pub(crate) fn check_target_entry(dir: &OwnedFd, name: &str) -> Result<(), String
     }
 }
 
-fn validate_local_entry_name(name: &str) -> Result<(), String> {
+pub(crate) fn validate_local_entry_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
         return Err("Destination must name a file inside the target directory.".into());
     }
@@ -204,19 +204,19 @@ fn remote_basename(remote_src: &str, path_style: GuestPathStyle) -> Result<&str,
     Ok(name)
 }
 
-fn strip_trailing_slashes(path: &str) -> &str {
+pub(crate) fn strip_trailing_slashes(path: &str) -> &str {
     let trimmed = path.trim_end_matches('/');
     if trimmed.is_empty() { "/" } else { trimmed }
 }
 
-enum AnchoredPath<'a> {
+pub(crate) enum AnchoredPath<'a> {
     /// Path names a directory directly without a separate leaf entry (`/`, `.`, `..`, `dir/.`).
     DirSelf(&'a str),
     /// Path splits into an ancestor parent directory and a single leaf entry name beneath it.
     Child { parent: &'a str, name: &'a str },
 }
 
-fn split_path_for_anchor(trimmed: &str) -> AnchoredPath<'_> {
+pub(crate) fn split_path_for_anchor(trimmed: &str) -> AnchoredPath<'_> {
     if matches!(trimmed, "/" | "." | "..") {
         return AnchoredPath::DirSelf(trimmed);
     }

@@ -27,7 +27,7 @@ guesthouse-vm launcher NAME remove PROGRAM [--json]
 guesthouse-vm share [--json]
 guesthouse-vm host-ram [desktop|server] [--json]
 guesthouse-vm exec NAME [--timeout DUR] [--cwd DIR] [--env K|K=V] [--admin|--desktop] [--stdin] [--wait [DUR]] [--json] -- CMD [ARGS...]
-guesthouse-vm cp SRC DST [--wait [DUR]] [--json]
+guesthouse-vm cp [-r|-R|--recursive] SRC DST [--wait [DUR]] [--json]
 guesthouse-vm mcp-agent NAME
 guesthouse-vm mcp-folder NAME list [--json]
 guesthouse-vm mcp-folder NAME add FOLDER PATH read|write|read-write [--hidden] [--json]
@@ -414,7 +414,7 @@ Remote Desktop signs into the same session the machine's screen shows, so in the
 
 ## Running commands and copying files
 
-`exec` runs one command directly inside a running guest without a shell, streaming raw stdout and stderr (or emitting a single JSON object with `--json`) and passing the guest's exit status back to the caller, as [Exit codes](#exit-codes) says. `cp` copies one regular file to or from a running guest (`NAME:PATH` on one side and a local path on the other).
+`exec` runs one command directly inside a running guest without a shell, streaming raw stdout and stderr (or emitting a single JSON object with `--json`) and passing the guest's exit status back to the caller, as [Exit codes](#exit-codes) says. `cp` copies one regular file to or from a running guest (`NAME:PATH` on one side and a local path on the other). Pass `-r`, `-R` or `--recursive` to copy a directory tree in either direction over `agent.sock` v2 as an uncompressed PAX `tar` stream once the guest advertises the `cp_dir` feature; only regular files and directories are copied (source files with multiple hard links are serialized as independent regular files), while symbolic links, archive link records, special files, absolute or escaping paths, Windows-unsafe names and overwrites of existing targets are refused, entry counts and total bytes are bounded while streaming, and unfinished staging folders are removed on abort. Older guests or non-`agent.sock` transports fail cleanly before anything is transferred.
 
 `--env K=V` sets an environment variable for the guest command, which places `V` in `guesthouse-vm`'s command line where other local users can read it from the process list. For secrets, set the variable in your own environment and pass `--env K` instead: `guesthouse-vm` reads `K` from its own environment and fails with an error if it is not set there.
 
@@ -455,7 +455,7 @@ A command in a Linux guest has the user's rights, but none of what a program of 
 
 ## Commands and files for ruxn-mcp
 
-`ruxn-mcp` can run commands in a guest, and copy single files between the guest and folders of this PC that you name. Both are off for every machine until you turn them on, and both need `allow-mcp`:
+`ruxn-mcp` can run commands in a guest, and copy files or directory trees between the guest and folders of this PC that you name. Both are off for every machine until you turn them on, and both need `allow-mcp`:
 
 ```
 guesthouse-vm set NAME allow-mcp on
@@ -562,7 +562,7 @@ These commands intentionally do not accept `--json` (passing `--json` returns ex
 | `share --json` | `{cards: [{name, maker, pci, per_process, note, whole: {load_percent, video_percent, memory_used_bytes, memory_total_bytes}, machines: [{name, gpu_time, video, card_bytes}]}]}` |
 | `host-ram [desktop\|server] --json` | `{mode, total_bytes, total_gib, keeps_bytes, keeps_gib, limit_gib}` |
 | `exec NAME ... --json -- CMD` | `{exit_code, error, message, duration_ms, stdout, stderr, truncated, killed_children}` (`exit_code` is `null` with an `error`) |
-| `cp SRC DST --json` | `{error, message, files, bytes, skipped}` |
+| `cp [-r] SRC DST --json` | `{error, message, files, bytes, skipped}` |
 | `mcp-folder NAME list --json` | Array of `{name, mode, path, hidden}` |
 | `mcp-folder NAME add\|remove ... --json` | `{name, mode, path, hidden}` |
 | `new NAME ... --json` | `{id, name, kind, macos, android, folder, disk, disk_folder, cores, ram_gib, backend, made_for_native, installing, remote_desktop, ssh, lean, scan_exclusions, recipe, notes}` (custom recipe without `--yes`: `confirmation_required` with `recipe`) |
