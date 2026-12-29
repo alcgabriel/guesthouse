@@ -16,7 +16,7 @@ use super::pick::find;
 use crate::context::Context;
 use crate::guest_exec::clock::UP_BEFORE_START;
 use crate::guest_exec::copy_mcp::{CopyLimits, LimitedCopy, run_cp_get_anchored, run_cp_put_opened};
-use crate::guest_exec::{CpOptions, ExecOptions, GuestConnector, Output, run_exec};
+use crate::guest_exec::{CpOptions, ExecOptions, GuestConnector, Output, StdinSource, run_exec_with_stdin};
 use crate::machine::{Machine, McpFolder};
 use guesthouse_basics::capped_line::read_capped_line;
 use guesthouse_basics::json_text::compact;
@@ -36,6 +36,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const LONGEST_REQUEST: usize = 256 * 1024;
+pub(super) const MAX_STDIN_BYTES: usize = 128 * 1024;
 const LONGEST_TIMEOUT_MS: u64 = 600_000;
 const LONGEST_WAIT_MS: u64 = 600_000;
 pub(super) const EXEC_TIMEOUT_MS: u64 = 600_000;
@@ -283,6 +284,23 @@ impl Fields {
         Ok(self.milliseconds("wait_ms", LONGEST_WAIT_MS)?.map(Duration::from_millis))
     }
 
+    /// Optional standard base64-encoded bytes for command stdin, bounded to [`MAX_STDIN_BYTES`].
+    /// Never echoes the input in error messages.
+    fn stdin_base64(&mut self) -> Result<Option<Vec<u8>>, Refusal> {
+        let Some(value) = self.take("stdin_base64") else { return Ok(None) };
+        let Value::String(encoded) = value else {
+            return Err(wrong("stdin_base64", "valid base64 text"));
+        };
+        match decode_strict_base64(&encoded, MAX_STDIN_BYTES) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(Base64Error::Invalid) => Err(wrong("stdin_base64", "valid base64 text")),
+            Err(Base64Error::TooLarge) => Err(Refusal::new(
+                Code::SizeLimitExceeded,
+                format!("stdin_base64 is too large: at most {MAX_STDIN_BYTES} bytes are allowed."),
+            )),
+        }
+    }
+
     fn milliseconds(&mut self, name: &str, longest: u64) -> Result<Option<u64>, Refusal> {
         let Some(value) = self.take(name) else { return Ok(None) };
         let given = value.as_u64().filter(|ms| (1..=longest).contains(ms));
@@ -307,14 +325,16 @@ struct ExecAsk {
     env: BTreeMap<String, String>,
     admin: bool,
     desktop: bool,
+    stdin: Option<Vec<u8>>,
     timeout_ms: u64,
     wait: Option<Duration>,
 }
 
-/// With the names in `env` and without what they are set to.
+/// With the names in `env` and without what they are set to, and only the length of `stdin`.
 impl fmt::Debug for ExecAsk {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let env: BTreeMap<&str, &str> = self.env.keys().map(|key| (key.as_str(), "<redacted>")).collect();
+        let stdin_bytes = self.stdin.as_ref().map(Vec::len);
         f.debug_struct("ExecAsk")
             .field("command", &self.command)
             .field("args", &self.args)
@@ -322,6 +342,7 @@ impl fmt::Debug for ExecAsk {
             .field("env", &env)
             .field("admin", &self.admin)
             .field("desktop", &self.desktop)
+            .field("stdin_bytes", &stdin_bytes)
             .field("timeout_ms", &self.timeout_ms)
             .field("wait", &self.wait)
             .finish()
@@ -337,6 +358,7 @@ impl ExecAsk {
             env: fields.env()?,
             admin: fields.flag("admin")?,
             desktop: fields.flag("desktop")?,
+            stdin: fields.stdin_base64()?,
             timeout_ms: fields.timeout_ms(EXEC_TIMEOUT_MS)?,
             wait: fields.wait()?,
         };
@@ -350,11 +372,105 @@ impl ExecAsk {
     }
 
     /// Without `admin` the command must not have admin rights either way, as where Windows doesn't split them.
-    fn into_open(self) -> ExecOpen {
-        let Self { command, args, cwd, env, admin, desktop, timeout_ms, wait: _ } = self;
+    fn into_open_and_stdin(self) -> (ExecOpen, StdinSource) {
+        let Self { command, args, cwd, env, admin, desktop, stdin, timeout_ms, wait: _ } = self;
         let (env, timeout_ms) = (env.into_iter().collect(), Some(timeout_ms));
-        ExecOpen { command, args, cwd, env, admin, unprivileged: !admin, desktop, stdin: false, timeout_ms }
+        let has_stdin = stdin.is_some();
+        let stdin_source = match stdin {
+            Some(bytes) => StdinSource::Bytes(Arc::from(bytes)),
+            None => StdinSource::None,
+        };
+        let open = ExecOpen {
+            command,
+            args,
+            cwd,
+            env,
+            admin,
+            unprivileged: !admin,
+            desktop,
+            stdin: has_stdin,
+            timeout_ms,
+        };
+        (open, stdin_source)
     }
+}
+
+enum Base64Error {
+    Invalid,
+    TooLarge,
+}
+
+fn decode_base64_char(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Strict RFC 4648 standard base64 decoder (`=` padding required, no whitespace, canonical zero
+/// trailing bits). Validates full syntax before checking `max_bytes` so invalid input always
+/// produces [`Base64Error::Invalid`].
+fn decode_strict_base64(input: &str, max_bytes: usize) -> Result<Vec<u8>, Base64Error> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (chunks, rem) = bytes.as_chunks::<4>();
+    if !rem.is_empty() {
+        return Err(Base64Error::Invalid);
+    }
+    let pad = if bytes.ends_with(b"==") {
+        2
+    } else if bytes.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    let decoded_len = chunks.len() * 3 - pad;
+    let mut out = Vec::with_capacity(decoded_len.min(max_bytes));
+    let total_chunks = chunks.len();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        let a = decode_base64_char(chunk[0]).ok_or(Base64Error::Invalid)?;
+        let b = decode_base64_char(chunk[1]).ok_or(Base64Error::Invalid)?;
+        match (chunk[2], chunk[3]) {
+            (b'=', b'=') if is_last => {
+                if (b & 0x0F) != 0 {
+                    return Err(Base64Error::Invalid);
+                }
+                if decoded_len <= max_bytes {
+                    out.push((a << 2) | (b >> 4));
+                }
+            }
+            (c_byte, b'=') if is_last => {
+                let c = decode_base64_char(c_byte).ok_or(Base64Error::Invalid)?;
+                if (c & 0x03) != 0 {
+                    return Err(Base64Error::Invalid);
+                }
+                if decoded_len <= max_bytes {
+                    out.push((a << 2) | (b >> 4));
+                    out.push((b << 4) | (c >> 2));
+                }
+            }
+            (c_byte, d_byte) => {
+                let c = decode_base64_char(c_byte).ok_or(Base64Error::Invalid)?;
+                let d = decode_base64_char(d_byte).ok_or(Base64Error::Invalid)?;
+                if decoded_len <= max_bytes {
+                    out.push((a << 2) | (b >> 4));
+                    out.push((b << 4) | (c >> 2));
+                    out.push((c << 6) | d);
+                }
+            }
+        }
+    }
+    if decoded_len > max_bytes {
+        return Err(Base64Error::TooLarge);
+    }
+    Ok(out)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -439,7 +555,8 @@ impl Work<'_> {
         let allows = |now: &Machine| may_run(now, admin);
         let connector = self.each_try(machine, ask.wait, &allows);
         let kept = Output::Kept { limit: MCP_STREAM_LIMIT };
-        let result = run_exec(&connector, ask.into_open(), kept, &options);
+        let (open, stdin) = ask.into_open_and_stdin();
+        let result = run_exec_with_stdin(&connector, open, stdin, kept, &options);
         if let Some(refusal) = connector.refused.take() {
             return Err(refusal);
         }
@@ -578,4 +695,25 @@ fn time_was_up() -> Answer {
         message: Some(UP_BEFORE_START.into()),
         ..CpResult::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exec_ask_debug_redacts_stdin_and_env_contents() {
+        let fields = Fields::of(
+            r#"{"op":"exec","command":"cat","env":{"TOKEN":"env_secret"},"stdin_base64":"c3RkaW5fc2VjcmV0"}"#,
+        )
+        .unwrap();
+        let mut fields = fields;
+        assert_eq!(fields.text("op").unwrap(), "exec");
+        let ask = ExecAsk::of(fields).unwrap();
+        let shown = format!("{ask:?}");
+        assert!(shown.contains("stdin_bytes: Some(12)"), "{shown}");
+        assert!(!shown.contains("stdin_secret"), "{shown}");
+        assert!(!shown.contains("c3RkaW5fc2VjcmV0"), "{shown}");
+        assert!(!shown.contains("env_secret"), "{shown}");
+    }
 }

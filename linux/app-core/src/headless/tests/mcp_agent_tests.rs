@@ -2,12 +2,13 @@
 
 use super::*;
 use crate::guest_exec::{ConnectError, GuestConnector, GuestPathStyle, GuestStream, WireMode};
-use crate::headless::mcp_agent::serve;
+use crate::headless::mcp_agent::{MAX_STDIN_BYTES, serve};
 use crate::machine::{McpFolder, McpFolderMode};
 use guesthouse_guest_exec::result::MCP_STREAM_LIMIT;
 use guesthouse_guest_exec::v2::{
-    AGENT_SOCKET_NAME, CLIENT_STREAM_ID, DEFAULT_INITIAL_WINDOW, FEATURE_EXEC_UNPRIVILEGED as PROMISE,
-    HelloV2, V2FrameDecoder, decode_open_v2, encode_cp_result_v2, encode_exec_result_v2,
+    AGENT_SOCKET_NAME, CLIENT_STREAM_ID, DEFAULT_INITIAL_WINDOW, FEATURE_EXEC_STDIN,
+    FEATURE_EXEC_UNPRIVILEGED as PROMISE, HelloV2, V2FrameDecoder, decode_open_v2, encode_cp_result_v2,
+    encode_exec_result_v2,
 };
 use guesthouse_guest_exec::{
     CpResultPayload, ExecError, ExecOpen, ExecResultPayload, Frame, FrameType, OpenKind, encode_frame,
@@ -87,7 +88,11 @@ pub(super) struct Guest {
 
 impl Guest {
     pub(super) fn new(script: impl Fn(&mut Peer, OpenKind) + Send + Sync + 'static) -> Self {
-        Self { script: Arc::new(script), features: Some(&["exec", PROMISE]), connections: Arc::default() }
+        Self {
+            script: Arc::new(script),
+            features: Some(&["exec", PROMISE, FEATURE_EXEC_STDIN]),
+            connections: Arc::default(),
+        }
     }
 
     /// One that nothing may reach.
@@ -110,7 +115,11 @@ impl Guest {
         }
         assert_eq!(open.kind, FrameType::Open);
         let open = decode_open_v2(&open.payload).unwrap();
-        assert_eq!(matches!(&open, OpenKind::Exec(open) if open.unprivileged), asked, "{open:?}");
+        assert_eq!(
+            matches!(&open, OpenKind::Exec(open) if open.unprivileged || open.desktop || open.stdin),
+            asked,
+            "{open:?}"
+        );
         (self.script)(&mut peer, open);
     }
 }
@@ -627,4 +636,201 @@ fn a_running_machine_is_reached_through_its_agent_socket_and_one_that_is_off_is_
     let answer = served(&context);
     broker.join().unwrap();
     assert_eq!((&result(&answer)["exit_code"], &result(&answer)["error"]), (&json!(0), &Value::Null));
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 { TABLE[(b2 & 0x3F) as usize] as char } else { '=' });
+    }
+    out
+}
+
+#[test]
+fn exec_stdin_base64_streams_utf8_binary_empty_and_multiframe_up_to_128_kib() {
+    let scratch = Scratch::new();
+    let context = exec_allowed(&scratch);
+
+    // 1. Omitted or null stdin_base64 keeps stdin: false and sends no DATA frames.
+    for req in [
+        json!({"op": "exec", "command": "cat"}),
+        json!({"op": "exec", "command": "cat", "stdin_base64": null}),
+    ] {
+        let guest = Guest::new(|peer, open| {
+            let OpenKind::Exec(open) = open else { panic!("{open:?}") };
+            assert!(!open.stdin);
+            peer.exited(ExecResultPayload { exit_code: Some(0), ..Default::default() });
+        });
+        assert_eq!(result(&ask(&context, &req, &guest))["exit_code"], 0);
+    }
+
+    // 2. Empty string "" sets stdin: true and sends a single 0-byte DATA EOF frame.
+    {
+        let guest = Guest::new(|peer, open| {
+            let OpenKind::Exec(open) = open else { panic!("{open:?}") };
+            assert!(open.stdin);
+            let eof = peer.next().expect("0-byte DATA EOF");
+            assert_eq!((eof.kind, eof.payload.len()), (FrameType::Data, 0));
+            peer.exited(ExecResultPayload { exit_code: Some(0), ..Default::default() });
+        });
+        let req = json!({"op": "exec", "command": "cat", "stdin_base64": ""});
+        assert_eq!(result(&ask(&context, &req, &guest))["exit_code"], 0);
+    }
+
+    // 3. Binary payload with NULs and invalid UTF-8 roundtrips verbatim over DATA frames.
+    {
+        let raw = b"alpha\x00\xFF\xFEomega\n".to_vec();
+        let expected = raw.clone();
+        let guest = Guest::new(move |peer, open| {
+            let OpenKind::Exec(open) = open else { panic!("{open:?}") };
+            assert!(open.stdin);
+            let mut got = Vec::new();
+            while let Some(frame) = peer.next() {
+                assert_eq!(frame.kind, FrameType::Data);
+                if frame.payload.is_empty() {
+                    break;
+                }
+                got.extend_from_slice(&frame.payload);
+            }
+            assert_eq!(got, expected);
+            peer.send(FrameType::Stdout, format!("len={}", got.len()).as_bytes());
+            peer.exited(ExecResultPayload { exit_code: Some(0), ..Default::default() });
+        });
+        let req = json!({"op": "exec", "command": "wc", "stdin_base64": encode_base64(&raw)});
+        let ans = ask(&context, &req, &guest);
+        assert_eq!(result(&ans)["stdout"], format!("len={}", raw.len()));
+    }
+
+    // 4. Exact 128 KiB boundary (131_072 raw bytes) streams across multiple 64 KiB DATA frames.
+    {
+        let big: Vec<u8> = (0..MAX_STDIN_BYTES).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+        let expected = big.clone();
+        let guest = Guest::new(move |peer, open| {
+            let OpenKind::Exec(open) = open else { panic!("{open:?}") };
+            assert!(open.stdin);
+            let mut got = Vec::new();
+            let mut frames = 0usize;
+            while let Some(frame) = peer.next() {
+                assert_eq!(frame.kind, FrameType::Data);
+                if frame.payload.is_empty() {
+                    break;
+                }
+                frames += 1;
+                got.extend_from_slice(&frame.payload);
+            }
+            assert!(frames >= 2, "128 KiB stdin must span multiple DATA frames, got {frames}");
+            assert_eq!(got, expected);
+            peer.exited(ExecResultPayload { exit_code: Some(0), ..Default::default() });
+        });
+        let req = json!({"op": "exec", "command": "cat", "stdin_base64": encode_base64(&big)});
+        assert_eq!(result(&ask(&context, &req, &guest))["exit_code"], 0);
+    }
+
+    // 5. Admin exec with stdin_base64 still queries HELLO for exec_stdin even though unprivileged is false.
+    {
+        let context_admin = machine(&scratch, |m| {
+            m.allow_mcp_exec = true;
+            m.allow_mcp_admin = true;
+        });
+        let guest = Guest::new(|peer, open| {
+            let OpenKind::Exec(open) = open else { panic!("{open:?}") };
+            assert!(open.admin && !open.unprivileged && open.stdin);
+            let chunk = peer.next().unwrap();
+            assert_eq!((chunk.kind, chunk.payload.as_slice()), (FrameType::Data, &b"hi"[..]));
+            let eof = peer.next().unwrap();
+            assert_eq!((eof.kind, eof.payload.len()), (FrameType::Data, 0));
+            peer.exited(ExecResultPayload { exit_code: Some(0), ..Default::default() });
+        });
+        let req =
+            json!({"op": "exec", "command": "cat", "admin": true, "stdin_base64": encode_base64(b"hi")});
+        assert_eq!(result(&ask(&context_admin, &req, &guest))["exit_code"], 0);
+    }
+}
+
+#[test]
+fn exec_stdin_base64_rejects_invalid_and_oversized_without_leaking_contents() {
+    let scratch = Scratch::new();
+    let context = exec_allowed(&scratch);
+
+    // Invalid types, unpadded, whitespace, URL-safe alphabet, non-canonical trailing bits, mid-padding.
+    for bad in [
+        json!(123),
+        json!(true),
+        json!(["aGk="]),
+        json!("aGk"),
+        json!("aGk=\n"),
+        json!("aG k="),
+        json!("AB=="),
+        json!("AAB="),
+        json!("===="),
+        json!("A==="),
+        json!("AA=A"),
+        json!("AA==AAAA"),
+        json!("a-b_"),
+        json!("hunter2!"),
+    ] {
+        let req = json!({"op": "exec", "command": "cat", "stdin_base64": bad});
+        let ans = ask(&context, &req, &Guest::never());
+        assert_eq!(code(&ans), "invalid_argument", "{bad}");
+        assert!(ans["message"].as_str().unwrap().contains("stdin_base64"), "{ans}");
+        assert!(!ans.to_string().contains("hunter2"), "input leaked: {ans}");
+    }
+
+    // 131_073 raw bytes (1 byte over MAX_STDIN_BYTES) -> size_limit_exceeded without leaking contents.
+    let mut over = b"SUPER_SECRET_STDIN_PAYLOAD".to_vec();
+    over.resize(MAX_STDIN_BYTES + 1, b'A');
+    let encoded_over = encode_base64(&over);
+    let req = json!({"op": "exec", "command": "cat", "stdin_base64": encoded_over});
+    let ans = ask(&context, &req, &Guest::never());
+    assert_eq!(code(&ans), "size_limit_exceeded", "{ans}");
+    assert!(ans["message"].as_str().unwrap().contains("131072"), "{ans}");
+    assert!(!ans.to_string().contains("SUPER_SECRET"), "secret leaked: {ans}");
+
+    // Oversized invalid base64 (decoded length > MAX_STDIN_BYTES) still reports invalid_argument.
+    let mut bad_huge = encoded_over;
+    bad_huge.pop();
+    bad_huge.push('!');
+    let req = json!({"op": "exec", "command": "cat", "stdin_base64": bad_huge});
+    assert_eq!(code(&ask(&context, &req, &Guest::never())), "invalid_argument");
+}
+
+#[test]
+fn exec_stdin_base64_older_guest_and_permission_priority() {
+    let scratch = Scratch::new();
+    let context = exec_allowed(&scratch);
+
+    // 1. Guest supports unprivileged but NOT exec_stdin -> ok:true, result.error == "start_failed", 0 OPENs.
+    let opens = Arc::new(AtomicUsize::new(0));
+    let counted = opens.clone();
+    let old_stdin_guest = Guest {
+        features: Some(&["exec", PROMISE]),
+        ..Guest::new(move |peer, _| {
+            counted.fetch_add(1, Ordering::AcqRel);
+            peer.exited(ExecResultPayload { exit_code: Some(0), ..Default::default() });
+        })
+    };
+    for b64 in ["", "aGk="] {
+        let req = json!({"op": "exec", "command": "cat", "stdin_base64": b64});
+        let ans = ask(&context, &req, &old_stdin_guest);
+        let res = result(&ans);
+        assert_eq!(res["error"], "start_failed", "{ans}");
+        assert!(res["message"].as_str().unwrap().contains("update Guesthouse Tools"), "{ans}");
+    }
+    assert_eq!(opens.load(Ordering::Acquire), 0, "older guest must never receive OPEN");
+
+    // 2. Guest missing BOTH unprivileged and exec_stdin: permission_denied still takes precedence!
+    let older_guest = Guest { features: Some(&["exec"]), ..Guest::never() };
+    let req = json!({"op": "exec", "command": "cat", "stdin_base64": "aGk="});
+    assert_eq!(code(&ask(&context, &req, &older_guest)), "permission_denied");
 }
