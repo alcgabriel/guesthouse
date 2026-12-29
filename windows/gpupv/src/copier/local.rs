@@ -48,6 +48,10 @@ impl Process for Thread {
         Ok(surface.try_clone_to_owned()?.into_raw_handle().expose_provenance() as u64)
     }
 
+    fn copy_surface(&self, handle: u64) -> io::Result<OwnedHandle> {
+        crate::handles::copied_from(crate::handles::this_process(), handle)
+    }
+
     fn give_buffer(&self, section: BorrowedHandle<'_>) -> io::Result<u64> {
         self.give_surface(section)
     }
@@ -78,6 +82,7 @@ impl Asker for Ear {
         let buffer = heard.buffer.clone();
         let (number, said) = match word {
             Word::Copied { number, made } => (number, Said::Copied(made, buffer.unwrap())),
+            Word::Presented { number, .. } => (number, Said::Presented),
             Word::NotCopied { number, kind, why } => (number, Said::Not(kind, why)),
             Word::Modelled { number, data } => (number, Said::Model(data)),
             Word::Begun { number } => return heard.waiting.get_mut(&number).unwrap()(Said::Begun),
@@ -156,6 +161,11 @@ impl Copier for Local {
     fn copy(&self, order: Order, say: CopierSays) {
         self.heard.lock().unwrap().waiting.insert(order.number, say);
         self.caller.copy(order);
+    }
+
+    fn present_copy(&self, order: Order, say: CopierSays) {
+        self.heard.lock().unwrap().waiting.insert(order.number, say);
+        self.caller.present(order);
     }
 
     fn model(&self, model: Model, say: CopierSays) {

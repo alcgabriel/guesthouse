@@ -159,6 +159,12 @@ pub trait Copier: Send + Sync {
     /// called if this process is about to end.
     fn copy(&self, order: Order, say: CopierSays);
 
+    /// Like [`Self::copy`], allowing the copier to present the full 2D desktop directly to viewers'
+    /// shared GPU textures with zero CPU copy when viewers are connected.
+    fn present_copy(&self, order: Order, say: CopierSays) {
+        self.copy(order, say);
+    }
+
     /// Asks what Direct3D writes about such a picture's memory. The same goes for this.
     fn model(&self, model: Model, say: CopierSays);
 }
@@ -180,6 +186,8 @@ pub enum Said {
     Model(Vec<u8>),
     /// The picture is at the start of this memory, in rows without gaps. Only until the next copy.
     Copied(Made, Arc<pages::View>),
+    /// The desktop picture was copied GPU-to-GPU into a viewer ring slot (zero CPU copy).
+    Presented,
     Not(NotMade, String),
 }
 
@@ -199,6 +207,7 @@ pub enum ScreensCopies {
 /// A part of one allocation to put in another. Both are this program's, and they aren't the same. The part is inside
 /// both, by what their private data says of them. Both are on the card, but for the screen's picture, whose target
 /// is in the guest's pages.
+#[derive(Clone)]
 pub struct Part {
     /// The context or hardware queue that the guest named.
     pub queue: u32,

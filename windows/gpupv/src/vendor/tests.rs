@@ -272,8 +272,16 @@ fn a_queues_data_says_where_its_ring_is() {
     };
     let look = |address, bytes, named| Nvidia.hardware_queue(&with(address, bytes, named), &odd);
     let ring = Ring { named_at: 0x24, address: 0x2_0000_0008, bytes: 0x2000 };
-    assert_eq!(look(0x2_0000_0008, 0x2000, 0x4000_0040), Ok(ring));
+    assert_eq!(look(0x2_0000_0008, 0x2000, 0x4000_0040), Ok(Some(ring)));
     assert_eq!(said.take().len(), 2, "its form, and where an address is");
+    // List-mode queues bring no ring unless `PLACE_OWN_RING` is set.
+    assert_eq!(look(0, 0, 0), Ok(None));
+    let mut own_ring_missing = with(0, 0, 0);
+    put_dword(&mut own_ring_missing, 0x10, 1 << 11);
+    assert_eq!(
+        Nvidia.hardware_queue(&own_ring_missing, &odd),
+        Err("it doesn't say where its ring is".into())
+    );
     for (address, bytes, named) in [(0, 0x2000, 1), (0x2_0000_0008, 0, 1), (0x2_0000_0008, 0x2000, 0)] {
         assert_eq!(look(address, bytes, named), Err("it doesn't say where its ring is".into()));
     }

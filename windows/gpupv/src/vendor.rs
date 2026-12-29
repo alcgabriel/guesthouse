@@ -158,8 +158,9 @@ pub trait Rules: Send + Sync {
         Vec::new()
     }
 
-    /// Checks a new hardware queue's private data, and says where its ring is.
-    fn hardware_queue(&self, private: &[u8], odd: Odd<'_>) -> Result<Ring, Why>;
+    /// Checks a new hardware queue's private data, and says where its ring is, or `None` when the queue brings no ring
+    /// of its own.
+    fn hardware_queue(&self, private: &[u8], odd: Odd<'_>) -> Result<Option<Ring>, Why>;
 
     fn queue_submission(&self, private: &[u8], odd: Odd<'_>) -> Result<(), Why>;
 

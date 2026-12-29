@@ -18,6 +18,18 @@ fn all() -> Vec<Word> {
         Word::Ready("a card".into()),
         Word::NoCard(String::new()),
         Word::Copied { number: 9, made },
+        Word::PresentCopy { number: 10, surface: 4, size: (1920, 1080), pitch: None, slot: 2, within: 1800 },
+        Word::PresentRing { generation: 1, width: 1920, height: 1080, format: 87, handles: [11, 12, 13] },
+        Word::Presented {
+            number: 10,
+            generation: 1,
+            slot: 2,
+            width: 1920,
+            height: 1080,
+            format: 87,
+            by_card: 250,
+        },
+        Word::ScreenCopy(copy),
     ];
     let at = Some(Place { bus: 3, device: 0, function: 1 });
     let screens = [Screen::Card(Vendor::Amd, at), Screen::Card(Vendor::Nvidia, None), Screen::Warp];

@@ -3042,6 +3042,7 @@ dependencies = [
  "guesthouse-download-core",
  "guesthouse-firmware-store",
  "guesthouse-frames-core",
+ "guesthouse-gpupv",
  "guesthouse-hcs",
  "guesthouse-host-windows",
  "guesthouse-relay",
