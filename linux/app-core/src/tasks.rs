@@ -297,8 +297,12 @@ fn what_is_running(context: &Context, machine: &Machine, before: Option<(u8, See
     let mine: Vec<u8> =
         tasks.iter().filter(|(_, task)| task.machine == machine.id).map(|(number, _)| *number).collect();
     let Some(first) = mine.first() else { return Status { state, slot, qemu, ..Status::default() } };
-    // A finished task's words stay in its slot, and the slot it's running in counts first.
-    let number = slot.filter(|running| mine.contains(running)).unwrap_or(*first);
+    // A finished task's words stay in its slot. The slot the machine is running in counts first, and then the
+    // one with a task at work, as the machine may have run in another slot before.
+    let number = slot
+        .filter(|running| mine.contains(running))
+        .or_else(|| mine.iter().copied().find(|number| task_alive(context, &tasks[number])))
+        .unwrap_or(*first);
     let task = &tasks[&number];
     if !task_alive(context, task) {
         let died = if task_died(context, number, task) { TASK_DIED } else { "" };
@@ -673,6 +677,21 @@ mod tests {
         assert!(found.error == "It broke." && !found.busy);
         let other = Machine { id: "other".into(), ..machine() };
         assert_eq!(status(&context, &other).error, "", "an error belongs to its own machine");
+    }
+
+    /// Such as after a start in the slot that `GUESTHOUSE_SLOT` names, and the next one in another.
+    #[test]
+    fn a_task_at_work_counts_before_what_a_finished_one_left_in_another_slot() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        fake_process(&context, 77, &["/p/guesthouse-task", "start", "sample"], &[], "");
+        for (finished, at_work) in [(2, 5), (5, 2)] {
+            write_task(&context, Some(slots::number(finished)), &record("sample", 0, "It broke.")).unwrap();
+            write_task(&context, Some(slots::number(at_work)), &record("sample", 77, "")).unwrap();
+            let found = status(&context, &machine());
+            assert_eq!((found.state, found.busy, found.slot), (State::Starting, true, Some(at_work)));
+            assert!(crate::duplicate::removal_problem(&context, &machine()).is_some(), "nor is it deleted");
+        }
     }
 
     #[test]
