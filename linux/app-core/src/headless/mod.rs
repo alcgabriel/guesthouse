@@ -48,7 +48,7 @@ use crate::network::{self, InUse};
 use crate::network_settings::network_in_use;
 use crate::setup::checks::machine_gpu_warning;
 use crate::slots;
-use crate::tasks::{State, Status, launch, status, still_working};
+use crate::tasks::{State, Status, launch_if, status, still_working};
 use args::{Command, parse};
 use json_out::{Output, non_empty};
 use pick::find;
@@ -91,7 +91,9 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
   status MACHINE             one machine in full
   start MACHINE [--no-wait]  start it, saying each step until it is ready
   stop MACHINE               ask the guest to shut down, and wait for it
-  off MACHINE                cut the power, as Force Off does
+  off MACHINE [--lease LEASE]
+                             cut the power, as Force Off does. With --lease only of the copy that
+                             has that lease
   pause MACHINE              hold a running machine where it is. The video memory of a Windows machine
                              moves into this PC's RAM meanwhile, if there is room
   continue MACHINE           let a paused machine go on
@@ -162,13 +164,19 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
   new NAME --kind android [--iso IMAGE] [--play on|off] [--disk GIB] [--cores N] [--ram GIB]
   install MACHINE [--no-wait]
                              run the install of a Windows or Ubuntu machine
-  remove MACHINE [--yes]     delete it, or forget it if its disk is elsewhere
+  remove MACHINE [--yes] [--lease LEASE]
+                             delete it, or forget it if its disk is elsewhere. With --lease only
+                             the copy that has that lease
   recipes                    the recipes a machine can be set up for
   recipe MACHINE [--no-wait] run a machine's recipe steps again, in the running guest
-  duplicate MACHINE [--name NAME] [--throwaway [--delete-when-stopped]] [--no-wait]
+  duplicate MACHINE [--name NAME] [--throwaway [--delete-when-stopped] [--lease new|LEASE]]
+                             [--no-wait]
                              a copy of a machine that is off, with its own disk.
                              A throwaway starts clean each time, and one made with
-                             --delete-when-stopped is deleted once it has run and stopped
+                             --delete-when-stopped is deleted once it has run and stopped.
+                             --lease is for a program that makes a copy for itself: off, remove and
+                             set of cores, ram and vram take the lease, and do nothing once somebody
+                             has the copy to keep
   refresh-clean MACHINE      for a throwaway that is off: start it once with its changes kept, so
                              the start brings NVIDIA's driver in it up to this PC's, shut it down,
                              and make that its clean state. If that fails, the old one stays
@@ -222,13 +230,21 @@ MACHINE is a machine's id, or its name in any case.";
 pub enum Problem {
     Usage(String),
     Failed(Failure),
+    /// The machine doesn't have the lease the command was for, or is gone. Told apart, as whoever has the
+    /// lease can forget it then, and has to try again after any other failure.
+    LeaseEnded(Failure),
 }
+
+/// What `guesthouse-vm` ends with for [`Problem::LeaseEnded`].
+pub const LEASE_ENDED_CODE: u8 = 3;
 
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Usage(text) => f.write_str(text),
-            Self::Failed(failure) => f.write_str(&guesthouse_basics::text::shown(&failure.to_string(), true)),
+            Self::Failed(failure) | Self::LeaseEnded(failure) => {
+                f.write_str(&guesthouse_basics::text::shown(&failure.to_string(), true))
+            }
         }
     }
 }
@@ -290,6 +306,10 @@ pub fn run_cli_with_out(arguments: &[String], out: &mut dyn Write) -> u8 {
             }
             2
         }
+        Err(problem @ Problem::LeaseEnded(_)) => {
+            eprintln!("{problem}");
+            LEASE_ENDED_CODE
+        }
         Err(problem) => {
             if cp::is_cp(arguments) {
                 cp::write_bounded_stderr(&problem.to_string());
@@ -336,7 +356,21 @@ pub(super) fn run_io(
         Command::Cp(request) => cp::run(context, &request, out),
         command => {
             let mut output = Output::new(parsed.json, out, err);
+            let leased = command.leased();
             let Err(failure) = dispatch(context, command, &mut output) else { return Ok(0) };
+            // It can have ended while the command was at it, and never comes back.
+            if let Some((id, lease)) = leased
+                && matches!(crate::lease::find(context, id, lease), Ok(None))
+            {
+                // Such as that it stays, as a file of it is elsewhere.
+                let failure = if failure == crate::lease::ended(id) {
+                    failure
+                } else {
+                    Failure(format!("{failure} {id} does not have that lease any more."))
+                };
+                output.emit_lease_ended(&context.paths.machines, &failure);
+                return Err(Problem::LeaseEnded(failure));
+            }
             output.emit_failure_if_needed(&failure);
             Err(Problem::Failed(failure))
         }
@@ -365,7 +399,8 @@ fn dispatch(context: &Context, command: Command<'_>, out: &mut Output<'_>) -> Re
         Command::Pause(name) => pause::pause(context, &find(context, name)?, out)?,
         Command::Continue(name) => pause::go_on(context, &find(context, name)?, out)?,
         Command::RefreshClean(name) => snapshots::refresh_clean(context, &find(context, name)?, out)?,
-        Command::Off(name) => stop(context, &find(context, name)?, "force", out)?,
+        Command::Off { name, lease: None } => stop(context, &find(context, name)?, "force", out)?,
+        Command::Off { name, lease: Some(lease) } => copies::off(context, name, lease, out)?,
         Command::Log(name) => show_log(context, &find(context, name)?, &mut out.plain())?,
         Command::Idle { name, minutes } => idle::run(context, &find(context, name)?, minutes, out)?,
         Command::Windows(name) => windows::run(context, &find(context, name)?, out)?,
@@ -378,12 +413,17 @@ fn dispatch(context: &Context, command: Command<'_>, out: &mut Output<'_>) -> Re
         }
         Command::Standalone(name) => standalone::command(context, &find(context, name)?, &mut out.plain())?,
         Command::New { name, options } => make::new_machine(context, name, &options, out)?,
-        Command::Set { name, key, value } => change::set(context, find(context, name)?, key, value, out)?,
+        Command::Set { name, key, value, lease } => {
+            let machine = copies::found(context, name, lease)?;
+            change::set(context, machine, key, value, lease, out)?
+        }
         Command::Forward { name, change } => change::forward(context, find(context, name)?, &change, out)?,
         Command::Disk { name, change } => disks::run(context, find(context, name)?, &change, out)?,
         Command::Pci(change) => pci::run(context, &change, out)?,
         Command::Setup { driver, card } => setup::setup(context, driver, card, out)?,
-        Command::Remove { name, yes } => make::remove(context, &find(context, name)?, yes, out)?,
+        Command::Remove { name, yes, lease } => {
+            make::remove(context, &copies::found(context, name, lease)?, yes, lease, out)?
+        }
         Command::Snapshots(name) => snapshots::list(context, &find(context, name)?, out)?,
         Command::GoBack { name, snapshot: None, yes } => {
             snapshots::go_back(context, &find(context, name)?, yes, out)?
@@ -400,9 +440,10 @@ fn dispatch(context: &Context, command: Command<'_>, out: &mut Output<'_>) -> Re
         Command::OldDisk { name, change, yes } => {
             backend::old(context, &find(context, name)?, change, yes, out)?
         }
-        Command::Duplicate { name, copy, throwaway, delete, wait } => {
+        Command::Duplicate { name, copy, throwaway, delete, lease, wait } => {
             let source = find(context, name)?;
-            copies::duplicate(context, &source, copies::Copy { name: copy, throwaway, delete }, wait, out)?
+            let copy = copies::Copy { name: copy, throwaway, delete, lease };
+            copies::duplicate(context, &source, copy, wait, out)?
         }
         Command::Export { name, file, wait } => {
             copies::export(context, &find(context, name)?, file, wait, out)?
@@ -431,11 +472,14 @@ fn state_text(found: &Status) -> String {
 
 fn list(context: &Context, out: &mut Output<'_>) -> Result<()> {
     crate::duplicate::sweep_abandoned(context);
-    let gone = crate::throwaway::delete_finished(context);
+    // A program that reads the list shows nobody what is said beside it.
+    let finished = crate::throwaway::delete_finished(context, !out.is_json());
     let mut notes = out.progress();
-    for gone in gone {
-        writeln!(notes, "{} had run and stopped, and was deleted, as it was made to be.", gone.id)?;
-        gone.left.map_or(Ok(()), |left| writeln!(notes, "{left}"))?;
+    for id in finished.deleted {
+        writeln!(notes, "{id} had run and stopped, and was deleted, as it was made to be.")?;
+    }
+    for said in finished.stay {
+        writeln!(notes, "{said}")?;
     }
     let (machines, unreadable) = load_all(context);
     for machine in &machines {
@@ -592,8 +636,21 @@ fn run_task_with(
     wait: bool,
     out: &mut Output<'_>,
 ) -> Result<Option<Status>> {
+    run_task_if(context, machine, action, arguments, wait, out, || true)
+}
+
+/// The same, if `still` says so once no other task can begin before this one.
+fn run_task_if(
+    context: &Context,
+    machine: &Machine,
+    action: &str,
+    arguments: &[String],
+    wait: bool,
+    out: &mut Output<'_>,
+    still: impl Fn() -> bool,
+) -> Result<Option<Status>> {
     let mut steps = Steps::from_end(context, action);
-    let mut task = launch(context, action, machine, arguments, None)?;
+    let mut task = launch_if(context, action, machine, arguments, None, still)?;
     if !wait {
         return Ok(None);
     }
@@ -686,6 +743,18 @@ fn start(context: &Context, machine: &Machine, wait: bool, out: &mut Output<'_>)
 
 /// `stop` asks the guest, and `force` cuts the power. Both leave the machine off.
 fn stop(context: &Context, machine: &Machine, action: &str, out: &mut Output<'_>) -> Result<()> {
+    stop_with(context, machine, action, &[], out, || true)
+}
+
+/// The same, with more words for its task, and as [`run_task_if`] does it.
+fn stop_with(
+    context: &Context,
+    machine: &Machine,
+    action: &str,
+    arguments: &[String],
+    out: &mut Output<'_>,
+    still: impl Fn() -> bool,
+) -> Result<()> {
     let name = &machine.name;
     let forced = action == "force";
     let before = status(context, machine);
@@ -710,7 +779,7 @@ fn stop(context: &Context, machine: &Machine, action: &str, out: &mut Output<'_>
             return Err(Failure(text));
         }
     }
-    let found = run_task(context, machine, action, true, out)?.unwrap_or_default();
+    let found = run_task_if(context, machine, action, arguments, true, out, still)?.unwrap_or_default();
     if found.state != State::Off {
         return Err(follow_up(&found, format!("{name} is still running.")));
     }

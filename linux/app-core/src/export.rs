@@ -175,7 +175,7 @@ fn files_of(context: &Context, machine: &Machine) -> Result<Vec<Carried>> {
     let mut skipped: Vec<&Path> =
         vec![Path::new(&machine.disk), Path::new(&machine.vars), Path::new(&machine.iso)];
     skipped.extend(machine.extra_disks.iter().map(|disk| Path::new(&disk.path)));
-    let kept = no_part_of_it(context, machine);
+    let kept = no_part_of_it(context, machine)?;
     skipped.extend(kept.iter().map(PathBuf::as_path));
     // They go packed below.
     let raw = DiskFormat::of_main(machine) == DiskFormat::Raw;

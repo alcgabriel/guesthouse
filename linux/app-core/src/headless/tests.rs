@@ -360,6 +360,7 @@ mod host_ram_tests;
 mod idle_tests;
 mod json_tests;
 mod launcher_tests;
+mod lease_tests;
 mod making_tests;
 mod modes_tests;
 mod open_tests;

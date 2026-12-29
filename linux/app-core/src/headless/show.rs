@@ -328,6 +328,7 @@ fn show_json(context: &Context, machine: &Machine) -> Result<Value> {
     put(&mut map, "idle_action", json!(pause_settings.idle_action.name()));
     put(&mut map, "idle_minutes", json!(pause_settings.idle_minutes));
     put(&mut map, "throwaway", json!(machine.throwaway));
+    put(&mut map, "lease", json!(crate::lease::of(context, machine)?));
     if machine.kind == Kind::Plain {
         put(&mut map, "virtio_net", json!(machine.virtio_net));
     }

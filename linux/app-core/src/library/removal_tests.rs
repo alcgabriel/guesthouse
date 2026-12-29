@@ -52,7 +52,7 @@ fn a_removal_cut_short_anywhere_leaves_a_whole_machine_or_none() {
 }
 
 #[test]
-fn a_machine_whose_removal_is_cut_short_is_back_until_that_is_decided_and_then_gone() {
+fn a_machine_whose_removal_by_itself_is_cut_short_is_back_until_that_is_decided_and_then_gone() {
     for (points, is_back) in [(0, true), (1, true), (2, false)] {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
@@ -71,7 +71,7 @@ fn a_machine_that_is_being_removed_right_now_is_not_put_back_by_somebody_else() 
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
     let machine = mine(&context, &scratch);
-    let held = crate::machine_save::lock_known(&context, &machine.which()).unwrap();
+    let held = crate::machine_save::Held::of(&context, &machine.which()).unwrap();
     let kept = remove_once_decided(&context, &machine.folder(&context), |moved| {
         assert!(put_back_undecided(&context).unwrap_err().0.contains("being removed"));
         assert!(moved.is_dir() && !machine.folder(&context).exists());

@@ -17,8 +17,8 @@ use std::path::Path;
 /// Before a random word in the staging folder, of which [`crate::duplicate::sweep_abandoned`] takes away what
 /// nobody is at work on: a machine that is being removed. No machine's id starts like that.
 const REMOVED_PREFIX: &str = ".removed-";
-/// Before one too, right in the machines folder: a folder with a machine in it of which it is not decided yet
-/// that it goes. An earlier version takes away all that is in the staging folder, and leaves this.
+/// Before one too, right in the machines folder: a folder with a machine in it that is to go by itself, of which
+/// that is not decided yet. An earlier version takes away all that is in the staging folder, and leaves this.
 const UNDECIDED_PREFIX: &str = ".going-";
 const RANDOM_BYTES: usize = 4;
 

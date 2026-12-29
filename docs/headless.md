@@ -7,7 +7,7 @@ guesthouse-vm list [--json]
 guesthouse-vm status NAME [--json]
 guesthouse-vm start NAME [--no-wait] [--json]
 guesthouse-vm stop NAME [--json]
-guesthouse-vm off NAME [--json]
+guesthouse-vm off NAME [--lease LEASE] [--json]
 guesthouse-vm pause NAME [--json]
 guesthouse-vm continue NAME [--json]
 guesthouse-vm log NAME
@@ -39,10 +39,10 @@ guesthouse-vm new NAME --iso PATH [--kind windows|ubuntu|plain] [--disk GIB] [--
 guesthouse-vm new NAME --kind macos [--disk GIB] [--cores N] [--ram GIB] [--json]
 guesthouse-vm new NAME --kind android [--iso IMAGE] [--play on|off] [--disk GIB] [--cores N] [--ram GIB] [--json]
 guesthouse-vm install NAME [--no-wait] [--json]
-guesthouse-vm remove NAME [--yes] [--json]
+guesthouse-vm remove NAME [--yes] [--lease LEASE] [--json]
 guesthouse-vm recipes [--json]
 guesthouse-vm recipe NAME [--no-wait] [--json]
-guesthouse-vm duplicate NAME [--name NAME] [--throwaway [--delete-when-stopped]] [--no-wait] [--json]
+guesthouse-vm duplicate NAME [--name NAME] [--throwaway [--delete-when-stopped] [--lease new|LEASE]] [--no-wait] [--json]
 guesthouse-vm export NAME FILE [--no-wait] [--json]
 guesthouse-vm import FILE [--name NAME] [--json]
 guesthouse-vm lean NAME [--no-wait] [--json]
@@ -50,6 +50,7 @@ guesthouse-vm scan-all NAME [--no-wait] [--json]
 
 guesthouse-vm show NAME [--json]
 guesthouse-vm set NAME SETTING VALUE [--json]
+guesthouse-vm set NAME cores|ram|vram VALUE --lease LEASE [--json]
 guesthouse-vm old-disk NAME [go-back|forget] [--yes] [--json]
 guesthouse-vm forward NAME add|remove tcp|udp HOST GUEST [--json]
 guesthouse-vm disk NAME list|add GIB [--folder PATH]|attach PATH|grow PATH GIB|remove PATH [--delete] [--json]
@@ -189,6 +190,31 @@ A Windows machine gets Remote Desktop and no SSH, as the dialog starts it. `--re
 `remove` says what it would delete, and does it when you add `--yes`. A machine whose disk is outside its folder only loses its entry, and the disk stays.
 
 `duplicate` copies a machine that is off. It says what the copy costs, then follows the copy like `start`, and the copy is called NAME Copy unless `--name` says otherwise. `--throwaway` makes the copy a throwaway, which starts clean every time, and `--delete-when-stopped` has it deleted once it has run and stopped, as `set NAME throwaway on` does for any installed machine. [Copies](copies.md) says what a copy keeps and what's new, and how a throwaway works.
+
+### Copies a program makes for itself
+
+A program that makes a copy, and is to take it away again by itself, can't go by the copy's name or id: by then they can be another machine's, or somebody can have the copy to keep. `duplicate NAME --throwaway --lease new` gives the copy a lease, a random word that is kept in its folder and comes back as `lease` with `--json`. `show ID --json` says it too, for as long as the copy has it.
+
+`set ID cores|ram|vram VALUE --lease LEASE`, `off ID --lease LEASE` and `remove ID --yes --lease LEASE` do their work only if the machine still has that lease. They take the copy's id, not its name. They look and do the work in one go: from the look on, nobody can change the machine or make it one to keep until they are done.
+
+Guesthouse deletes such a copy only if everything of it lies in its own folder: its disk, its firmware settings, its extra disks and all else that is the copy's own. What it only reads or shares, such as an ISO, a backing file or a shared folder, isn't the copy's, and no deletion touches it. So `duplicate` with `--lease` or `--delete-when-stopped` refuses a machine whose copy would have its disk on another drive, before anything is copied. With `--json` the answer has `"reason":"disk_elsewhere"` beside `"error":"failed"`. Make that copy without them, and delete it yourself.
+
+If a file of a copy comes to be elsewhere later, as by a link in its place or a drive mounted in its folder, `off` still turns the copy off. `remove` with the lease then deletes nothing, says that the copy stays and why, ends the lease and exits with code `3`. `remove` without a lease is a person's own word, and deletes such a machine as ever.
+
+The lease ends for good with the first thing that isn't known to say nothing of the copy's being kept:
+
+- any change of its settings without the lease, such as turning Throwaway off, which turning it on again doesn't undo, or giving it another name,
+- any change of them by something else than this Guesthouse: an earlier version, an editor, or a backup that is put back,
+- a copy, an export or a snapshot of it, a refresh of its clean state, an install, a larger disk or another backend,
+- adding one of its programs to the desktop's menu, or changing what is kept beside its settings, such as its app windows or its plugins.
+
+Starting, stopping, pausing and using it leaves the lease, also where a start moves the disk to another controller, and so does what the program sets with it. So does a `duplicate` of the copy that has a `--lease` itself, as that is a program's own copy again. No copy and no export has the original's lease.
+
+The lease and what `--delete-when-stopped` asks for are one file in the copy's folder, `lease`, which names the settings file it was written for. Without it, or with settings that aren't those, nothing deletes the copy but its user. The folder leaves the library in one step and is looked at once more there before anything in it goes. If it changed at the last moment, it gets its place back whole.
+
+After that, and once the machine is gone, `set`, `off` and `remove` with the lease do nothing and exit with code `3`. The program can forget the copy then. Any other failure exits with `1` as ever, one that leaves open whether the lease has ended too: the copy may still have it, so try again.
+
+A program that has to find its copy even if it is ended while the copy is made can choose the lease itself, note it first, and pass it in place of `new`. It takes 32 to 64 digits of `0-9` and `a-f`. Use a new random one for each copy. The lease is no secret that protects anything: whoever can run `guesthouse-vm` can remove the machine without it.
 
 `export` writes a machine that is off to one file, for Guesthouse on another PC, and follows the task like `start`. `import` makes a machine of such a file, called what it was called there unless `--name` says otherwise, and says what it changed on the way. [Copies](copies.md) says what goes in the file and how an import checks it.
 
@@ -434,6 +460,7 @@ Most `guesthouse-vm` commands accept `--json` for scripts and automation.
 - **Progress and diagnostics go to stderr:** Task steps, reading notices, driver extraction progress, recipe previews, cost estimates, and warnings are routed to `stderr` (sanitized for terminals) and never mixed into `stdout`.
 - **Confirmation refusals:** Destructive or review-gated commands invoked without `--yes` (or without `--yes --sha256 HASH` for `plugins enable`) exit with code `1` and print a structured JSON object on `stdout` with `"error": "confirmation_required"`, `"message"`, and command-specific review fields (such as `"sha256"` and `"permissions"` for `plugins enable`, or `"snapshot"` / `"files"` / `"recipe"`).
 - **Runtime failures:** Except for `exec` and `cp` below, runtime errors (unknown machine, machine not in the required state, invalid setting value, task failure, etc.) exit with code `1` and print `{"error":"failed","message":"..."}` on `stdout` (with `"checks"` additionally included when `setup --json` stops because host checks failed or because no `--driver` was passed while NVIDIA's driver is still missing; later `setup` failures such as a bad `--driver` installer or an unknown `--card` emit the standard `{"error":"failed","message":"..."}` without `"checks"`). The human error message is also written to `stderr`.
+- **Leases:** `set`, `off` and `remove` with `--lease` exit with code `3` when the machine doesn't have that lease or is gone, and print `{"error":"lease_ended","machines":"...","message":"..."}`. `machines` is the folder they looked in. If its drive isn't there, the copy isn't either: only a folder that is the one from before says that the copy is gone. Nothing was deleted then, or the copy is gone already. `message` says which files are the reason if the copy stays because of them, and is worth showing to a person. See [Copies a program makes for itself](#copies-a-program-makes-for-itself).
 - **`exec` and `cp`:** They always answer with their own result object, whose `error` says why there is no result (such as `vm_not_running` or `timeout`), and exit with the codes below. An unknown machine is `start_failed`.
 - **Startup environment limitation:** `GUESTHOUSE_SLOT` is validated during process startup before CLI argument parsing and dispatch. If `GUESTHOUSE_SLOT` is invalid, `exec` and `cp` answer with `start_failed` and code `125`, and every other command exits with code `1`, writes the error to `stderr` only, and leaves `stdout` empty even when `--json` is passed.
 - **Usage errors:** Unknown commands, unknown options (including passing `--json` to an exception command), or missing positional arguments fail during argument parsing with exit code `2`, usage text on `stderr`, and empty `stdout`.
@@ -446,6 +473,7 @@ Most `guesthouse-vm` commands accept `--json` for scripts and automation.
 | `0` | Command succeeded. For `exec`, `0` to `122` are the guest command's own |
 | `1` | Runtime failure or confirmation required (`--yes` / `--yes --sha256` needed) |
 | `2` | Usage error (bad command, unknown option, or wrong argument count) |
+| `3` | `set`, `off`, `remove` with `--lease`: the machine doesn't have that lease, or is gone |
 | `123` | `exec`: the guest command ended with a code that isn't passed on |
 | `124` | `exec`, `cp`: the time was up |
 | `125` | `exec`, `cp`: this PC or the guest's agent couldn't do it |
@@ -467,7 +495,7 @@ These commands intentionally do not accept `--json` (passing `--json` returns ex
 |---|---|
 | `list --json` | Array of `{id, name, os, running, paused, allow_mcp, remote_view}` (`remote_view` is `null` or `{port, address, fingerprint}`) |
 | `status NAME --json` | `{id, name, kind, state, step, busy, action, slot, error, display_problem, identity_note, jail_note, card_note, guest_gpu, network_cut, restore_point}` |
-| `show NAME --json` | `{id, name, kind, folder, cores, entire_cpu, ram_gib, automatic_ram, ram_label, backend, made_for_native, old_disk, profile, start_unjailed, allow_mcp, on_close, pause_on_sleep, idle_action, idle_minutes, throwaway, system_drive, iso, extra_disks, pci, backing_files, recipe, installing, token_refused_note, ...}` plus kind-specific fields (`vram_gib`, `screen`, `refresh_hz`, `sound`, `microphone`, `window_speed`, `auto_snapshot`, `virtio_disk`, `virtio_disk_leaving`, `dlss`, `stream_clocks`, `display_driver`, `vendor_id`, `remote_desktop`, `ssh`, `app_windows`, `remote_view`, `lean`, `lean_detail`, `defender`, `start_snapshots`, `virtio_net`, `network`, `passt`, `only_through`, `dns`, `bridge`, `share`, `share_read_only`, `share_address`, `forwards`, `ram_*`) |
+| `show NAME --json` | `{id, name, kind, folder, cores, entire_cpu, ram_gib, automatic_ram, ram_label, backend, made_for_native, old_disk, profile, start_unjailed, allow_mcp, on_close, pause_on_sleep, idle_action, idle_minutes, throwaway, lease, system_drive, iso, extra_disks, pci, backing_files, recipe, installing, token_refused_note, ...}` plus kind-specific fields (`vram_gib`, `screen`, `refresh_hz`, `sound`, `microphone`, `window_speed`, `auto_snapshot`, `virtio_disk`, `virtio_disk_leaving`, `dlss`, `stream_clocks`, `display_driver`, `vendor_id`, `remote_desktop`, `ssh`, `app_windows`, `remote_view`, `lean`, `lean_detail`, `defender`, `start_snapshots`, `virtio_net`, `network`, `passt`, `only_through`, `dns`, `bridge`, `share`, `share_read_only`, `share_address`, `forwards`, `ram_*`) |
 | `start NAME [--no-wait] --json` | `{id, name, state, slot, already_running, waited, warning, note}` |
 | `stop NAME --json` / `off NAME --json` | `{id, name, state, forced, already_off, note}` |
 | `pause NAME --json` | `{id, name, state, already_paused, note}` |
@@ -495,7 +523,7 @@ These commands intentionally do not accept `--json` (passing `--json` returns ex
 | `recipe NAME [--no-wait] --json` | `{id, name, recipe, waited, ran}` |
 | `lean NAME [--no-wait] --json` | `{id, name, waited, ran}` |
 | `scan-all NAME [--no-wait] --json` | `{id, name, waited, ran}` |
-| `duplicate NAME ... --json` | `{source_id, source_name, copy_id, copy_name, throwaway, delete_when_stopped, waited}` (`copy_id` is resolved from the created copy when waiting; `--no-wait` emits `provisional_copy_id` instead of `copy_id` because the background task replans when it runs) |
+| `duplicate NAME ... --json` | `{source_id, source_name, copy_id, copy_name, throwaway, delete_when_stopped, lease, waited}` (`lease` is `null` without one, `copy_id` is resolved from the created copy when waiting; `--no-wait` emits `provisional_copy_id` instead of `copy_id` because the background task replans when it runs) |
 | `export NAME FILE [--no-wait] --json` | `{id, name, file, waited}` |
 | `import FILE [--name NAME] --json` | `{id, name, backend, file, notes}` |
 | `set NAME SETTING VALUE --json` | `{id, name, setting, value, note, ...}` (extra fields where relevant: `cores`/`ram_gib`/`detail` for `profile`, `port` for `remote-view`, `already_maker` for `vendor-id`, `drive`/`token`/`token_file` for `system-drive`, `old_disks` for `backend`) |
