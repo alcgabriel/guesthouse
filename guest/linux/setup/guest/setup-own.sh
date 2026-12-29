@@ -192,6 +192,11 @@ build_now() {
     echo "$image_id $kernel" > "$target/built-for"
 }
 
+# For the host's commands and copies. The GPU has no use for it, so it's no reason to stop.
+install_exec_agent() {
+    "$installed/exec-agent.sh" || echo "The host's commands and copies won't reach this guest: their service couldn't be set up."
+}
+
 # A later driver image's scripts and settings, in a guest that's set up already: refresh.sh runs this at
 # boot. The packages and the build stay as they are; the boot builds for the new image anyway.
 if [ "${1:-}" = --refresh ]; then
@@ -215,6 +220,7 @@ if [ "${1:-}" = --refresh ]; then
         systemctl daemon-reload
         systemctl enable nvfwd-gpu.service nvfwd-desktop-watch.service
     fi
+    install_exec_agent
     exit 0
 fi
 
@@ -235,6 +241,7 @@ build_now
 label_for_selinux
 systemctl daemon-reload
 systemctl enable nvfwd-gpu.service nvfwd-desktop-watch.service
+install_exec_agent
 touch "$own_done_marker"
 echo
 echo "Done. Reboot, and the GPU comes up during the boot. Then, as root, nvfwd-check says what works."
