@@ -530,13 +530,9 @@ pub enum Card {
 }
 
 impl Card {
-    /// What a new machine has if nobody chooses a card: none on Guesthouse's own VMM, which has no card for a machine
-    /// yet, so that what is refused there is only ever a card that somebody chose.
-    pub fn by_default(vmm_backend: VmmBackend) -> Card {
-        match vmm_backend {
-            VmmBackend::HyperV => Card::Default,
-            VmmBackend::Native => Card::None,
-        }
+    /// What a new machine has if nobody chooses a card.
+    pub fn by_default(_vmm_backend: VmmBackend) -> Card {
+        Card::Default
     }
 }
 

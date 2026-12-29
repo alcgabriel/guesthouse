@@ -486,6 +486,7 @@ mod link_tests {
             service: "card".into(),
             driver_folder: Some(driver),
             memory: None,
+            pci_bdf: None,
         };
         (base, root, host, card)
     }

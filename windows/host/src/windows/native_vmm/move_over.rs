@@ -34,6 +34,7 @@ pub fn move_over(settings: &BootSettings, is_ready: bool, now: u64) -> Result<u6
         let refused = "A Windows machine can't be moved to Guesthouse's own VMM yet. It stays on Hyper-V.";
         return Err(refused.into());
     }
+    let super::gpu::Resolved { gpu_card, no_gpu_card, .. } = super::gpu::resolve(&settings.gpu)?;
     // As the machine will be there. A start would refuse it for the rest.
     let launch = Launch {
         start,
@@ -42,6 +43,8 @@ pub fn move_over(settings: &BootSettings, is_ready: bool, now: u64) -> Result<u6
         can_have_hyper_vs_devices: whp::has_hyper_vs_devices(),
         can_bridge: switch.is_some(),
         no_nesting: whp::can_nest().err(),
+        gpu_card,
+        no_gpu_card,
         has_few_rights: true,
         console_log: disk.with_extension("console.log"),
     };
