@@ -11,9 +11,14 @@
 //! is ended in that moment, or right after it made the file, leaves it, so the agent has another one remove
 //! it by its name from the folder it was made in ([`remove_temporary_in_folder`]). That is the open folder
 //! and no path, as another folder can have the path by then.
+//!
+//! A whole folder is copied by [`place_dir`](super::place_dir), on the same calls.
 
 use super::copy::{Names, Refusal, Side, is_temporary_name, names, put_in_place};
+use super::dir_copy::{REMOVE_PAUSE, REMOVE_TRIES};
 use super::job::{done, is_error};
+pub use super::listing::Kind;
+use super::place_dir::remove_folder;
 use crate::broker::windows::sys::wide;
 use std::ffi::c_void;
 use std::fs::File;
@@ -21,7 +26,6 @@ use std::io::{Error, ErrorKind, Result as IoResult, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 use std::thread;
-use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
     OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_INVALID_INFO_CLASS, UNICODE_STRING,
@@ -36,20 +40,16 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 /// So much of a file may wait to get to the disk, as a copy can't be ended while it waits for that.
-const SYNC_EVERY: u64 = 32 * 1024 * 1024;
+pub(super) const SYNC_EVERY: u64 = 32 * 1024 * 1024;
 
-/// How often an unfinished file is tried to be removed, as a virus scanner can have it open for a moment.
-const REMOVE_TRIES: u32 = 20;
-const REMOVE_PAUSE: Duration = Duration::from_millis(50);
-
-const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+pub(super) const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
 // The native calls' own numbers and structure, as in Windows' DDK.
-const FILE_OPEN: u32 = 1;
-const FILE_CREATE: u32 = 2;
-const FILE_DIRECTORY_FILE: u32 = 0x1;
+pub(super) const FILE_OPEN: u32 = 1;
+pub(super) const FILE_CREATE: u32 = 2;
+pub(super) const FILE_DIRECTORY_FILE: u32 = 0x1;
 const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
-const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
+pub(super) const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
 const FILE_OPEN_REPARSE_POINT: u32 = 0x20_0000;
 const FILE_RENAME_INFORMATION: i32 = 10;
 const FILE_RENAME_INFORMATION_EX: i32 = 65;
@@ -101,17 +101,18 @@ fn nt(status: NTSTATUS) -> IoResult<()> {
 
 /// How a name in a folder is opened.
 #[derive(Clone, Copy)]
-struct Way {
-    access: u32,
-    share: u32,
-    disposition: u32,
-    options: u32,
+pub(super) struct Way {
+    pub access: u32,
+    pub share: u32,
+    pub disposition: u32,
+    pub options: u32,
 }
 
-const LOOK: Way = Way { access: FILE_READ_ATTRIBUTES, share: SHARE_ALL, disposition: FILE_OPEN, options: 0 };
+pub(super) const LOOK: Way =
+    Way { access: FILE_READ_ATTRIBUTES, share: SHARE_ALL, disposition: FILE_OPEN, options: 0 };
 const FOLDER: Way =
     Way { access: FILE_TRAVERSE | FILE_READ_ATTRIBUTES, options: FILE_DIRECTORY_FILE, ..LOOK };
-const READ: Way =
+pub(super) const READ: Way =
     Way { access: FILE_READ_DATA | FILE_READ_ATTRIBUTES, options: FILE_NON_DIRECTORY_FILE, ..LOOK };
 /// The right to delete is what renaming it takes too.
 const NEW: Way = Way {
@@ -125,7 +126,7 @@ const NEW: Way = Way {
 const REMOVE: Way = Way { access: DELETE | FILE_READ_ATTRIBUTES, ..LOOK };
 
 /// Opens what has that one name in the folder. A link is opened itself and not what is behind it.
-fn open_at(folder: &OwnedHandle, name: &str, way: Way) -> IoResult<OwnedHandle> {
+pub(super) fn open_at(folder: &OwnedHandle, name: &str, way: Way) -> IoResult<OwnedHandle> {
     let units: Vec<u16> = name.encode_utf16().collect();
     let length =
         u16::try_from(size_of_val(&units[..])).map_err(|_| Error::from(ErrorKind::InvalidFilename))?;
@@ -182,17 +183,6 @@ fn open_root(drive: char) -> IoResult<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
-/// What a name in a folder stands for, a link being one whatever is behind it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    File,
-    Folder,
-    /// A symbolic link, a junction, a mount point, or anything else that Windows reads on elsewhere.
-    Link,
-    /// Nothing that is on a disk.
-    Special,
-}
-
 /// What `handle` stands for. This queries Windows synchronously, so callers in the SYSTEM agent that check
 /// an untrusted handle from a worker ([`super::handover::take_folder`]) run it with a time limit.
 pub fn kind_of(handle: &OwnedHandle) -> IoResult<Kind> {
@@ -225,19 +215,8 @@ impl<'a> Place<'a> {
     pub fn find(path: &'a str, side: Side, home: Option<&str>) -> Result<Self, Refusal> {
         let Names { drive, names: mut below } = names(path, side)?;
         let (last, _) = below.pop().ok_or_else(|| side.is_folder())?;
-        let mut folder = None;
-        if drive.is_none() {
-            let no_home = || Refusal::new("the path has no drive, and the user has no folder it could be in");
-            let home = home.map(|home| home.trim_end_matches(['/', '\\'])).ok_or_else(no_home)?;
-            let Names { drive, names } = names(home, side).map_err(|_| no_home())?;
-            folder = Some(walk(open_drive(drive.ok_or_else(no_home)?)?, home, &names)?);
-        }
-        let folder = match (folder, drive) {
-            (Some(folder), _) => folder,
-            (None, Some(drive)) => open_drive(drive)?,
-            (None, None) => return Err(Refusal::new("the path has no drive")),
-        };
-        Ok(Self { folder: walk(folder, path, &below)?, name: last, path, side })
+        let start = open_start(drive, home, side)?;
+        Ok(Self { folder: walk(start, path, &below)?, name: last, path, side })
     }
 
     /// The open folder, which stays the same one wherever it is moved to.
@@ -300,9 +279,9 @@ impl<'a> Place<'a> {
     }
 }
 
-/// Removes the unfinished file of that name from the open folder, if there is one. That is certain
-/// once this is well: it is looked for again after it was deleted. A link or a folder of that name is
-/// none of ours, and stays.
+/// Removes the unfinished file or folder of that name from the open folder, if there is one. That is certain
+/// once this is well: it is looked for again after it was deleted. A link of that name is none of ours, and
+/// stays.
 pub fn remove_temporary_in_folder(folder: &OwnedHandle, temporary: &str) -> Result<(), Refusal> {
     only_temporary(temporary)?;
     let mut tries = 0;
@@ -312,7 +291,13 @@ pub fn remove_temporary_in_folder(folder: &OwnedHandle, temporary: &str) -> Resu
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
             Err(error) => Some(error),
             Ok((Kind::File, file)) => set_deleted(&File::from(file), true).err(),
-            Ok(_) => return Err(Refusal::new("what has the unfinished file's name is no file")),
+            Ok((Kind::Folder, left)) => {
+                drop(left);
+                remove_folder(folder, temporary).err()
+            }
+            Ok((Kind::Link | Kind::Special, _)) => {
+                return Err(Refusal::new("what has the unfinished file's name is no file and no folder"));
+            }
         };
         tries += 1;
         if tries >= REMOVE_TRIES {
@@ -326,25 +311,48 @@ pub fn remove_temporary_in_folder(folder: &OwnedHandle, temporary: &str) -> Resu
     }
 }
 
-fn only_temporary(name: &str) -> Result<(), Refusal> {
+pub(super) fn only_temporary(name: &str) -> Result<(), Refusal> {
     let why = || Refusal::new("the copy got no name for its unfinished file");
     is_temporary_name(name).then_some(()).ok_or_else(why)
+}
+
+/// The folder that a path starts at: the root of its drive or, without one, the user's folder `home`.
+pub(super) fn open_start(
+    drive: Option<char>,
+    home: Option<&str>,
+    side: Side,
+) -> Result<OwnedHandle, Refusal> {
+    if let Some(drive) = drive {
+        return open_drive(drive);
+    }
+    let no_home = || Refusal::new("the path has no drive, and the user has no folder it could be in");
+    let home = home.map(|home| home.trim_end_matches(['/', '\\'])).ok_or_else(no_home)?;
+    let Names { drive, names } = names(home, side).map_err(|_| no_home())?;
+    walk(open_drive(drive.ok_or_else(no_home)?)?, home, &names)
 }
 
 fn open_drive(drive: char) -> Result<OwnedHandle, Refusal> {
     open_root(drive).map_err(|error| Refusal::new(format!("the path's drive can't be opened: {error}")))
 }
 
+/// Opens what should be a folder by a `way` that is only for one, and says what it is.
+pub(super) fn open_folder_at(folder: &OwnedHandle, name: &str, way: Way) -> IoResult<(Kind, OwnedHandle)> {
+    let opened = open_at(folder, name, way).and_then(|next| Ok((kind_of(&next)?, next)));
+    // A link to a file isn't opened as a folder, so it is looked at as it is.
+    opened.or_else(|error| match open_at(folder, name, LOOK) {
+        Ok(other) if kind_of(&other)? != Kind::Folder => Ok((kind_of(&other)?, other)),
+        _ => Err(error),
+    })
+}
+
 /// Goes down from `folder` by the names, which are of `path`.
-fn walk(mut folder: OwnedHandle, path: &str, names: &[(&str, usize)]) -> Result<OwnedHandle, Refusal> {
+pub(super) fn walk(
+    mut folder: OwnedHandle,
+    path: &str,
+    names: &[(&str, usize)],
+) -> Result<OwnedHandle, Refusal> {
     for (name, end) in names {
-        let kind = open_at(&folder, name, FOLDER).and_then(|next| Ok((kind_of(&next)?, next)));
-        // A link to a file isn't opened as a folder, so it is looked at as it is.
-        let kind = kind.or_else(|error| match open_at(&folder, name, LOOK) {
-            Ok(other) if kind_of(&other)? != Kind::Folder => Ok((kind_of(&other)?, other)),
-            _ => Err(error),
-        });
-        folder = match kind {
+        folder = match open_folder_at(&folder, name, FOLDER) {
             Ok((Kind::Folder, next)) => next,
             Ok((Kind::Link, _)) => return Err(Refusal::link("a folder of the path", &path[..*end])),
             Ok((Kind::File | Kind::Special, _)) => {
@@ -357,7 +365,7 @@ fn walk(mut folder: OwnedHandle, path: &str, names: &[(&str, usize)]) -> Result<
 }
 
 /// Has the file deleted when its last handle is closed, or not. Nobody else can open it meanwhile.
-fn set_deleted(file: &File, is_deleted: bool) -> IoResult<()> {
+pub(super) fn set_deleted(file: &impl AsRawHandle, is_deleted: bool) -> IoResult<()> {
     let about = FILE_DISPOSITION_INFO { DeleteFile: is_deleted };
     // SAFETY: the handle is open, and the structure is the one this class has, with its own size.
     done(unsafe {
@@ -370,8 +378,14 @@ fn set_deleted(file: &File, is_deleted: bool) -> IoResult<()> {
     })
 }
 
-/// Gives the open file that name in the open folder, in place of the file that has it.
-fn rename(file: &File, folder: &OwnedHandle, name: &str) -> IoResult<()> {
+/// Gives the open file or folder that name in the open folder. If something has the name already, that is an
+/// error, or with `replaces` it is replaced if it is a file.
+pub(super) fn rename(
+    file: &impl AsRawHandle,
+    folder: &OwnedHandle,
+    name: &str,
+    replaces: bool,
+) -> IoResult<()> {
     let name: Vec<u16> = name.encode_utf16().collect();
     let name_at = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
     let bytes = name_at + size_of_val(&name[..]);
@@ -380,7 +394,7 @@ fn rename(file: &File, folder: &OwnedHandle, name: &str) -> IoResult<()> {
     let about = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
     // SAFETY: the buffer is zeroed, aligned, and long enough for the structure and the name in it.
     unsafe {
-        (*about).Anonymous.Flags = RENAME_REPLACE;
+        (*about).Anonymous.Flags = if replaces { RENAME_REPLACE } else { 0 };
         (*about).RootDirectory = folder.as_raw_handle();
         (*about).FileNameLength = size_of_val(&name[..]) as u32;
         let place = about.cast::<u8>().add(name_at).cast::<u16>();
@@ -398,7 +412,7 @@ fn rename(file: &File, folder: &OwnedHandle, name: &str) -> IoResult<()> {
             // SAFETY: as above.
             unsafe {
                 (*about).Anonymous.Flags = 0;
-                (*about).Anonymous.ReplaceIfExists = true;
+                (*about).Anonymous.ReplaceIfExists = replaces;
             }
             set(about, FILE_RENAME_INFORMATION)
         }
@@ -444,7 +458,7 @@ impl Begun<'_> {
         if !goes_on() {
             return Ok(None);
         }
-        let rename = || rename(&self.file, &self.place.folder, self.place.name);
+        let rename = || rename(&self.file, &self.place.folder, self.place.name, true);
         put_in_place(|is_deleted| set_deleted(&self.file, is_deleted), rename).map_err(failed)?;
         self.is_whole = true;
         Ok(Some(self.written))

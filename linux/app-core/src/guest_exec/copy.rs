@@ -117,7 +117,7 @@ pub(crate) fn run_cp_get_with_async_sink<S: CpSink + Send + 'static>(
         let (returned, warning) = sink.close();
         return (merge_cleanup_warning(cancelled_before_start(), warning), returned);
     }
-    let get = OpenKind::CpGet(CpOpen { path: remote_src.to_owned() });
+    let get = OpenKind::CpGet(CpOpen { path: remote_src.to_owned(), recursive: false });
     let wait_until = options.wait.and_then(|wait| Instant::now().checked_add(wait));
     let patience = Patience::of(options.wait, AGENT_BACK_WITHIN);
     let result = ask_until_there(connector, &options.cancel, patience, || {
@@ -221,7 +221,8 @@ pub(crate) fn run_cp_put_with_async_source<R: Read + Send + 'static>(
         let returned = source.close();
         return (cancelled_before_start(), returned);
     }
-    let put = OpenKind::CpPut(CpPutOpen { path: remote_dst.to_owned(), size_hint, mode: None });
+    let put =
+        OpenKind::CpPut(CpPutOpen { path: remote_dst.to_owned(), size_hint, mode: None, recursive: false });
     let result = try_copy(
         connector,
         &put,

@@ -352,9 +352,15 @@ fn v2_payload(rng: &mut Rng, kind: FrameType) -> Vec<u8> {
         FrameType::Open => {
             let path = "a".repeat(1 + rng.below(40) as usize);
             encode_open_v2(&match rng.below(3) {
-                0 => OpenKind::CpGet(CpOpen { path }),
-                1 => OpenKind::CpPut(CpPutOpen { path, size_hint: Some(rng.next()), mode: None }),
-                _ => decode_open(&payload(rng, kind)).unwrap_or(OpenKind::CpGet(CpOpen { path })),
+                0 => OpenKind::CpGet(CpOpen { path, recursive: rng.below(2) == 0 }),
+                1 => OpenKind::CpPut(CpPutOpen {
+                    path,
+                    size_hint: Some(rng.next()),
+                    mode: None,
+                    recursive: rng.below(2) == 0,
+                }),
+                _ => decode_open(&payload(rng, kind))
+                    .unwrap_or(OpenKind::CpGet(CpOpen { path, recursive: false })),
             })
             .unwrap()
         }

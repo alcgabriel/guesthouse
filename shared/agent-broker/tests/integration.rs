@@ -80,7 +80,7 @@ fn concurrent_exec_not_blocked_by_large_cp() {
     let (cp_tx, cp_rx) = mpsc::channel();
     let cp_thread = thread::spawn(move || {
         let mut client = UnixStream::connect(&cp_sock).unwrap();
-        let req = OpenRequest::CpOut { path: "size:1048576".into() };
+        let req = OpenRequest::CpOut { path: "size:1048576".into(), recursive: false };
         write_frame(&mut client, &Frame::json(FrameType::Open, CLIENT_STREAM_ID, &req).unwrap()).unwrap();
         let (mut total, mut saw_eof, mut got_result) = (0usize, false, false);
         while let Ok(frame) = read_frame(&mut client) {
@@ -138,7 +138,7 @@ fn slow_reader_does_not_stall_other_stream() {
     let (broker, guest_thread) = spawn_mock_broker("slow");
     let sock = broker.socket_path().to_path_buf();
     let mut slow_client = UnixStream::connect(&sock).unwrap();
-    let cp_req = OpenRequest::CpOut { path: "size:524288".into() };
+    let cp_req = OpenRequest::CpOut { path: "size:524288".into(), recursive: false };
     write_frame(&mut slow_client, &Frame::json(FrameType::Open, CLIENT_STREAM_ID, &cp_req).unwrap()).unwrap();
     thread::sleep(Duration::from_millis(50));
 

@@ -179,8 +179,13 @@ fn a_host_that_breaks_the_rules_loses_its_work_and_can_start_over() {
 #[test]
 fn a_copy_that_isnt_served_gets_a_copys_result() {
     let mut host = host(1);
-    let get = OpenKind::CpGet(CpOpen { path: "/etc/hostname".to_owned() });
-    let put = OpenKind::CpPut(CpPutOpen { path: "/tmp/x".to_owned(), size_hint: None, mode: None });
+    let get = OpenKind::CpGet(CpOpen { path: "/etc/hostname".to_owned(), recursive: false });
+    let put = OpenKind::CpPut(CpPutOpen {
+        path: "/tmp/x".to_owned(),
+        size_hint: None,
+        mode: None,
+        recursive: false,
+    });
     for open in [get, put] {
         let stream_id = host.open(&open);
         let (_, result) = host.finish(stream_id);
@@ -201,7 +206,7 @@ fn a_command_whose_thread_fails_still_gets_a_result() {
 #[test]
 fn a_host_that_only_asks_and_never_reads_is_cut_off() {
     let mut host = host(1);
-    let copy = encode_open(&OpenKind::CpGet(CpOpen { path: "x".to_owned() })).unwrap();
+    let copy = encode_open(&OpenKind::CpGet(CpOpen { path: "x".to_owned(), recursive: false })).unwrap();
     host.stream.set_write_timeout(Some(PATIENCE)).unwrap();
     // More answers than the socket and the queue hold. The agent goes on reading all the while.
     for stream_id in 1..20_000 {

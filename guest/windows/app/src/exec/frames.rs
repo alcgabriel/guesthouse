@@ -31,6 +31,8 @@
 //! - Another worker, which is to remove the file of one that is over, gets its name in the DATA too, then a
 //!   CANCEL, and an OPEN with the number of a handle for the folder that the agent made in that worker. It
 //!   never hears of a path.
+//! - A whole folder is copied in just the same way. What comes in place of the file is an archive of the
+//!   folder, and what isn't whole yet is a folder.
 //!
 //! So the pipe never holds output that the host has no credit for, and what has no output in it is never
 //! held up behind some.
@@ -217,12 +219,16 @@ mod tests {
 
     #[test]
     fn a_worker_is_asked_for_one_thing_and_knows_the_unfinished_files_name() {
-        let get = OpenKind::CpGet(CpOpen { path: "a".to_owned() });
-        let open = CpPutOpen { path: "a".to_owned(), size_hint: None, mode: None };
+        let get = OpenKind::CpGet(CpOpen { path: "a".to_owned(), recursive: false });
+        let open = CpPutOpen { path: "a".to_owned(), size_hint: None, mode: None, recursive: false };
         let put = |name: &str| Asked::Put { open: open.clone(), temporary: name.to_owned() };
         let clear = |name: &str, folder| Asked::Clear { temporary: name.to_owned(), folder };
         let name = ".gh-cp-01.tmp";
-        for whole in [Asked::Open(get.clone()), put(name), clear(name, 0x1A4)] {
+        let get_folder = OpenKind::CpGet(CpOpen { path: "a".to_owned(), recursive: true });
+        let put_folder =
+            Asked::Put { open: CpPutOpen { recursive: true, ..open.clone() }, temporary: name.to_owned() };
+        let folders = [Asked::Open(get_folder), put_folder];
+        for whole in [Asked::Open(get.clone()), put(name), clear(name, 0x1A4)].into_iter().chain(folders) {
             let frames = whole.frames().unwrap();
             assert_eq!(asked(&frames), Some(whole));
             assert_eq!(asked(&frames[..frames.len() - 1]), None);
@@ -240,7 +246,7 @@ mod tests {
     #[test]
     fn a_worker_hears_of_a_window_first_and_only_if_it_isnt_the_usual_one() {
         assert_eq!(window_frame(INITIAL_CREDIT), None);
-        let get = Asked::Open(OpenKind::CpGet(CpOpen { path: "a".to_owned() }));
+        let get = Asked::Open(OpenKind::CpGet(CpOpen { path: "a".to_owned(), recursive: false }));
         let window = window_frame(65_536).unwrap();
         let frames = [vec![window.clone()], get.frames().unwrap()].concat();
         assert_eq!(asked_with_window(&frames), Some((get, 65_536)));
@@ -252,7 +258,7 @@ mod tests {
 
     #[test]
     fn a_window_that_no_stream_can_start_with_is_refused() {
-        let get = Asked::Open(OpenKind::CpGet(CpOpen { path: "a".to_owned() }));
+        let get = Asked::Open(OpenKind::CpGet(CpOpen { path: "a".to_owned(), recursive: false }));
         let (kind, open) = get.frames().unwrap().remove(0);
         let read = |stream_id, window: u32| {
             let mut bytes =

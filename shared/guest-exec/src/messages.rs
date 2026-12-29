@@ -147,11 +147,14 @@ impl fmt::Debug for ExecOpen {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CpOpen {
     pub path: String,
+    /// Copies a directory as an uncompressed PAX tar stream. Requires [`crate::v2::FEATURE_CP_DIR`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recursive: bool,
 }
 
 impl fmt::Debug for CpOpen {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CpOpen").field("path", &Redacted).finish()
+        f.debug_struct("CpOpen").field("path", &Redacted).field("recursive", &self.recursive).finish()
     }
 }
 
@@ -164,6 +167,9 @@ pub struct CpPutOpen {
     /// The permission bits the file is to have, if its sender says any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<u32>,
+    /// Copies a directory as an uncompressed PAX tar stream. Requires [`crate::v2::FEATURE_CP_DIR`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recursive: bool,
 }
 
 impl fmt::Debug for CpPutOpen {
@@ -172,6 +178,7 @@ impl fmt::Debug for CpPutOpen {
             .field("path", &Redacted)
             .field("size_hint", &self.size_hint)
             .field("mode", &self.mode)
+            .field("recursive", &self.recursive)
             .finish()
     }
 }
@@ -263,6 +270,17 @@ pub struct ExecResultPayload {
     pub killed_children: bool,
 }
 
+/// Typed failure category reported by a guest agent on recursive directory copy so host callers
+/// (such as `guesthouse-vm mcp-agent`) preserve limit and policy refusal codes even when the guest
+/// refuses before streaming archive entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CpFailureKind {
+    ByteLimit,
+    EntryLimit,
+    PolicyDenied,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CpResultPayload {
     #[serde(default)]
@@ -275,6 +293,8 @@ pub struct CpResultPayload {
     pub bytes: u64,
     #[serde(default)]
     pub skipped: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<CpFailureKind>,
 }
 
 impl ResultPayload {

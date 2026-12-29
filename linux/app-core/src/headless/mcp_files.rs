@@ -5,7 +5,7 @@
 use super::mcp_agent::Refusal;
 use super::mcp_folder::{FolderProblem, open_folder};
 use crate::context::Context;
-use crate::guest_exec::{AnchoredDir, OpenedLocalSource, RESOLVE_CONFINED, walk};
+use crate::guest_exec::{AnchoredDir, OpenedLocalDir, OpenedLocalSource, RESOLVE_CONFINED, walk};
 use crate::machine::McpFolder;
 use rustix::fs::{
     AtFlags, FileType, Mode, OFlags, fcntl_getfl, fcntl_setfl, fstat, openat2, readlinkat, statat,
@@ -22,6 +22,9 @@ const HIDDEN_NAME: &str = "host_path names a hidden file or folder, which isn't 
 const THROUGH_A_LINK: &str = "host_path goes through a symbolic link, which is never followed.";
 const NOT_THERE: &str = "There is nothing at that host_path.";
 const NOT_A_FILE: &str = "host_path names something other than a regular file.";
+const NOT_A_DIR: &str = "host_path names something other than a directory.";
+const TARGET_EXISTS: &str =
+    "host_path already exists; recursive cp_out refuses to overwrite or merge into an existing path.";
 
 /// A place for a file: the open folder it goes in, and its name there.
 pub(super) struct Target {
@@ -109,6 +112,73 @@ pub(super) fn open_target(context: &Context, folder: &McpFolder, path: &str) -> 
         Err(errno) => return Err(refused(&dir, name, errno)),
     }
     Ok(Target { dir, name: name.to_owned() })
+}
+
+/// Opens the directory at `path` to recursively copy it into the guest. `path == "."` names the
+/// allowlisted folder root itself.
+pub(super) fn open_source_dir(
+    context: &Context,
+    folder: &McpFolder,
+    path: &str,
+) -> Result<OpenedLocalDir, Refusal> {
+    if path == "." {
+        let root = open_root(context, folder)?;
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let fd = walk(|| openat2(&**root.fd(), ".", flags, Mode::empty(), RESOLVE_CONFINED))
+            .map_err(|errno| refused(&root, ".", errno))?;
+        let found = fstat(&fd).map_err(|errno| refused(&root, ".", errno))?;
+        if FileType::from_raw_mode(found.st_mode) != FileType::Directory {
+            return Err(Refusal::invalid(NOT_A_DIR));
+        }
+        return Ok(OpenedLocalDir { dir_fd: fd, basename: None });
+    }
+    check_host_path(path, folder.hidden)?;
+    let root = open_root(context, folder)?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = match walk(|| openat2(&**root.fd(), path, flags, Mode::empty(), RESOLVE_CONFINED)) {
+        Ok(fd) => fd,
+        Err(Errno::NOTDIR) => return Err(classify_not_dir(&root, path)),
+        Err(errno) => return Err(refused(&root, path, errno)),
+    };
+    let found = fstat(&fd).map_err(|errno| refused(&root, path, errno))?;
+    if FileType::from_raw_mode(found.st_mode) != FileType::Directory {
+        return Err(Refusal::invalid(NOT_A_DIR));
+    }
+    let basename = path.rsplit('/').next().unwrap_or(path).to_owned();
+    Ok(OpenedLocalDir { dir_fd: fd, basename: Some(basename) })
+}
+
+/// Opens the parent folder for a new directory target at `path` (recursive `cp_out`). Refuses `"."`
+/// and any existing target without creating missing parent directories.
+pub(super) fn open_target_dir(context: &Context, folder: &McpFolder, path: &str) -> Result<Target, Refusal> {
+    check_host_path(path, folder.hidden)?;
+    let root = open_root(context, folder)?;
+    let (dir, name) = match path.rsplit_once('/') {
+        Some((parent, name)) => (AnchoredDir::from_fd(open_dir(&root, parent)?), name),
+        None => (root, path),
+    };
+    match statat(&**dir.fd(), name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(found) => match FileType::from_raw_mode(found.st_mode) {
+            FileType::Symlink => return Err(Refusal::denied(THROUGH_A_LINK)),
+            _ => return Err(Refusal::invalid(TARGET_EXISTS)),
+        },
+        Err(Errno::NOENT) => {}
+        Err(errno) => return Err(refused(&dir, name, errno)),
+    }
+    Ok(Target { dir, name: name.to_owned() })
+}
+
+fn classify_not_dir(root: &AnchoredDir, path: &str) -> Refusal {
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match walk(|| openat2(&**root.fd(), path, flags, Mode::empty(), RESOLVE_CONFINED)) {
+        Ok(found) => match fstat(&found).map(|st| FileType::from_raw_mode(st.st_mode)) {
+            Ok(FileType::Symlink) => Refusal::denied(THROUGH_A_LINK),
+            Ok(_) => Refusal::invalid(NOT_A_DIR),
+            Err(errno) => refused(root, path, errno),
+        },
+        Err(Errno::LOOP | Errno::XDEV) => Refusal::denied(THROUGH_A_LINK),
+        Err(_) => Refusal::not_found(NOT_THERE),
+    }
 }
 
 fn open_dir(root: &AnchoredDir, path: &str) -> Result<OwnedFd, Refusal> {

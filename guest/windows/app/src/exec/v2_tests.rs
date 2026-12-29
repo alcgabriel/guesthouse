@@ -8,8 +8,8 @@ use super::test_host::{PATIENCE, exec_open};
 use super::test_host_v2::{End, HostV2, PretendPort};
 use guesthouse_guest_exec::start::HELLO_WITHIN;
 use guesthouse_guest_exec::v2::{
-    DEFAULT_MAX_STREAMS, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_STDIN, FEATURE_EXEC_UNPRIVILEGED, HelloV2,
-    NO_SESSION,
+    DEFAULT_MAX_STREAMS, FEATURE_CP_DIR, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_STDIN, FEATURE_EXEC_UNPRIVILEGED,
+    HelloV2, NO_SESSION,
 };
 use guesthouse_guest_exec::{
     CpOpen, CpPutOpen, CpResultPayload, CreditPayload, CreditReturn, ExecError, ExecOpen, ExecResultPayload,
@@ -141,11 +141,16 @@ fn exec_with_stdin(command: &str, number: usize) -> OpenKind {
 }
 
 fn get(length: usize) -> OpenKind {
-    OpenKind::CpGet(CpOpen { path: length.to_string() })
+    OpenKind::CpGet(CpOpen { path: length.to_string(), recursive: false })
 }
 
 fn put() -> OpenKind {
-    OpenKind::CpPut(CpPutOpen { path: r"C:\x".to_owned(), size_hint: None, mode: Some(0o6755) })
+    OpenKind::CpPut(CpPutOpen {
+        path: r"C:\x".to_owned(),
+        size_hint: None,
+        mode: Some(0o6755),
+        recursive: false,
+    })
 }
 
 fn host_with(max_streams: u32, window: u32) -> HostV2<TcpStream> {
@@ -170,6 +175,7 @@ fn the_agent_waits_for_the_hosts_hello_and_answers_with_what_both_take() {
         // Every command runs in the desktop session here, so the second takes nothing to keep to.
         assert!(hello.has(FEATURE_EXEC_UNPRIVILEGED) && hello.has(FEATURE_EXEC_DESKTOP));
         assert!(hello.has(FEATURE_EXEC_STDIN));
+        assert!(hello.has(FEATURE_CP_DIR));
         host.open(1, &exec("print", 3));
         assert_eq!(host.finish(1).stdout, b"xxx");
         host.assert_silent_for(Duration::from_millis(50));

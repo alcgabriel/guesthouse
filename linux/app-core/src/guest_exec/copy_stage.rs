@@ -21,6 +21,7 @@
 //!   re-checks `cancel_requested` / `CommitGate` before releasing the mutex and immediately unlinks
 //!   if cancellation won.
 
+use crate::guest_exec::copy_dir_fs::remove_confined_dir_tree;
 use crate::guest_exec::copy_fs::{AnchoredDir, CpSink, RESOLVE_CONFINED, check_target_entry, walk};
 use crate::random::random_hex;
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, linkat, openat2, renameat, statat, unlinkat};
@@ -127,7 +128,7 @@ impl CommitGate {
 #[derive(Default)]
 struct StagedCleanupState {
     cancelled: bool,
-    staged: Option<(Arc<OwnedFd>, String)>,
+    staged: Option<(Arc<OwnedFd>, String, bool)>,
     cleanup_error: Option<String>,
 }
 
@@ -209,20 +210,93 @@ impl StagedFileCleanup {
         }
     }
 
+    pub(crate) fn record_dir_cleanup_error(&self, temp_name: &str, err: &io::Error) {
+        let msg = format!(
+            "Unfinished staging directory {temp_name} could not be removed ({err}) and may still be there."
+        );
+        self.lock_state().cleanup_error.get_or_insert(msg);
+    }
+
+    /// Creates a staged directory inside `dir` while holding the cleanup mutex so ownership is
+    /// recorded atomically and cancellation cannot collide with pre-existing entries.
+    pub(crate) fn create_owned_dir<F>(
+        &self,
+        dir: &Arc<OwnedFd>,
+        gate: Option<&CommitGate>,
+        mut try_create: F,
+    ) -> io::Result<String>
+    where
+        F: FnMut(&str) -> Result<(), Errno>,
+    {
+        for _ in 0..TEMP_CREATE_ATTEMPTS {
+            let temp_name = next_temp_name();
+            let mut guard = self.lock_state();
+            if is_cancelled_locked(Some(self), Some(&guard), gate) {
+                return Err(cancelled_io_error());
+            }
+            match try_create(&temp_name) {
+                Ok(()) => {
+                    if is_cancelled_locked(Some(self), Some(&guard), gate) {
+                        guard.cancelled = true;
+                        if let Err(err) = remove_confined_dir_tree(dir, &temp_name) {
+                            guard.staged = Some((dir.clone(), temp_name.clone(), true));
+                            guard.cleanup_error = Some(format!(
+                                "Unfinished staging directory {temp_name} could not be removed ({err}) and may still be there."
+                            ));
+                        }
+                        drop(guard);
+                        return Err(cancelled_io_error());
+                    }
+                    guard.staged = Some((dir.clone(), temp_name.clone(), true));
+                    return Ok(temp_name);
+                }
+                Err(Errno::EXIST) => {
+                    let cancelled = is_cancelled_locked(Some(self), Some(&guard), gate);
+                    drop(guard);
+                    if cancelled || is_cancelled_now(Some(self), gate) {
+                        return Err(cancelled_io_error());
+                    }
+                }
+                Err(errno) => {
+                    drop(guard);
+                    return Err(io::Error::from(errno));
+                }
+            }
+        }
+        Err(io::Error::new(ErrorKind::AlreadyExists, "could not create a unique staging directory"))
+    }
+
     fn unlink_locked(guard: &mut StagedCleanupState) -> Result<(), String> {
-        let Some((dir, temp_name)) = guard.staged.clone() else {
+        let Some((dir, temp_name, is_dir)) = guard.staged.clone() else {
             return guard.cleanup_error.clone().map_or(Ok(()), Err);
         };
-        match unlinkat(&*dir, &temp_name, AtFlags::empty()) {
-            Ok(()) | Err(Errno::NOENT) => {
-                guard.staged = None;
-                guard.cleanup_error = None;
-                Ok(())
+        if is_dir {
+            match remove_confined_dir_tree(&dir, &temp_name) {
+                Ok(()) => {
+                    guard.staged = None;
+                    guard.cleanup_error = None;
+                    Ok(())
+                }
+                Err(err) => {
+                    let msg = format!(
+                        "Unfinished staging directory {temp_name} could not be removed ({err}) and may still be there."
+                    );
+                    guard.cleanup_error = Some(msg.clone());
+                    Err(msg)
+                }
             }
-            Err(errno) => {
-                let msg = format_cleanup_error(&temp_name, errno);
-                guard.cleanup_error = Some(msg.clone());
-                Err(msg)
+        } else {
+            match unlinkat(&*dir, &temp_name, AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => {
+                    guard.staged = None;
+                    guard.cleanup_error = None;
+                    Ok(())
+                }
+                Err(errno) => {
+                    let msg = format_cleanup_error(&temp_name, errno);
+                    guard.cleanup_error = Some(msg.clone());
+                    Err(msg)
+                }
             }
         }
     }
@@ -440,7 +514,7 @@ fn create_named_temp_in_dir(
                         Ok(()) | Err(Errno::NOENT) => {}
                         Err(errno) => {
                             if let Some(state) = guard.as_deref_mut() {
-                                state.staged = Some((dir.clone(), temp_name.clone()));
+                                state.staged = Some((dir.clone(), temp_name.clone(), false));
                                 state.cleanup_error = Some(format_cleanup_error(&temp_name, errno));
                             }
                         }
@@ -450,7 +524,7 @@ fn create_named_temp_in_dir(
                     return Err(cancelled_io_error());
                 }
                 if let Some(state) = guard.as_deref_mut() {
-                    state.staged = Some((dir.clone(), temp_name.clone()));
+                    state.staged = Some((dir.clone(), temp_name.clone(), false));
                 }
                 drop(guard);
                 return Ok(TempFile {

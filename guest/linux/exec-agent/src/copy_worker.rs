@@ -20,6 +20,7 @@
 //! A process that only cleans up after another has the empty OPEN with that one's folder from the agent, and
 //! never hears of the path.
 
+use crate::dir_copy;
 use crate::place::{Place, Refusal, Side};
 use crate::sys;
 use guesthouse_guest_exec::messages::{decode_open, is_eof_data};
@@ -29,7 +30,7 @@ use guesthouse_guest_exec::{
 };
 use std::ffi::OsString;
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::ExitCode;
@@ -75,23 +76,37 @@ fn serve(clears: bool) -> Option<()> {
     } else {
         match &decode_open(&open.payload).ok()? {
             OpenKind::Exec(_) => return None,
+            OpenKind::CpGet(open) if open.recursive => dir_copy::get_dir(&mut agent, &open.path, home),
             OpenKind::CpGet(open) => get(&mut agent, &open.path, home),
+            OpenKind::CpPut(open) if open.recursive => dir_copy::put_dir(&mut agent, open, home, &temporary),
             OpenKind::CpPut(open) => put(&mut agent, open, home, &temporary),
         }
     };
     let result = match done {
-        Ok(bytes) => CpResultPayload { files: 1, bytes, ..Default::default() },
-        Err(Failure { error, why: Refusal { message, skipped } }) => {
-            CpResultPayload { error: Some(error), message: Some(message), skipped, ..Default::default() }
-        }
+        Ok(Copied { files, bytes }) => CpResultPayload { files, bytes, ..Default::default() },
+        Err(Failure { error, why: Refusal { message, skipped, failure_kind } }) => CpResultPayload {
+            error: Some(error),
+            message: Some(message),
+            skipped,
+            failure_kind,
+            ..Default::default()
+        },
     };
     agent.say(FrameType::Result, &ResultPayload::Cp(result).encode().ok()?)
 }
 
+/// Counts returned by a successful copy worker operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Copied {
+    pub(crate) files: u64,
+    pub(crate) bytes: u64,
+}
+
 /// How a copy failed. In every case nothing was changed in the guest.
-struct Failure {
-    error: ExecError,
-    why: Refusal,
+#[derive(Debug)]
+pub(crate) struct Failure {
+    pub(crate) error: ExecError,
+    pub(crate) why: Refusal,
 }
 
 impl From<Refusal> for Failure {
@@ -102,18 +117,18 @@ impl From<Refusal> for Failure {
 
 impl Failure {
     /// The agent told this process to end by ending the talk.
-    fn cancelled() -> Self {
+    pub(crate) fn cancelled() -> Self {
         Self { error: ExecError::Cancelled, why: Refusal::new("the copy was cancelled") }
     }
 }
 
 /// Sends the file, and says how long it was.
-fn get(agent: &mut Agent, path: &str, home: Option<&Path>) -> Result<u64, Failure> {
+fn get(agent: &mut Agent, path: &str, home: Option<&Path>) -> Result<Copied, Failure> {
     let mut file = Place::find(path, Side::Source, home)?.open()?;
     let (mut piece, mut sent) = (vec![0; MAX_PAYLOAD_LEN], 0);
     loop {
         match file.read(&mut piece) {
-            Ok(0) => return Ok(sent),
+            Ok(0) => return Ok(Copied { files: 1, bytes: sent }),
             Ok(read) => {
                 agent.say(FrameType::Data, &piece[..read]).ok_or_else(Failure::cancelled)?;
                 sent += read as u64;
@@ -128,10 +143,10 @@ fn get(agent: &mut Agent, path: &str, home: Option<&Path>) -> Result<u64, Failur
 }
 
 /// Takes the file, and says how long it is once it is in its place.
-fn put(agent: &mut Agent, open: &CpPutOpen, home: Option<&Path>, temporary: &str) -> Result<u64, Failure> {
+fn put(agent: &mut Agent, open: &CpPutOpen, home: Option<&Path>, temporary: &str) -> Result<Copied, Failure> {
     let place = Place::find(&open.path, Side::Destination, home)?;
     place.check()?;
-    agent.has_folder(&place).ok_or_else(Failure::cancelled)?;
+    agent.has_folder_fd(place.folder()).ok_or_else(Failure::cancelled)?;
     let mut file = place.begin(temporary)?;
     if let Some(mode) = open.mode {
         file.ask_for_mode(mode);
@@ -140,7 +155,8 @@ fn put(agent: &mut Agent, open: &CpPutOpen, home: Option<&Path>, temporary: &str
         let piece = agent.next().filter(|frame| frame.kind == FrameType::Data);
         let piece = piece.ok_or_else(Failure::cancelled)?.payload;
         if is_eof_data(&piece) {
-            return file.finish(|| agent.goes_on())?.ok_or_else(Failure::cancelled);
+            let bytes = file.finish(|| agent.goes_on())?.ok_or_else(Failure::cancelled)?;
+            return Ok(Copied { files: 1, bytes });
         }
         file.write(&piece).map_err(|error| Refusal::new(format!("destination can't be written: {error}")))?;
         // A piece is no more than a frame's.
@@ -149,14 +165,14 @@ fn put(agent: &mut Agent, open: &CpPutOpen, home: Option<&Path>, temporary: &str
     }
 }
 
-fn clear(folder: Option<OwnedFd>, temporary: &str) -> Result<u64, Failure> {
+fn clear(folder: Option<OwnedFd>, temporary: &str) -> Result<Copied, Failure> {
     let folder = folder.ok_or_else(|| Refusal::new("the folder of the unfinished file didn't come"))?;
     Place::clear_in_folder(folder.as_fd(), temporary)?;
-    Ok(0)
+    Ok(Copied { files: 0, bytes: 0 })
 }
 
 /// The other end of the socket.
-struct Agent {
+pub(crate) struct Agent {
     socket: UnixStream,
     decoder: FrameDecoder,
     piece: Vec<u8>,
@@ -167,13 +183,13 @@ struct Agent {
 }
 
 impl Agent {
-    fn new(socket: UnixStream) -> Self {
+    pub(crate) fn new(socket: UnixStream) -> Self {
         let decoder = FrameDecoder::at_frame_start();
         Self { socket, decoder, piece: vec![0; MAX_PAYLOAD_LEN], left: 0..0, folder: None }
     }
 
     /// The next frame, or `None` once there won't be any.
-    fn next(&mut self) -> Option<Frame> {
+    pub(crate) fn next(&mut self) -> Option<Frame> {
         loop {
             let mut left = &self.piece[self.left.clone()];
             let frame = self.decoder.next_frame(&mut left);
@@ -194,16 +210,16 @@ impl Agent {
     }
 
     /// `None` if nobody is there to hear it.
-    fn say(&mut self, kind: FrameType, payload: &[u8]) -> Option<()> {
+    pub(crate) fn say(&mut self, kind: FrameType, payload: &[u8]) -> Option<()> {
         self.socket.write_all(&encode_frame(kind, STREAM, payload).ok()?).ok()
     }
 
-    /// Gives the agent the place's folder, and waits until it has it. `None` is that it doesn't, and then no
-    /// file may be made there.
-    fn has_folder(&mut self, place: &Place<'_>) -> Option<()> {
+    /// Gives the agent the destination's parent folder, and waits until it has it. `None` is that it
+    /// doesn't, and then nothing may be created there.
+    pub(crate) fn has_folder_fd(&mut self, folder: BorrowedFd<'_>) -> Option<()> {
         let frame = encode_frame(FrameType::Open, STREAM, &[]).ok()?;
         let sent = loop {
-            match sys::send_with(self.socket.as_fd(), &frame, place.folder()) {
+            match sys::send_with(self.socket.as_fd(), &frame, folder) {
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
                 sent => break sent.ok()?,
             }
@@ -215,7 +231,7 @@ impl Agent {
 
     /// Whether the agent still waits for the copy. It says nothing after the file's end, so there is only
     /// the end of the talk to be found.
-    fn goes_on(&mut self) -> bool {
+    pub(crate) fn goes_on(&mut self) -> bool {
         if self.socket.set_nonblocking(true).is_err() {
             return false;
         }

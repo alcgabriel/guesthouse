@@ -179,17 +179,18 @@ fn what_a_worker_left_is_removed_by_its_name_and_nothing_else_is() {
 }
 
 #[test]
-fn a_folder_or_a_junction_with_an_unfinished_files_name_stays() {
+fn a_junction_with_an_unfinished_files_name_stays_and_a_folder_goes() {
     let (scratch, elsewhere) = (Scratch::new(), Scratch::new());
     fs::write(elsewhere.path("secret"), "secret").unwrap();
-    fs::create_dir(scratch.path(TEMPORARY)).unwrap();
+    fs::create_dir_all(scratch.path(&format!(r"{TEMPORARY}\a\b"))).unwrap();
+    fs::write(scratch.path(&format!(r"{TEMPORARY}\a\file")), "some of it").unwrap();
     scratch.junction(".gh-cp-02.tmp", &elsewhere.path(""));
     let path = scratch.path("file");
     let place = find(&path).unwrap();
-    for name in [TEMPORARY, ".gh-cp-02.tmp"] {
-        assert!(remove_temporary_in_folder(place.folder(), name).unwrap_err().message.contains("no file"));
-    }
-    assert_eq!(scratch.names(), [TEMPORARY, ".gh-cp-02.tmp"]);
+    let refused = remove_temporary_in_folder(place.folder(), ".gh-cp-02.tmp").unwrap_err();
+    assert!(refused.message.contains("no file"), "{refused:?}");
+    assert_eq!(remove_temporary_in_folder(place.folder(), TEMPORARY), Ok(()));
+    assert_eq!(scratch.names(), [".gh-cp-02.tmp"]);
     assert_eq!(elsewhere.names(), ["secret"]);
 }
 

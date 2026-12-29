@@ -38,9 +38,21 @@ fn every_open_is_read_back() {
         OpenKind::Exec(ExecOpen { admin: false, unprivileged: true, ..exec() }),
         OpenKind::Exec(ExecOpen { admin: false, desktop: true, ..exec() }),
         OpenKind::Exec(ExecOpen { admin: false, stdin: true, ..exec() }),
-        OpenKind::CpGet(CpOpen { path: r"C:\work\Übung.txt".into() }),
-        OpenKind::CpPut(CpPutOpen { path: "/tmp/a".into(), size_hint: Some(u64::MAX), mode: None }),
-        OpenKind::CpPut(CpPutOpen { path: "/tmp/a".into(), size_hint: None, mode: Some(0o755) }),
+        OpenKind::CpGet(CpOpen { path: r"C:\work\Übung.txt".into(), recursive: false }),
+        OpenKind::CpGet(CpOpen { path: "/tmp/dir".into(), recursive: true }),
+        OpenKind::CpPut(CpPutOpen {
+            path: "/tmp/a".into(),
+            size_hint: Some(u64::MAX),
+            mode: None,
+            recursive: false,
+        }),
+        OpenKind::CpPut(CpPutOpen {
+            path: "/tmp/a".into(),
+            size_hint: None,
+            mode: Some(0o755),
+            recursive: false,
+        }),
+        OpenKind::CpPut(CpPutOpen { path: "/tmp/dir".into(), size_hint: None, mode: None, recursive: true }),
     ] {
         assert_eq!(decode_open(&encode_open(&open).unwrap()), Ok(open));
     }
@@ -56,7 +68,12 @@ fn every_open_is_read_back() {
 #[test]
 fn a_copy_without_a_mode_reads_and_writes_as_it_did_before_there_was_one() {
     let json = br#"{"kind":"cp_put","path":"/tmp/a","size_hint":7}"#;
-    let open = OpenKind::CpPut(CpPutOpen { path: "/tmp/a".into(), size_hint: Some(7), mode: None });
+    let open = OpenKind::CpPut(CpPutOpen {
+        path: "/tmp/a".into(),
+        size_hint: Some(7),
+        mode: None,
+        recursive: false,
+    });
     assert_eq!(decode_open(json), Ok(open.clone()));
     assert_eq!(encode_open(&open).unwrap(), json);
 }
@@ -87,9 +104,16 @@ fn debug_shows_no_text_of_an_open() {
         "ExecOpen { command: <redacted>, args: <2 redacted>, cwd: Some(<redacted>), env: <2 redacted>, \
          admin: true, unprivileged: false, desktop: false, stdin: false, timeout_ms: Some(5000) }"
     );
-    let put = CpPutOpen { path: secret(), size_hint: Some(5), mode: Some(0o600) };
-    assert_eq!(format!("{put:?}"), "CpPutOpen { path: <redacted>, size_hint: Some(5), mode: Some(384) }");
-    for open in [OpenKind::Exec(exec), OpenKind::CpGet(CpOpen { path: secret() }), OpenKind::CpPut(put)] {
+    let put = CpPutOpen { path: secret(), size_hint: Some(5), mode: Some(0o600), recursive: false };
+    assert_eq!(
+        format!("{put:?}"),
+        "CpPutOpen { path: <redacted>, size_hint: Some(5), mode: Some(384), recursive: false }"
+    );
+    for open in [
+        OpenKind::Exec(exec),
+        OpenKind::CpGet(CpOpen { path: secret(), recursive: false }),
+        OpenKind::CpPut(put),
+    ] {
         for shown in [format!("{open:?}"), format!("{open:#?}")] {
             assert!(shown.contains("redacted>"), "{shown}");
             for text in [SECRET, "--password", "NAME", "value"] {
@@ -135,7 +159,7 @@ fn a_result_is_read_back_and_an_error_leaves_no_exit_code() {
 
 #[test]
 fn a_refusal_answers_in_the_kind_that_was_asked_for() {
-    let get = OpenKind::CpGet(CpOpen { path: "a".into() });
+    let get = OpenKind::CpGet(CpOpen { path: "a".into(), recursive: false });
     for (open, is_exec) in [(OpenKind::Exec(exec()), true), (get, false)] {
         let failed = ResultPayload::failed(&open, ExecError::Busy, "later");
         assert_eq!(failed.error(), Some(ExecError::Busy));

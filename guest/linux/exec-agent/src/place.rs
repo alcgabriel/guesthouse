@@ -9,7 +9,8 @@
 //! All of it is done by the copy's own process, with the user's rights.
 
 use crate::sys::{self, Kind};
-use std::ffi::CString;
+use guesthouse_guest_exec::CpFailureKind;
+use std::ffi::{CStr, CString};
 use std::fs::{File, Permissions};
 use std::io::{self, ErrorKind, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -17,12 +18,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 /// As long as Linux takes one in a single call, though here it is taken apart.
-const MOST_PATH_BYTES: usize = 4096;
+pub(crate) const MOST_PATH_BYTES: usize = 4096;
 /// So much of a file may wait to get to the disk, as a copy can't be ended while it waits for that.
-const SYNC_EVERY: u64 = 32 * 1024 * 1024;
+pub(crate) const SYNC_EVERY: u64 = 32 * 1024 * 1024;
 
 /// Who may read, write and run a file, without the set-user, set-group and sticky bits.
-const PERMISSION_BITS: u32 = 0o777;
+pub(crate) const PERMISSION_BITS: u32 = 0o777;
+
+/// Depth cap for recursive staging-directory removal, with room past `MAX_DIR_DEPTH`.
+const MAX_REMOVE_DEPTH: usize = guesthouse_guest_exec::pax::MAX_DIR_DEPTH + 16;
 
 const NO_FOLDERS: &str = "folder copy is not supported yet";
 
@@ -52,16 +56,22 @@ pub struct Refusal {
     pub message: String,
     /// The path as far as the link that wasn't followed, as it was given.
     pub skipped: Vec<String>,
+    pub failure_kind: Option<CpFailureKind>,
 }
 
 impl Refusal {
     pub fn new(message: impl Into<String>) -> Self {
-        Self { message: message.into(), skipped: Vec::new() }
+        Self { message: message.into(), skipped: Vec::new(), failure_kind: None }
     }
 
-    fn link(what: &str, path: &str) -> Self {
+    pub(crate) fn with_kind(mut self, kind: CpFailureKind) -> Self {
+        self.failure_kind = Some(kind);
+        self
+    }
+
+    pub(crate) fn link(what: &str, path: &str) -> Self {
         let message = format!("{what} is a symbolic link, and links are not followed");
-        Self { message, skipped: vec![path.to_owned()] }
+        Self { message, skipped: vec![path.to_owned()], failure_kind: None }
     }
 }
 
@@ -194,24 +204,95 @@ impl<'a> Place<'a> {
         Ok(Begun { place: self, name, file, asked: None, written: 0, unsynced: 0, is_there: true })
     }
 
-    /// Removes what a process that was killed left of [`begin`](Self::begin) in its [`folder`](Self::folder).
-    /// It is that open folder and no path, as another folder can have the path by now, and to find no
-    /// unfinished file in that one says nothing.
+    /// Removes what a process that was killed left of [`begin`](Self::begin) or a staged directory
+    /// copy in its [`folder`](Self::folder). It is that open folder and no path, as another folder
+    /// can have the path by now, and to find no unfinished entry in that one says nothing.
     pub fn clear_in_folder(folder: BorrowedFd<'_>, temporary: &str) -> Result<(), Refusal> {
         let name = temporary_name(temporary)?;
         let Err(error) = sys::remove_at(folder, &name) else { return Ok(()) };
         // A disk that can't be written to says so before it says that there is no such file.
         match sys::look_at(folder, &name) {
             Err(missing) if missing.kind() == ErrorKind::NotFound => Ok(()),
+            Ok(Kind::Folder) => remove_dir_tree_at(folder, &name),
             _ => Err(Refusal::new(format!("the unfinished file can't be removed: {error}"))),
         }
     }
 }
 
-fn temporary_name(name: &str) -> Result<CString, Refusal> {
+pub(crate) fn temporary_name(name: &str) -> Result<CString, Refusal> {
     let is_one = name.starts_with(".gh-cp-") && name.ends_with(".tmp") && !name.contains('/');
     let name = CString::new(name).ok().filter(|_| is_one);
     name.ok_or_else(|| Refusal::new("the copy got no name for its unfinished file"))
+}
+
+/// Recursively removes a directory named `name` inside `parent`, strictly confined beneath `parent`.
+///
+/// Never follows symlinks, refuses `Kind::Link` entries, and restores `0o700` on directories so
+/// read-only staged subtrees can be unlinked cleanly.
+pub(crate) fn remove_dir_tree_at(parent: BorrowedFd<'_>, name: &CStr) -> Result<(), Refusal> {
+    remove_dir_tree_depth(parent, name, 0)
+}
+
+fn remove_dir_tree_depth(parent: BorrowedFd<'_>, name: &CStr, depth: usize) -> Result<(), Refusal> {
+    if depth > MAX_REMOVE_DEPTH {
+        return Err(Refusal::new("the unfinished directory is nested too deeply to remove"));
+    }
+    let dir = match sys::open_dir_at(parent, name) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            if let Err(chmod_err) = sys::chmod_dir_at_owner_rwx(parent, name) {
+                return classify_dir_open_error(parent, name, chmod_err);
+            }
+            match sys::open_dir_at(parent, name) {
+                Ok(dir) => dir,
+                Err(missing) if missing.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(retry_err) => return classify_dir_open_error(parent, name, retry_err),
+            }
+        }
+        Err(error) => return classify_dir_open_error(parent, name, error),
+    };
+    let _ = sys::chmod_fd(dir.as_fd(), 0o700);
+    let entries = sys::read_dir_names(dir.as_fd())
+        .map_err(|error| Refusal::new(format!("the unfinished directory can't be read: {error}")))?;
+    for entry in entries {
+        match sys::look_at(dir.as_fd(), &entry) {
+            Err(missing) if missing.kind() == ErrorKind::NotFound => {}
+            Ok(Kind::Folder) => remove_dir_tree_depth(dir.as_fd(), &entry, depth + 1)?,
+            Ok(Kind::Link) => {
+                return Err(Refusal::new(
+                    "an unfinished directory entry is a symbolic link, and links are not followed",
+                ));
+            }
+            Ok(Kind::File { .. } | Kind::Special) => match sys::remove_at(dir.as_fd(), &entry) {
+                Ok(()) => {}
+                Err(missing) if missing.kind() == ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(Refusal::new(format!("the unfinished file can't be removed: {error}")));
+                }
+            },
+            Err(error) => {
+                return Err(Refusal::new(format!("the unfinished entry can't be looked at: {error}")));
+            }
+        }
+    }
+    drop(dir);
+    match sys::remove_dir_at(parent, name) {
+        Ok(()) => Ok(()),
+        Err(missing) if missing.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Refusal::new(format!("the unfinished directory can't be removed: {error}"))),
+    }
+}
+
+/// Returns `Ok(())` if the entry vanished concurrently, or a refusal explaining the symlink/open failure.
+fn classify_dir_open_error(parent: BorrowedFd<'_>, name: &CStr, error: io::Error) -> Result<(), Refusal> {
+    match sys::look_at(parent, name) {
+        Err(missing) if missing.kind() == ErrorKind::NotFound => Ok(()),
+        Ok(Kind::Link) => {
+            Err(Refusal::new("an unfinished directory entry is a symbolic link, and links are not followed"))
+        }
+        _ => Err(Refusal::new(format!("the unfinished directory can't be opened: {error}"))),
+    }
 }
 
 /// A file that isn't whole yet. Dropped, it is removed, and what is at its place stays as it was.

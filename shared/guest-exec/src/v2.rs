@@ -27,8 +27,8 @@ use crate::frame::{
     CONNECTION_STREAM, DecodeError, Frame, FrameType, HEADER_LEN, MAX_PAYLOAD_LEN, read_header_fields,
 };
 use crate::messages::{
-    CpOpen, CpPutOpen, CpResultPayload, CreditPayload, ExecOpen, ExecResultPayload, MessageError, OpenKind,
-    Redacted, encode_json, is_false,
+    CpFailureKind, CpOpen, CpPutOpen, CpResultPayload, CreditPayload, ExecOpen, ExecResultPayload,
+    MessageError, OpenKind, Redacted, encode_json, is_false,
 };
 use crate::result::ExecError;
 use crate::session::{SessionError, on_stream};
@@ -57,6 +57,8 @@ pub const FEATURE_EXEC_UNPRIVILEGED: &str = "exec_unprivileged";
 pub const FEATURE_EXEC_DESKTOP: &str = "exec_desktop";
 /// The same for an exec's `stdin`.
 pub const FEATURE_EXEC_STDIN: &str = "exec_stdin";
+/// The same for recursive directory copy (`cp_in` / `cp_out` with `recursive: true`).
+pub const FEATURE_CP_DIR: &str = "cp_dir";
 
 /// No window is smaller, so a frame of the biggest size always fits one.
 const LEAST_WINDOW: u32 = MAX_PAYLOAD_LEN as u32;
@@ -105,6 +107,7 @@ impl HelloV2 {
                 FEATURE_EXEC_UNPRIVILEGED,
                 FEATURE_EXEC_DESKTOP,
                 FEATURE_EXEC_STDIN,
+                FEATURE_CP_DIR,
             ]
             .map(str::to_owned)
             .into(),
@@ -163,7 +166,7 @@ pub enum OpenRequestV2 {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
     },
-    /// Copies one file into the guest.
+    /// Copies one file or (when `recursive` is true) a PAX tar directory stream into the guest.
     CpIn {
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -171,9 +174,17 @@ pub enum OpenRequestV2 {
         /// How big the file was when the copy began. The end of the file is the empty DATA, not this.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         size: Option<u64>,
+        /// See [`FEATURE_CP_DIR`].
+        #[serde(default, skip_serializing_if = "is_false")]
+        recursive: bool,
     },
-    /// Copies one file out of the guest.
-    CpOut { path: String },
+    /// Copies one file or (when `recursive` is true) a PAX tar directory stream out of the guest.
+    CpOut {
+        path: String,
+        /// See [`FEATURE_CP_DIR`].
+        #[serde(default, skip_serializing_if = "is_false")]
+        recursive: bool,
+    },
 }
 
 /// Says how much there is of each part and never what is in it.
@@ -191,13 +202,16 @@ impl fmt::Debug for OpenRequestV2 {
                 .field("stdin", stdin)
                 .field("timeout_ms", timeout_ms)
                 .finish(),
-            Self::CpIn { path: _, mode, size } => f
+            Self::CpIn { path: _, mode, size, recursive } => f
                 .debug_struct("CpIn")
                 .field("path", &Redacted)
                 .field("mode", mode)
                 .field("size", size)
+                .field("recursive", recursive)
                 .finish(),
-            Self::CpOut { path: _ } => f.debug_struct("CpOut").field("path", &Redacted).finish(),
+            Self::CpOut { path: _, recursive } => {
+                f.debug_struct("CpOut").field("path", &Redacted).field("recursive", recursive).finish()
+            }
         }
     }
 }
@@ -216,10 +230,13 @@ impl OpenRequestV2 {
                 stdin: exec.stdin,
                 timeout_ms: exec.timeout_ms,
             },
-            OpenKind::CpPut(put) => {
-                Self::CpIn { path: put.path.clone(), mode: put.mode, size: put.size_hint }
-            }
-            OpenKind::CpGet(get) => Self::CpOut { path: get.path.clone() },
+            OpenKind::CpPut(put) => Self::CpIn {
+                path: put.path.clone(),
+                mode: put.mode,
+                size: put.size_hint,
+                recursive: put.recursive,
+            },
+            OpenKind::CpGet(get) => Self::CpOut { path: get.path.clone(), recursive: get.recursive },
         }
     }
 
@@ -243,8 +260,10 @@ impl OpenRequestV2 {
                     timeout_ms,
                 })
             }
-            Self::CpIn { path, mode, size } => OpenKind::CpPut(CpPutOpen { path, size_hint: size, mode }),
-            Self::CpOut { path } => OpenKind::CpGet(CpOpen { path }),
+            Self::CpIn { path, mode, size, recursive } => {
+                OpenKind::CpPut(CpPutOpen { path, size_hint: size, mode, recursive })
+            }
+            Self::CpOut { path, recursive } => OpenKind::CpGet(CpOpen { path, recursive }),
         })
     }
 }
@@ -378,6 +397,11 @@ pub fn decode_exec_result_v2(payload: &[u8]) -> Result<DecodedExecResultV2, Mess
     })
 }
 
+fn failure_kind_named(name: &str) -> Option<CpFailureKind> {
+    let name: StrDeserializer<'_, ValueError> = name.into_deserializer();
+    CpFailureKind::deserialize(name).ok()
+}
+
 #[derive(Serialize)]
 struct CpResultOut<'a> {
     bytes: u64,
@@ -388,6 +412,8 @@ struct CpResultOut<'a> {
     files: u64,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     skipped: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_kind: Option<CpFailureKind>,
 }
 
 /// A copy's RESULT. Its `error` may be any text to the host, so it names all of them itself.
@@ -398,6 +424,7 @@ pub fn encode_cp_result_v2(result: &CpResultPayload) -> Result<Vec<u8>, MessageE
         message: result.message.as_deref(),
         files: result.files,
         skipped: &result.skipped,
+        failure_kind: result.failure_kind.filter(|_| result.error.is_some()),
     };
     encode_json(FrameType::Result, &out)
 }
@@ -417,6 +444,8 @@ struct CpResultIn {
     files: Option<u64>,
     #[serde(default)]
     skipped: Vec<String>,
+    #[serde(default)]
+    failure_kind: Option<String>,
 }
 
 /// Reads a copy's RESULT, and a command's that says why there was no copy: the broker answers with one
@@ -428,12 +457,15 @@ pub fn decode_cp_result_v2(payload: &[u8]) -> Result<CpResultPayload, MessageErr
     if error.is_none() && said.bytes.is_none() {
         return Err(MessageError::Malformed { what: FrameType::Result });
     }
+    let failure_kind =
+        if error.is_some() { said.failure_kind.as_deref().and_then(failure_kind_named) } else { None };
     Ok(CpResultPayload {
         files: said.files.unwrap_or(u64::from(error.is_none())),
         bytes: said.bytes.unwrap_or(0),
         error,
         message,
         skipped: said.skipped,
+        failure_kind,
     })
 }
 

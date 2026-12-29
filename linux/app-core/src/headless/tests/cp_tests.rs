@@ -142,7 +142,7 @@ impl GuestConnector for ScriptedCpConnector {
 
 #[test]
 fn cp_parser_handles_windows_and_linux_paths_and_rejects_invalid_sides_and_flags() {
-    assert!(USAGE.contains("cp SRC DST [--wait [DUR]] [--json]"));
+    assert!(USAGE.contains("cp [-r|-R|--recursive] SRC DST [--wait [DUR]] [--json]"));
 
     // Windows forward-slash and backslash remote paths (both Get and Put).
     assert_eq!(
@@ -153,6 +153,7 @@ fn cp_parser_handles_windows_and_linux_paths_and_rejects_invalid_sides_and_flags
                 remote_src: "C:/work/a.txt".into(),
                 local_dst: "./a.txt".into(),
             },
+            recursive: false,
             json: false,
             wait: None,
         }
@@ -165,6 +166,7 @@ fn cp_parser_handles_windows_and_linux_paths_and_rejects_invalid_sides_and_flags
                 local_src: "./a.txt".into(),
                 remote_dst: r"C:\work\a.txt".into(),
             },
+            recursive: false,
             json: true,
             wait: None,
         }
@@ -177,6 +179,7 @@ fn cp_parser_handles_windows_and_linux_paths_and_rejects_invalid_sides_and_flags
                 remote_src: "/etc/hosts".into(),
                 local_dst: "/tmp/".into(),
             },
+            recursive: false,
             json: true,
             wait: None,
         }
@@ -190,10 +193,41 @@ fn cp_parser_handles_windows_and_linux_paths_and_rejects_invalid_sides_and_flags
                 local_src: "-weird.txt".into(),
                 remote_dst: "/tmp/weird.txt".into(),
             },
+            recursive: false,
             json: true,
             wait: None,
         }
     );
+    // Explicit recursive options (-r, -R, --recursive) in any position before `--`.
+    for flag in ["-r", "-R", "--recursive"] {
+        assert_eq!(
+            parse_cp(&strings(&["cp", flag, "vm:/dir", "./dir"])),
+            CpRequest {
+                direction: CpDirection::Get {
+                    vm: "vm".into(),
+                    remote_src: "/dir".into(),
+                    local_dst: "./dir".into(),
+                },
+                recursive: true,
+                json: false,
+                wait: None,
+            }
+        );
+        assert_eq!(
+            parse_cp(&strings(&["cp", "./dir", "vm:/dir", flag, "--json"])),
+            CpRequest {
+                direction: CpDirection::Put {
+                    vm: "vm".into(),
+                    local_src: "./dir".into(),
+                    remote_dst: "/dir".into(),
+                },
+                recursive: true,
+                json: true,
+                wait: None,
+            }
+        );
+        assert!(cp_usage(&["cp", &format!("{flag}=1"), "vm:/dir", "./dir"]).contains("takes no value"));
+    }
 
     // Invalid 0 or 2 remote sides, bare Windows drive without VM, empty parts.
     assert!(cp_usage(&["cp", "./a.txt", "./b.txt"]).contains("One side has to be in a machine"));
@@ -204,12 +238,10 @@ fn cp_parser_handles_windows_and_linux_paths_and_rejects_invalid_sides_and_flags
     assert!(cp_usage(&["cp", "vm:", "./bar"]).contains("no path"));
     assert!(cp_usage(&["cp", ":/tmp/a", "./bar"]).contains("no machine's name"));
 
-    // Usage errors for missing/extra args and unknown/recursive flags.
+    // Usage errors for missing/extra args and unknown flags.
     assert!(cp_usage(&["cp"]).contains("needs a source and a destination"));
     assert!(cp_usage(&["cp", "vm:/a"]).contains("needs a source and a destination"));
     assert!(cp_usage(&["cp", "vm:/a", "./b", "./c"]).contains("takes only a source and a destination"));
-    assert!(cp_usage(&["cp", "-r", "vm:/dir", "./dir"]).contains("recursive folder copy"));
-    assert!(cp_usage(&["cp", "--recursive", "vm:/dir", "./dir"]).contains("recursive folder copy"));
     assert!(cp_usage(&["cp", "--bogus", "vm:/a", "./b"]).contains("no option --bogus"));
     assert!(cp_usage(&["cp", "--json=1", "vm:/a", "./b"]).contains("--json takes no value"));
 }
@@ -217,6 +249,7 @@ fn cp_parser_handles_windows_and_linux_paths_and_rejects_invalid_sides_and_flags
 #[test]
 fn cp_wants_json_identifies_valid_json_cp_invocations_only() {
     assert!(wants_json(&strings(&["cp", "vm:/a", "./b", "--json"])));
+    assert!(wants_json(&strings(&["cp", "-r", "vm:/dir", "./dir", "--json"])));
     assert!(wants_json(&strings(&["cp", "--json", "./b", r"game-test:C:\work\a.txt"])));
     assert!(!wants_json(&strings(&["cp", "vm:/a", "./b"])));
     assert!(!wants_json(&strings(&["cp", "--json", "./a", "./b"])));
@@ -241,6 +274,7 @@ fn cp_text_mode_sanitizes_output_and_never_hangs_on_full_stderr_pipe() {
                 files: 1,
                 bytes: 5,
                 skipped: vec!["\x1b[31msym".into()],
+                failure_kind: None,
             },
             cancels: None,
         };
@@ -393,6 +427,7 @@ fn spawn_windows_tcp_cp_guest(
                         files: 1,
                         bytes: serve_bytes.len() as u64,
                         skipped: Vec::new(),
+                        failure_kind: None,
                     })
                     .encode()
                     .unwrap();
@@ -409,6 +444,7 @@ fn spawn_windows_tcp_cp_guest(
                             files: 1,
                             bytes: uploaded.len() as u64,
                             skipped: Vec::new(),
+                            failure_kind: None,
                         })
                         .encode()
                         .unwrap();

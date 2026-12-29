@@ -14,8 +14,9 @@ use std::os::unix::net::UnixStream;
 use std::thread;
 use std::time::{Duration, Instant};
 use support::{
-    End, NEW_FEATURES, NO_DESKTOP, NO_STDIN, OLD_FEATURES, QUIET, WINDOW, answer_hello, exec, exec_desktop,
-    exec_stdin, exec_unprivileged, guest_hello, start, start_with, start_with_guest, temp_socket,
+    End, NEW_FEATURES, NO_CP_DIR, NO_DESKTOP, NO_STDIN, OLD_FEATURES, QUIET, WINDOW, answer_hello, cp_in,
+    cp_in_dir, cp_out_dir, exec, exec_desktop, exec_stdin, exec_unprivileged, guest_hello, start, start_with,
+    start_with_guest, temp_socket,
 };
 
 fn known_new_features() -> &'static [&'static str] {
@@ -183,6 +184,30 @@ fn end(broker: BrokerHandle, guest: End) {
 }
 
 #[test]
+fn a_guest_that_doesnt_know_cp_dir_never_hears_of_a_recursive_copy() {
+    let (broker, mut guest) = start_with_guest(BrokerConfig::new(temp_socket("no-cp-dir")), &NO_CP_DIR);
+    for req in [cp_in_dir(), cp_out_dir()] {
+        let mut client = End::asking(&broker, &req);
+        let result = client.result();
+        assert_eq!(result["error"], "start_failed");
+        assert!(result["message"].as_str().unwrap().contains("update Guesthouse Tools"), "{result}");
+        assert!(client.is_over());
+    }
+    // Single-file cp still goes through cleanly without a recursive field.
+    let open = run(&mut End::asking(&broker, &cp_in()), &mut guest);
+    assert!(open.get("recursive").is_none(), "{open}");
+    assert!(guest.until_quiet().is_empty());
+    broker.shutdown();
+
+    let (broker, mut guest) = start_with_guest(BrokerConfig::new(temp_socket("cp-dir")), &NEW_FEATURES);
+    for req in [cp_in_dir(), cp_out_dir()] {
+        let open = run(&mut End::asking(&broker, &req), &mut guest);
+        assert_eq!(open["recursive"], true);
+    }
+    broker.shutdown();
+}
+
+#[test]
 fn what_an_earlier_guest_promised_doesnt_count_for_the_next() {
     let path = temp_socket("next-guest");
     let (first, guest) = start_with_guest(BrokerConfig::new(&path), &NEW_FEATURES);
@@ -310,6 +335,25 @@ fn malformed_exec_stdin_field_is_refused_by_broker_for_old_guest() {
     let result = client.result();
     assert_eq!(result["error"], "start_failed", "{result}");
     assert!(client.is_over());
+    assert!(guest.until_quiet().is_empty());
+    broker.shutdown();
+}
+
+#[test]
+fn malformed_cp_recursive_field_is_refused_by_broker_for_old_guest() {
+    let (broker, mut guest) =
+        start_with_guest(BrokerConfig::new(temp_socket("malformed-cp-recursive")), &OLD_FEATURES);
+    for bad_open in [
+        br#"{"op":"cp_in","path":"/tmp/dir","recursive":"yes"}"#.as_slice(),
+        br#"{"op":"cp_out","path":"/tmp/dir","recursive":"yes"}"#.as_slice(),
+    ] {
+        let mut client = End::client(&broker);
+        write_frame(&mut client.0, &Frame::new(FrameType::Open, CLIENT_STREAM_ID, bad_open.to_vec()))
+            .unwrap();
+        let result = client.result();
+        assert_eq!(result["error"], "start_failed", "{result}");
+        assert!(client.is_over());
+    }
     assert!(guest.until_quiet().is_empty());
     broker.shutdown();
 }

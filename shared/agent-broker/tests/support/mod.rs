@@ -5,8 +5,9 @@
 
 use guesthouse_agent_broker::{Broker, BrokerConfig, BrokerHandle};
 use guesthouse_agent_proto::{
-    CLIENT_STREAM_ID, ExecResult, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_STDIN, FEATURE_EXEC_UNPRIVILEGED, Frame,
-    FrameType, Hello, OpenRequest, PROTOCOL_VERSION, STREAM_CONTROL, WireError, read_frame, write_frame,
+    CLIENT_STREAM_ID, ExecResult, FEATURE_CP_DIR, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_STDIN,
+    FEATURE_EXEC_UNPRIVILEGED, Frame, FrameType, Hello, OpenRequest, PROTOCOL_VERSION, STREAM_CONTROL,
+    WireError, read_frame, write_frame,
 };
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
@@ -37,14 +38,18 @@ pub const OLD_FEATURES: [&str; 3] = ["exec", "cp_in", "cp_out"];
 pub const NO_DESKTOP: [&str; 4] = ["exec", "cp_in", "cp_out", FEATURE_EXEC_UNPRIVILEGED];
 /// What a guest from before `exec_stdin` names.
 pub const NO_STDIN: [&str; 5] = ["exec", "cp_in", "cp_out", FEATURE_EXEC_UNPRIVILEGED, FEATURE_EXEC_DESKTOP];
+/// What a guest from before `cp_dir` names.
+pub const NO_CP_DIR: [&str; 6] =
+    ["exec", "cp_in", "cp_out", FEATURE_EXEC_UNPRIVILEGED, FEATURE_EXEC_DESKTOP, FEATURE_EXEC_STDIN];
 /// What a guest of today names, and one thing that no broker knows.
-pub const NEW_FEATURES: [&str; 7] = [
+pub const NEW_FEATURES: [&str; 8] = [
     "exec",
     "cp_in",
     "cp_out",
     FEATURE_EXEC_UNPRIVILEGED,
     FEATURE_EXEC_DESKTOP,
     FEATURE_EXEC_STDIN,
+    FEATURE_CP_DIR,
     "made_up",
 ];
 
@@ -215,5 +220,13 @@ pub fn exec_stdin() -> OpenRequest {
 }
 
 pub fn cp_in() -> OpenRequest {
-    OpenRequest::CpIn { path: "/tmp/file".into(), mode: None, size: None }
+    OpenRequest::CpIn { path: "/tmp/file".into(), mode: None, size: None, recursive: false }
+}
+
+pub fn cp_in_dir() -> OpenRequest {
+    OpenRequest::CpIn { path: "/tmp/dir".into(), mode: None, size: None, recursive: true }
+}
+
+pub fn cp_out_dir() -> OpenRequest {
+    OpenRequest::CpOut { path: "/tmp/dir".into(), recursive: true }
 }

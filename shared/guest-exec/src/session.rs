@@ -501,6 +501,15 @@ impl BrokerSession {
                 return Ok(BrokerEvent::Refused { stream_id, result });
             }
         };
+        if matches!(
+            open,
+            OpenKind::CpGet(messages::CpOpen { recursive: true, .. })
+                | OpenKind::CpPut(messages::CpPutOpen { recursive: true, .. })
+        ) {
+            let result =
+                ResultPayload::failed(&open, ExecError::StartFailed, "folder copy requires agent.sock v2");
+            return Ok(BrokerEvent::Refused { stream_id, result });
+        }
         if self.streams.active.len() >= self.max_streams as usize {
             let message = format!("{} commands or copies are already running", self.max_streams);
             let result = ResultPayload::failed(&open, ExecError::Busy, message);

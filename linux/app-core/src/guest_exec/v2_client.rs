@@ -15,7 +15,9 @@ use crate::guest_exec::client::{ExecOptions, Sink};
 use crate::guest_exec::connect::{GuestStream, WireMode};
 use crate::guest_exec::live::NotWritten;
 use crate::guest_exec::stdin::{StdinPoll, StdinPump};
-pub(crate) use crate::guest_exec::v2_copy::{run_cp_get_v2, run_cp_put_v2};
+pub(crate) use crate::guest_exec::v2_copy::{
+    run_cp_get_dir_v2, run_cp_get_v2, run_cp_put_dir_v2, run_cp_put_v2,
+};
 use guesthouse_guest_exec::v2::{CLIENT_STREAM_ID, V2FrameDecoder, decode_exec_result_v2, encode_open_v2};
 use guesthouse_guest_exec::{
     ExecError, ExecResult, Frame, FrameType, MAX_PAYLOAD_LEN, MessageError, OpenKind, encode_frame,

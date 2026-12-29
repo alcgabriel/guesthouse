@@ -374,6 +374,7 @@ mod launcher_tests;
 mod lease_tests;
 mod making_tests;
 mod mcp_agent_copy_tests;
+mod mcp_agent_dir_copy_tests;
 mod mcp_agent_tests;
 mod mcp_screen_tests;
 mod mcp_settings_tests;

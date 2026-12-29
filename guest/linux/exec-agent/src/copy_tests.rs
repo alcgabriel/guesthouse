@@ -94,11 +94,16 @@ fn host_in(pretend: &Pretend) -> Host {
 }
 
 fn get(host: &mut Host, path: &str) -> u32 {
-    host.open(&OpenKind::CpGet(CpOpen { path: path.to_owned() }))
+    host.open(&OpenKind::CpGet(CpOpen { path: path.to_owned(), recursive: false }))
 }
 
 fn put(host: &mut Host, path: &str) -> u32 {
-    host.open(&OpenKind::CpPut(CpPutOpen { path: path.to_owned(), size_hint: None, mode: None }))
+    host.open(&OpenKind::CpPut(CpPutOpen {
+        path: path.to_owned(),
+        size_hint: None,
+        mode: None,
+        recursive: false,
+    }))
 }
 
 /// The file, if its end was said, and the RESULT, which has to come right after that.
@@ -647,7 +652,9 @@ fn worker_that_waits(pretend: &Pretend, path: String, temporary: &str) -> Worker
     let (account, group) = (runner().account(false).unwrap(), pretend.opener()());
     let control = Arc::new(Control::new().unwrap());
     let mut worker = Worker::start(copy_worker::COPY, temporary, &account, &group, control).unwrap();
-    let open = encode_open(&OpenKind::CpPut(CpPutOpen { path, size_hint: None, mode: None })).unwrap();
+    let open =
+        encode_open(&OpenKind::CpPut(CpPutOpen { path, size_hint: None, mode: None, recursive: false }))
+            .unwrap();
     worker.socket.write_all(&encode_frame(FrameType::Open, STREAM, &open).unwrap()).unwrap();
     let (until, mut piece, mut has_come) = (Instant::now() + PATIENCE, [0; 64], false);
     while !has_come {

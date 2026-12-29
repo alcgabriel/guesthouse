@@ -20,6 +20,13 @@ pub mod client;
 pub(crate) mod clock;
 pub mod connect;
 pub mod copy;
+pub mod copy_dir;
+#[cfg(test)]
+mod copy_dir_e2e_tests;
+pub(crate) mod copy_dir_fs;
+#[cfg(test)]
+mod copy_dir_tests;
+mod copy_dir_unpack;
 #[cfg(test)]
 mod copy_edge_tests;
 mod copy_fs;
@@ -74,6 +81,8 @@ pub use agent_sock::{AgentOrFallback, AgentSockConnector};
 pub use client::{ExecOptions, Output, Timing, run_exec, run_exec_with_stdin};
 pub use connect::{ConnectError, GuestConnector, GuestPathStyle, GuestStream, WireMode};
 pub use copy::{CpOptions, run_cp_get, run_cp_put};
+pub use copy_dir::{run_cp_get_dir, run_cp_put_dir};
+pub(crate) use copy_dir_fs::OpenedLocalDir;
 #[cfg(test)]
 pub(crate) use copy_fs::PUT_UNCONFIRMED_CLEANUP_WARNING;
 pub(crate) use copy_fs::{AnchoredDir, OpenedLocalSource, RESOLVE_CONFINED, walk};

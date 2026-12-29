@@ -6,6 +6,9 @@
 
 use crate::guest_exec::connect::GuestStream;
 use crate::guest_exec::copy::{CpOptions, SOURCE_WAIT_CAP};
+use crate::guest_exec::copy_dir_fs::{
+    DirTransferProblem, SharedDirState, dir_state_snapshot, record_dir_problem,
+};
 use crate::guest_exec::copy_fs::{
     CpSink, PUT_UNCONFIRMED_CLEANUP_WARNING, cp_cancelled_before_start, cp_failed, cp_finish_ending,
     cp_unconfirmed_end_message,
@@ -15,7 +18,9 @@ use crate::guest_exec::v2_client::{
     BoundedWrite, Ending, FrameWriteError, NOT_TAKEN, READ_PIECE, write_all_bounded,
 };
 use guesthouse_guest_exec::v2::{CLIENT_STREAM_ID, V2FrameDecoder, decode_cp_result_v2};
-use guesthouse_guest_exec::{CpResult, ExecError, Frame, FrameType, MAX_PAYLOAD_LEN, encode_frame};
+use guesthouse_guest_exec::{
+    CpFailureKind, CpResult, CpResultPayload, ExecError, Frame, FrameType, MAX_PAYLOAD_LEN, encode_frame,
+};
 use std::io::{self, ErrorKind, Read};
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -73,7 +78,19 @@ pub(crate) fn run_cp_get_v2<S: CpSink + Send + 'static>(
     sink: &mut AsyncCpSink<S>,
     options: &CpOptions,
 ) -> CpResult {
-    V2CpClient::new(stream, options, false).run_get(open, sink)
+    V2CpClient::new(stream, options, false, TransferMode::SingleFile).run_get(open, sink)
+}
+
+/// Downloads a directory PAX tar stream (`cp_out`, `recursive: true`) over an already-connected
+/// `agent.sock` v2 stream.
+pub(crate) fn run_cp_get_dir_v2<S: CpSink + Send + 'static>(
+    stream: &mut dyn GuestStream,
+    open: &[u8],
+    sink: &mut AsyncCpSink<S>,
+    state: SharedDirState,
+    options: &CpOptions,
+) -> CpResult {
+    V2CpClient::new(stream, options, false, TransferMode::Directory(state)).run_get(open, sink)
 }
 
 /// Uploads one file (`cp_in`) over an already-connected `agent.sock` v2 stream.
@@ -83,13 +100,31 @@ pub(crate) fn run_cp_put_v2<R: Read + Send + 'static>(
     source: &mut AsyncCpSource<R>,
     options: &CpOptions,
 ) -> CpResult {
-    V2CpClient::new(stream, options, true).run_put(open, source)
+    V2CpClient::new(stream, options, true, TransferMode::SingleFile).run_put(open, source)
+}
+
+/// Uploads a directory PAX tar stream (`cp_in`, `recursive: true`) over an already-connected
+/// `agent.sock` v2 stream.
+pub(crate) fn run_cp_put_dir_v2<R: Read + Send + 'static>(
+    stream: &mut dyn GuestStream,
+    open: &[u8],
+    source: &mut AsyncCpSource<R>,
+    state: SharedDirState,
+    options: &CpOptions,
+) -> CpResult {
+    V2CpClient::new(stream, options, true, TransferMode::Directory(state)).run_put(open, source)
+}
+
+enum TransferMode {
+    SingleFile,
+    Directory(SharedDirState),
 }
 
 struct V2CpClient<'a> {
     stream: &'a mut dyn GuestStream,
     options: &'a CpOptions,
     is_put: bool,
+    mode: TransferMode,
     decoder: V2FrameDecoder,
     incoming_frame_pending: bool,
     read_buf: Vec<u8>,
@@ -99,6 +134,7 @@ struct V2CpClient<'a> {
     ending: Option<Ending>,
     /// It was cancelled in the middle of a frame, and the CANCEL goes out behind that.
     cancels_after_frame: bool,
+    ending_skipped: Vec<String>,
     deaf: Option<(String, Instant)>,
     /// Some of the file came, or its end, whatever became of it here.
     saw_data: bool,
@@ -114,11 +150,17 @@ struct V2CpClient<'a> {
 }
 
 impl<'a> V2CpClient<'a> {
-    fn new(stream: &'a mut dyn GuestStream, options: &'a CpOptions, is_put: bool) -> Self {
+    fn new(
+        stream: &'a mut dyn GuestStream,
+        options: &'a CpOptions,
+        is_put: bool,
+        mode: TransferMode,
+    ) -> Self {
         Self {
             stream,
             options,
             is_put,
+            mode,
             decoder: V2FrameDecoder::new(),
             incoming_frame_pending: false,
             read_buf: vec![0; READ_PIECE],
@@ -126,6 +168,7 @@ impl<'a> V2CpClient<'a> {
             open_taken: false,
             ending: None,
             cancels_after_frame: false,
+            ending_skipped: Vec::new(),
             deaf: None,
             saw_data: false,
             saw_eof: false,
@@ -138,6 +181,52 @@ impl<'a> V2CpClient<'a> {
             out_pos: 0,
             stall: Stall::default(),
         }
+    }
+
+    fn record_guest_failure(&self, said: &CpResultPayload) {
+        let TransferMode::Directory(state) = &self.mode else {
+            return;
+        };
+        let Some(kind) = said.failure_kind else {
+            return;
+        };
+        let problem = match kind {
+            CpFailureKind::ByteLimit => {
+                let message = said.message.clone().unwrap_or_else(|| "byte limit exceeded".into());
+                if message.contains("PAX header metadata limit")
+                    || message.contains("tracked path metadata limit")
+                {
+                    DirTransferProblem::MetadataLimit(message)
+                } else {
+                    DirTransferProblem::ByteLimit(message)
+                }
+            }
+            CpFailureKind::EntryLimit => DirTransferProblem::EntryLimit(
+                said.message.clone().unwrap_or_else(|| "entry limit exceeded".into()),
+            ),
+            CpFailureKind::PolicyDenied => DirTransferProblem::PolicyViolation(
+                "The guest directory contains a disallowed entry (symbolic link, special file, or unsafe path)."
+                    .into(),
+            ),
+        };
+        record_dir_problem(state, problem);
+    }
+
+    fn expected_totals(&self) -> (u64, u64) {
+        match &self.mode {
+            TransferMode::SingleFile => (1, self.bytes_transferred),
+            TransferMode::Directory(state) => {
+                let (stats, _) = dir_state_snapshot(state);
+                (stats.files, stats.bytes)
+            }
+        }
+    }
+
+    fn with_ending_skipped(&mut self, mut result: CpResult) -> CpResult {
+        if result.skipped.is_empty() && !self.ending_skipped.is_empty() {
+            result.skipped = std::mem::take(&mut self.ending_skipped);
+        }
+        result
     }
 
     fn response_frame_in_progress(&self) -> bool {
@@ -260,7 +349,24 @@ impl<'a> V2CpClient<'a> {
                             continue;
                         }
                         SourcePoll::Err(error) => {
-                            self.end(ExecError::StartFailed, format!("Could not read source file: {error}."));
+                            let message = match &self.mode {
+                                TransferMode::Directory(state) => match dir_state_snapshot(state).1 {
+                                    Some(DirTransferProblem::Symlink { path, message }) => {
+                                        self.ending_skipped.push(path);
+                                        message
+                                    }
+                                    Some(
+                                        DirTransferProblem::ByteLimit(message)
+                                        | DirTransferProblem::EntryLimit(message)
+                                        | DirTransferProblem::MetadataLimit(message)
+                                        | DirTransferProblem::Hidden(message)
+                                        | DirTransferProblem::PolicyViolation(message),
+                                    ) => message,
+                                    None => format!("Could not read source directory: {error}."),
+                                },
+                                TransferMode::SingleFile => format!("Could not read source file: {error}."),
+                            };
+                            self.end(ExecError::StartFailed, message);
                             continue;
                         }
                         SourcePoll::Pending => {
@@ -321,7 +427,7 @@ impl<'a> V2CpClient<'a> {
             && let Some(ending) = &self.ending
         {
             let message = cp_unconfirmed_end_message(self.is_put, ending.error, &ending.message, false);
-            return Some(cp_failed(ending.error, message));
+            return Some(self.with_ending_skipped(cp_failed(ending.error, message)));
         }
         if let Some((message, _)) = self.deaf.take_if(|(_, until)| Instant::now() >= *until) {
             return Some(self.lost(message));
@@ -639,6 +745,7 @@ impl<'a> V2CpClient<'a> {
                     return Some(cp_finish_ending(ExecError::Cancelled, "It was cancelled.".into(), said));
                 }
                 if said.error.is_some() {
+                    self.record_guest_failure(&said);
                     return Some(CpResult::from(said));
                 }
                 if !self.saw_eof {
@@ -647,21 +754,22 @@ impl<'a> V2CpClient<'a> {
                         "The guest finished the copy without sending the end-of-file marker.",
                     ));
                 }
-                if said.files != 1 {
+                let (expected_files, expected_bytes) = self.expected_totals();
+                if said.files != expected_files {
                     return Some(cp_failed(
                         ExecError::ConnectionLost,
                         format!(
-                            "Protocol violation: expected 1 copied file, but guest reported {}.",
+                            "Protocol violation: expected {expected_files} copied file(s), but guest reported {}.",
                             said.files
                         ),
                     ));
                 }
-                if said.bytes != self.bytes_transferred {
+                if said.bytes != expected_bytes {
                     return Some(cp_failed(
                         ExecError::ConnectionLost,
                         format!(
-                            "Byte count mismatch: received {} bytes, but guest reported {}.",
-                            self.bytes_transferred, said.bytes
+                            "Byte count mismatch: received {expected_bytes} bytes, but guest reported {}.",
+                            said.bytes
                         ),
                     ));
                 }
@@ -672,8 +780,8 @@ impl<'a> V2CpClient<'a> {
                     Ok(()) => Some(CpResult {
                         error: None,
                         message: said.message,
-                        files: 1,
-                        bytes: self.bytes_transferred,
+                        files: expected_files,
+                        bytes: expected_bytes,
                         skipped: said.skipped,
                     }),
                     Err(error) => {
@@ -706,60 +814,68 @@ impl<'a> V2CpClient<'a> {
                 };
                 // However much was sent by now: whoever says so has begun nothing with it.
                 let is_refusal = said.error == Some(ExecError::AgentUnreachable);
+                let (expected_files, expected_bytes) = self.expected_totals();
                 let confirmed_success = self.eof_sent
                     && said.error.is_none()
-                    && said.files == 1
-                    && said.bytes == self.bytes_transferred;
+                    && said.files == expected_files
+                    && said.bytes == expected_bytes;
                 if let Some(ending) = self.ending.take() {
                     if ending.error == ExecError::Cancelled && confirmed_success {
                         return Some(CpResult {
                             error: None,
                             message: said.message,
-                            files: 1,
-                            bytes: self.bytes_transferred,
+                            files: expected_files,
+                            bytes: expected_bytes,
                             skipped: said.skipped,
                         });
                     }
                     if is_refusal {
-                        return Some(self.ended_before_start(ending.error, &ending.message));
+                        return Some(
+                            self.with_ending_skipped(self.ended_before_start(ending.error, &ending.message)),
+                        );
                     }
-                    return Some(cp_finish_ending(ending.error, ending.message, said));
+                    return Some(self.with_ending_skipped(cp_finish_ending(
+                        ending.error,
+                        ending.message,
+                        said,
+                    )));
                 }
                 if self.cancelled() && is_refusal {
                     return Some(self.ended_before_start(ExecError::Cancelled, "It was cancelled."));
                 }
                 if said.error.is_some() {
+                    self.record_guest_failure(&said);
                     return Some(CpResult::from(said));
                 }
                 if !self.eof_sent {
                     return Some(cp_failed(
                         ExecError::ConnectionLost,
-                        "The guest finished the copy before receiving the entire file.",
+                        "The guest finished the copy before receiving the entire transfer.",
                     ));
                 }
-                if said.files != 1 {
+                if said.files != expected_files {
                     return Some(cp_failed(
                         ExecError::ConnectionLost,
                         format!(
-                            "Protocol violation: expected 1 copied file, but guest reported {}.",
+                            "Protocol violation: expected {expected_files} copied file(s), but guest reported {}.",
                             said.files
                         ),
                     ));
                 }
-                if said.bytes != self.bytes_transferred {
+                if said.bytes != expected_bytes {
                     return Some(cp_failed(
                         ExecError::ConnectionLost,
                         format!(
-                            "Byte count mismatch: sent {} bytes, but guest reported {}.",
-                            self.bytes_transferred, said.bytes
+                            "Byte count mismatch: sent {expected_bytes} bytes, but guest reported {}.",
+                            said.bytes
                         ),
                     ));
                 }
                 Some(CpResult {
                     error: None,
                     message: said.message,
-                    files: 1,
-                    bytes: self.bytes_transferred,
+                    files: expected_files,
+                    bytes: expected_bytes,
                     skipped: said.skipped,
                 })
             }
@@ -784,7 +900,7 @@ impl<'a> V2CpClient<'a> {
     fn lost(&mut self, message: String) -> CpResult {
         if let Some(ending) = self.ending.take() {
             let message = cp_unconfirmed_end_message(self.is_put, ending.error, &ending.message, true);
-            return cp_failed(ending.error, message);
+            return self.with_ending_skipped(cp_failed(ending.error, message));
         }
         if self.cancelled() {
             if !self.open_sent {

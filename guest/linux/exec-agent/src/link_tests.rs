@@ -353,8 +353,17 @@ fn data_reaches_copies_in_and_commands_with_stdin_only() {
         let cases = [
             (1, OpenKind::Exec(ExecOpen { stdin: true, ..crate::test_host::exec_open("cat", &[]) }), true),
             (2, OpenKind::Exec(crate::test_host::exec_open("cat", &[])), false),
-            (3, OpenKind::CpPut(CpPutOpen { path: "/tmp/in".to_owned(), size_hint: None, mode: None }), true),
-            (4, OpenKind::CpGet(CpOpen { path: "/tmp/out".to_owned() }), false),
+            (
+                3,
+                OpenKind::CpPut(CpPutOpen {
+                    path: "/tmp/in".to_owned(),
+                    size_hint: None,
+                    mode: None,
+                    recursive: false,
+                }),
+                true,
+            ),
+            (4, OpenKind::CpGet(CpOpen { path: "/tmp/out".to_owned(), recursive: false }), false),
         ];
         for (stream_id, kind, expects_input) in cases {
             let ticket = open_kind(&link, stream_id, &kind);

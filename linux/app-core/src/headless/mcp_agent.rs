@@ -10,12 +10,15 @@
 
 use super::Problem;
 use super::exec::{SignalRelay, connector_for, way_to};
-use super::mcp_files::{LONGEST_PATH, open_source, open_target};
+use super::mcp_files::{LONGEST_PATH, open_source, open_source_dir, open_target, open_target_dir};
 use super::mcp_tries::EachTry;
 use super::pick::find;
 use crate::context::Context;
 use crate::guest_exec::clock::UP_BEFORE_START;
-use crate::guest_exec::copy_mcp::{CopyLimits, LimitedCopy, run_cp_get_anchored, run_cp_put_opened};
+use crate::guest_exec::copy_mcp::{
+    CopyLimits, LimitedCopy, run_cp_get_anchored, run_cp_get_dir_anchored_limited, run_cp_put_dir_opened,
+    run_cp_put_opened,
+};
 use crate::guest_exec::{CpOptions, ExecOptions, GuestConnector, Output, StdinSource, run_exec_with_stdin};
 use crate::machine::{Machine, McpFolder};
 use guesthouse_basics::capped_line::read_capped_line;
@@ -478,6 +481,7 @@ struct CopyAsk {
     folder: String,
     host_path: String,
     guest_path: String,
+    recursive: bool,
     timeout_ms: u64,
     wait: Option<Duration>,
 }
@@ -488,6 +492,7 @@ impl CopyAsk {
             folder: fields.text("folder")?,
             host_path: fields.raw_text("host_path")?,
             guest_path: fields.text("guest_path")?,
+            recursive: fields.flag("recursive")?,
             timeout_ms: fields.timeout_ms(COPY_TIMEOUT_MS)?,
             wait: fields.wait()?,
         };
@@ -569,16 +574,22 @@ impl Work<'_> {
     fn copy(&self, machine: Machine, fields: Fields, begun: Instant, direction: Direction) -> Answer {
         let ask = CopyAsk::of(fields)?;
         let folder = allowed_folder(&machine, &ask.folder, direction)?.clone();
+        let max_bytes = machine.effective_mcp_cp_max_bytes();
         // What is opened of it now is copied by a later try too.
         let allows = |now: &Machine| {
             may_use(now)?;
-            let now = allowed_folder(now, &ask.folder, direction)?;
-            if now.path == folder.path && now.hidden >= folder.hidden {
-                return Ok(());
+            let now_folder = allowed_folder(now, &ask.folder, direction)?;
+            if now_folder.path != folder.path || (!now_folder.hidden && folder.hidden) {
+                return Err(Refusal::denied(format!(
+                    "The folder {} was changed after the copy was asked for.",
+                    now_folder.name
+                )));
             }
-            Err(Refusal::denied(format!("The folder {} was changed after the copy was asked for.", now.name)))
+            if now.effective_mcp_cp_max_bytes() < max_bytes {
+                return Err(Refusal::denied("The copy size limit was lowered after the copy was asked for."));
+            }
+            Ok(())
         };
-        let max_bytes = machine.effective_mcp_cp_max_bytes();
         let deadline = begun + Duration::from_millis(ask.timeout_ms);
         let limits_left = || {
             let timeout = match ask.wait {
@@ -588,20 +599,55 @@ impl Work<'_> {
             (!timeout.is_zero()).then_some(CopyLimits { max_bytes, timeout })
         };
         let options = CpOptions { cancel: self.cancel.clone(), wait: ask.wait, ..CpOptions::default() };
-        let (copied, refused) = match direction {
-            Direction::In => {
+        let (copied, refused) = match (direction, ask.recursive) {
+            (Direction::In, false) => {
                 let source = open_source(self.context, &folder, &ask.host_path)?;
                 let connector = self.each_try(machine, ask.wait, &allows);
                 let Some(limits) = limits_left() else { return time_was_up() };
                 let copied = run_cp_put_opened(&connector, source, &ask.guest_path, limits, &options);
                 (copied, connector.refused.take())
             }
-            Direction::Out => {
+            (Direction::Out, false) => {
                 let target = open_target(self.context, &folder, &ask.host_path)?;
                 let connector = self.each_try(machine, ask.wait, &allows);
                 let Some(limits) = limits_left() else { return time_was_up() };
                 let (dir, name) = (target.dir, &target.name);
                 let copied = run_cp_get_anchored(&connector, &ask.guest_path, dir, name, limits, &options);
+                (copied, connector.refused.take())
+            }
+            (Direction::In, true) => {
+                if ask.host_path == "." && (ask.guest_path.ends_with('/') || ask.guest_path.ends_with('\\')) {
+                    return Err(Refusal::invalid(
+                        "guest_path cannot end with / or \\ when host_path is \".\".",
+                    ));
+                }
+                let source = open_source_dir(self.context, &folder, &ask.host_path)?;
+                let connector = self.each_try(machine, ask.wait, &allows);
+                let Some(limits) = limits_left() else { return time_was_up() };
+                let copied = run_cp_put_dir_opened(
+                    &connector,
+                    source,
+                    &ask.guest_path,
+                    limits,
+                    folder.hidden,
+                    &options,
+                );
+                (copied, connector.refused.take())
+            }
+            (Direction::Out, true) => {
+                let target = open_target_dir(self.context, &folder, &ask.host_path)?;
+                let connector = self.each_try(machine, ask.wait, &allows);
+                let Some(limits) = limits_left() else { return time_was_up() };
+                let (dir, name) = (target.dir, target.name);
+                let copied = run_cp_get_dir_anchored_limited(
+                    &connector,
+                    &ask.guest_path,
+                    dir,
+                    name,
+                    limits,
+                    folder.hidden,
+                    &options,
+                );
                 (copied, connector.refused.take())
             }
         };
@@ -611,6 +657,7 @@ impl Work<'_> {
         match copied {
             LimitedCopy::Ended(result) => copy_answer(&result),
             LimitedCopy::TooLarge(message) => Err(Refusal::new(Code::SizeLimitExceeded, message)),
+            LimitedCopy::Denied(message) => Err(Refusal::denied(message)),
         }
     }
 }

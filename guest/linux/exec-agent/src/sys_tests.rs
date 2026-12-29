@@ -186,3 +186,92 @@ fn who_is_gone_is_seen_even_with_something_left_to_be_read() {
     drop(other);
     assert!(has_hung_up(one.as_fd()));
 }
+
+#[test]
+fn directory_wrappers_list_chmod_and_rename_noreplace_safely() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("exec-agent-{}-sys-dir", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir(&root).unwrap();
+
+    let root_fd = open_start_dir(&root).unwrap();
+    mkdir_at(root_fd.as_fd(), c"stage", 0o700).unwrap();
+    let stage_fd = open_dir_at(root_fd.as_fd(), c"stage").unwrap();
+    create_file_at(stage_fd.as_fd(), c"b.txt").unwrap();
+    create_file_at(stage_fd.as_fd(), c"a.txt").unwrap();
+
+    let mut listed = read_dir_names(stage_fd.as_fd()).unwrap();
+    listed.sort();
+    assert_eq!(listed, vec![CString::new("a.txt").unwrap(), CString::new("b.txt").unwrap()]);
+    // Re-reading the same fd rewinds and returns all entries again.
+    let mut listed_again = read_dir_names(stage_fd.as_fd()).unwrap();
+    listed_again.sort();
+    assert_eq!(listed_again, listed);
+    // Bounded enumeration stops at the requested cap.
+    assert_eq!(read_dir_names_capped(stage_fd.as_fd(), 0).unwrap().len(), 0);
+    assert_eq!(read_dir_names_capped(stage_fd.as_fd(), 1).unwrap().len(), 1);
+    assert_eq!(read_dir_names_capped(stage_fd.as_fd(), 5).unwrap().len(), 2);
+
+    // Unsupported RENAME_NOREPLACE (ENOSYS/EINVAL) never silently degrades to racy renameat.
+    assert_eq!(
+        check_rename_noreplace(Err(io::Error::from_raw_os_error(libc::ENOSYS))).unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+    assert_eq!(
+        check_rename_noreplace(Err(io::Error::from_raw_os_error(libc::EINVAL))).unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+    assert_eq!(
+        check_rename_noreplace(Err(io::Error::from_raw_os_error(libc::EEXIST))).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+
+    // Chmod via fd and read back via fstat.
+    chmod_fd(stage_fd.as_fd(), 0o555).unwrap();
+    assert_eq!(fd_permissions(stage_fd.as_fd()).unwrap(), 0o555);
+    sync_fd(stage_fd.as_fd()).unwrap();
+    chmod_fd(stage_fd.as_fd(), 0o700).unwrap();
+
+    // Symlink is never opened by open_dir_at or chmod_dir_at_owner_rwx.
+    symlink(root.join("stage"), root.join("link")).unwrap();
+    assert!(open_dir_at(root_fd.as_fd(), c"link").is_err());
+    assert!(chmod_dir_at_owner_rwx(root_fd.as_fd(), c"link").is_err());
+
+    // An inaccessible 0o000 directory can be restored to 0o700 via its pinned O_PATH inode.
+    mkdir_at(root_fd.as_fd(), c"locked", 0o700).unwrap();
+    let locked_fd = open_dir_at(root_fd.as_fd(), c"locked").unwrap();
+    chmod_fd(locked_fd.as_fd(), 0o000).unwrap();
+    drop(locked_fd);
+    if effective_uid() != 0 {
+        assert_eq!(
+            open_dir_at(root_fd.as_fd(), c"locked").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+    chmod_dir_at_owner_rwx(root_fd.as_fd(), c"locked").unwrap();
+    let unlocked = open_dir_at(root_fd.as_fd(), c"locked").unwrap();
+    assert_eq!(fd_permissions(unlocked.as_fd()).unwrap(), 0o700);
+    drop(unlocked);
+    remove_dir_at(root_fd.as_fd(), c"locked").unwrap();
+
+    // rename_noreplace_at refuses to overwrite an existing target and succeeds when absent.
+    mkdir_at(root_fd.as_fd(), c"existing", 0o700).unwrap();
+    assert_eq!(
+        rename_noreplace_at(root_fd.as_fd(), c"stage", c"existing").unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        rename_noreplace_at(root_fd.as_fd(), c"stage", c"link").unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    drop(stage_fd);
+    rename_noreplace_at(root_fd.as_fd(), c"stage", c"published").unwrap();
+    assert!(!root.join("stage").exists() && root.join("published/a.txt").exists());
+
+    fs::remove_dir_all(&root).unwrap();
+}

@@ -183,6 +183,7 @@ fn v2_cp_in_streams_zero_64k_and_multi_mib_without_client_credit() {
                     path: format!("/guest/dst-{size}.bin"),
                     mode: None,
                     size: Some(size as u64),
+                    recursive: false,
                 }
             );
             // Send an optional Credit frame for the 64 KiB case to verify it is ignored cleanly;
@@ -603,7 +604,10 @@ fn v2_cp_out_zero_multi_mib_and_protocol_violations() {
         let (connector, mut broker) = MockV2BrokerEnd::pair();
         let server = thread::spawn(move || {
             let req = broker.read_open();
-            assert_eq!(req, OpenRequestV2::CpOut { path: format!("/guest/src-{size}.bin") });
+            assert_eq!(
+                req,
+                OpenRequestV2::CpOut { path: format!("/guest/src-{size}.bin"), recursive: false }
+            );
             for chunk in server_data.chunks(MAX_PAYLOAD_LEN) {
                 broker.send(FrameType::Data, chunk);
             }
@@ -812,7 +816,7 @@ fn v2_cp_oversized_open_never_connects_and_first_byte_invariant() {
     assert_eq!(put_res.error, Some(ExecError::StartFailed));
 
     // First-byte invariant on CpGet: 0 bytes -> AgentUnreachable, >= 1 byte -> ConnectionLost.
-    let get_open = OpenKind::CpGet(CpOpen { path: "/guest/a".into() });
+    let get_open = OpenKind::CpGet(CpOpen { path: "/guest/a".into(), recursive: false });
     let get_whole = HEADER_LEN + encode_open_v2(&get_open).unwrap().len();
     for left in [0usize, 1, get_whole - 1, get_whole] {
         let (near, mut far) = stream_pair();
@@ -832,7 +836,12 @@ fn v2_cp_oversized_open_never_connects_and_first_byte_invariant() {
     }
 
     // First-byte invariant on CpPut: 0 bytes -> AgentUnreachable, >= 1 byte -> ConnectionLost.
-    let put_open = OpenKind::CpPut(CpPutOpen { path: "/guest/b".into(), size_hint: Some(2), mode: None });
+    let put_open = OpenKind::CpPut(CpPutOpen {
+        path: "/guest/b".into(),
+        size_hint: Some(2),
+        mode: None,
+        recursive: false,
+    });
     let put_whole = HEADER_LEN + encode_open_v2(&put_open).unwrap().len();
     for left in [0usize, 1, put_whole - 1, put_whole] {
         let (near, mut far) = stream_pair();

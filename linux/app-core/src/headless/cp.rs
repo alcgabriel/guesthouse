@@ -1,5 +1,6 @@
-//! `cp`: copies one file to or from a running guest (`MACHINE:PATH` on one side, a local path on
-//! the other), printing a sanitized summary/error or a single JSON `CpResult` object.
+//! `cp`: copies one file or (with `-r`/`-R`/`--recursive`) a directory tree to or from a running
+//! guest (`MACHINE:PATH` on one side, a local path on the other), printing a sanitized
+//! summary/error or a single JSON `CpResult` object.
 
 use super::Problem;
 use super::args::mistake;
@@ -9,13 +10,16 @@ use super::exec::{
 use super::pick::find;
 use crate::context::Context;
 use crate::failure::Failure;
-use crate::guest_exec::{CpOptions, GuestConnector, run_cp_get, run_cp_put};
+use crate::guest_exec::{CpOptions, GuestConnector, run_cp_get, run_cp_get_dir, run_cp_put, run_cp_put_dir};
 use guesthouse_guest_exec::paths::{CpEndpoint, parse_cp_args};
 use guesthouse_guest_exec::{CpResult, ExecError};
 use std::io::{self, Write};
 use std::time::Duration;
 
 const JSON: &str = "--json";
+const RECURSIVE_SHORT: &str = "-r";
+const RECURSIVE_SHORT_UPPER: &str = "-R";
+const RECURSIVE_LONG: &str = "--recursive";
 const SEPARATOR: &str = "--";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -27,6 +31,7 @@ pub(super) enum CpDirection {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct CpRequest {
     pub direction: CpDirection,
+    pub recursive: bool,
     pub json: bool,
     /// How long to wait for the machine's agent.
     pub wait: Option<Duration>,
@@ -91,8 +96,9 @@ pub fn report_context_error(arguments: &[String], message: String, out: &mut dyn
     cp_exit_code(&result)
 }
 
-/// Parses `guesthouse-vm cp <src> <dst> [--wait [DUR]] [--json]`.
+/// Parses `guesthouse-vm cp [-r|-R|--recursive] <src> <dst> [--wait [DUR]] [--json]`.
 pub(super) fn parse(rest: &[String]) -> std::result::Result<CpRequest, Problem> {
+    let mut recursive = false;
     let mut json = false;
     let mut words: Vec<&str> = Vec::new();
     let mut wait: Option<Duration> = None;
@@ -104,6 +110,10 @@ pub(super) fn parse(rest: &[String]) -> std::result::Result<CpRequest, Problem> 
         if !after_sep {
             if word == SEPARATOR {
                 after_sep = true;
+                continue;
+            }
+            if matches!(word, RECURSIVE_SHORT | RECURSIVE_SHORT_UPPER | RECURSIVE_LONG) {
+                recursive = true;
                 continue;
             }
             if word == JSON {
@@ -125,11 +135,10 @@ pub(super) fn parse(rest: &[String]) -> std::result::Result<CpRequest, Problem> 
                 let option = word.split_once('=').map_or(word, |(name, _)| name);
                 let message = match option {
                     JSON if word.contains('=') => "--json takes no value.".to_owned(),
-                    WAIT => "cp takes --wait or --wait DURATION, not --wait=...".to_owned(),
-                    "-r" | "-R" | "--recursive" => {
-                        "cp does not support recursive folder copy yet; only single files are supported."
-                            .to_owned()
+                    RECURSIVE_SHORT | RECURSIVE_SHORT_UPPER | RECURSIVE_LONG if word.contains('=') => {
+                        format!("{option} takes no value.")
                     }
+                    WAIT => "cp takes --wait or --wait DURATION, not --wait=...".to_owned(),
                     _ => format!("cp has no option {option}."),
                 };
                 return Err(mistake(message));
@@ -159,7 +168,7 @@ pub(super) fn parse(rest: &[String]) -> std::result::Result<CpRequest, Problem> 
         }
     };
 
-    Ok(CpRequest { direction, json, wait })
+    Ok(CpRequest { direction, recursive, json, wait })
 }
 
 pub(super) fn run(
@@ -191,12 +200,18 @@ pub(super) fn execute(
     mode: CpMode<'_>,
     options: &CpOptions,
 ) -> std::result::Result<u8, Problem> {
-    let result = match &request.direction {
-        CpDirection::Get { remote_src, local_dst, .. } => {
+    let result = match (&request.direction, request.recursive) {
+        (CpDirection::Get { remote_src, local_dst, .. }, false) => {
             run_cp_get(connector, remote_src, local_dst, options)
         }
-        CpDirection::Put { local_src, remote_dst, .. } => {
+        (CpDirection::Put { local_src, remote_dst, .. }, false) => {
             run_cp_put(connector, local_src, remote_dst, options)
+        }
+        (CpDirection::Get { remote_src, local_dst, .. }, true) => {
+            run_cp_get_dir(connector, remote_src, local_dst, options)
+        }
+        (CpDirection::Put { local_src, remote_dst, .. }, true) => {
+            run_cp_put_dir(connector, local_src, remote_dst, options)
         }
     };
     match mode {
