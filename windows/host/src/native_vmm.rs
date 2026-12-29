@@ -366,7 +366,11 @@ pub fn needs(settings: &BootSettings, record: &Record, launch: &Launch) -> Resul
         push("--nested", "1".into());
     }
     // Without it nothing sets the guest's clock after the PC slept, or after a pause.
-    push("--hyperv", if launch.gives_hyper_vs_devices(settings) { "on" } else { "off" }.into());
+    let hyperv = launch.gives_hyper_vs_devices(settings);
+    push("--hyperv", if hyperv { "on" } else { "off" }.into());
+    if hyperv && record.guest == Guest::Windows {
+        push("--video", "hyperv".into());
+    }
     // It runs no guest if it finds that anything of its jail is missing.
     push("--require-sandbox", "1".into());
     match start {

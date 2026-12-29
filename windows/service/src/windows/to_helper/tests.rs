@@ -117,13 +117,24 @@ fn a_guest_that_says_something_is_not_the_helper_and_the_viewer_never_hears_it()
 }
 
 #[test]
-fn a_viewer_that_says_anything_but_a_text_loses_the_way() {
-    let mode = guesthouse_frames_core::wire::Mode { width: 800, height: 600, refresh_millihertz: 60_000 };
-    for wrong in [Packet::Mode(mode).encode(), vec![0xff; 64]] {
+fn a_viewer_that_says_anything_but_a_text_or_mode_loses_the_way() {
+    let input = guesthouse_frames_core::input::Input::Key { code: 30, down: true };
+    for wrong in [Packet::Input(input).encode(), vec![0xff; 64]] {
         let (mut says, mut texts, listener) = started();
         let (mut helper, _) = listener.accept().unwrap();
         assert_eq!(hears(&mut says), Some(HelperSays::There));
         texts.write_all(&wrong).unwrap();
         assert_eq!(helper.read(&mut [0]).unwrap(), 0);
     }
+    // `Packet::Mode` is forwarded so viewer window resizes reach Windows guests on native VMM.
+    let mode = guesthouse_frames_core::wire::Mode { width: 1360, height: 768, refresh_millihertz: 60_000 };
+    let (mut says, mut texts, listener) = started();
+    let (mut helper, _) = listener.accept().unwrap();
+    assert_eq!(hears(&mut says), Some(HelperSays::There));
+    let expected = Packet::Mode(mode).encode();
+    texts.write_all(&expected).unwrap();
+    assert_eq!(hears(&mut says), Some(HelperSays::Passed));
+    let mut got = vec![0u8; expected.len()];
+    helper.read_exact(&mut got).unwrap();
+    assert_eq!(got, expected);
 }

@@ -10,7 +10,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use guesthouse_messages::allocation::{AllocationEntry, PRIMARY};
+use guesthouse_messages::allocation::AllocationEntry;
 
 use super::Session;
 use crate::copier::wire::{Model, NotMade, is_direct3ds};
@@ -38,8 +38,9 @@ impl Session {
         &self,
         entries: &[AllocationEntry<'_>],
         runtime_data: &[u8],
+        is_primary_or_swapchain: bool,
     ) -> Option<ForPicture> {
-        if self.limits.hold_work || !entries.iter().any(|entry| entry.flags & PRIMARY != 0) {
+        if self.limits.hold_work || !is_primary_or_swapchain {
             return None;
         }
         // There will be copies of it, and the process for them takes its time to start.

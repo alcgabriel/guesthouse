@@ -119,7 +119,7 @@ fn pass_on(mut texts: &PipeReader, answers: &PipeWriter, shared: &Shared) -> io:
         }
         incoming.feed(&bytes[..read]);
         while let Some(packet) = incoming.take().map_err(|error| io::Error::other(error.to_string()))? {
-            if !matches!(packet, Packet::Clipboard(_)) {
+            if !matches!(packet, Packet::Clipboard(_) | Packet::Mode(_)) {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             // Not with the lock held, as the guest may take its time.

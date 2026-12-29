@@ -6,6 +6,7 @@ mod collect;
 mod console_certificate;
 mod curl;
 mod folder;
+mod frame_proxy;
 mod mcp_screen;
 mod pipe;
 mod scm;

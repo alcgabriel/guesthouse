@@ -158,6 +158,15 @@ pub enum Word {
     Modelled { number: u64, data: Vec<u8> },
     /// The same way.
     NotCopied { number: u64, kind: NotMade, why: String },
+    /// From the VMM to the copier: GPU-to-GPU copy of a full screen surface into shared ring `slot`.
+    PresentCopy { number: u64, surface: u64, size: Size, pitch: Option<u32>, slot: u32, within: u32 },
+    /// From the copier to the VMM: 3 newly created shared 2D texture handles in the copier process.
+    PresentRing { generation: u32, width: u32, height: u32, format: i32, handles: [u64; 3] },
+    /// From the copier to the VMM (and forwarded to the program): a GPU-to-GPU present copy finished.
+    Presented { number: u64, generation: u32, slot: u32, width: u32, height: u32, format: i32, by_card: u32 },
+    /// From a program to the VMM: copy a desktop surface, using GPU present if a viewer is connected
+    /// or falling back to CPU staging readback with the exact `part` rectangle otherwise.
+    ScreenCopy(Order),
 }
 
 impl Word {
@@ -174,6 +183,10 @@ impl Word {
     const MODEL: u32 = 11;
     const MODELLED: u32 = 12;
     const BEGUN: u32 = 13;
+    const PRESENT_COPY: u32 = 14;
+    const PRESENT_RING: u32 = 15;
+    const PRESENTED: u32 = 16;
+    const SCREEN_COPY: u32 = 17;
 
     pub fn encode(&self) -> Vec<u8> {
         match self {
@@ -189,13 +202,8 @@ impl Word {
             }
             Self::Open { surface, handle } => words(&[Self::OPEN], &[*surface, *handle], ""),
             Self::Forget { surface } => words(&[Self::FORGET], &[*surface], ""),
-            Self::Copy(Order { number, surface, size, part, pitch, within }) => {
-                let [left, top, right, bottom] =
-                    [part.left, part.top, part.right, part.bottom].map(|side| side as u32);
-                let pitch = pitch.unwrap_or(0);
-                let short = [Self::COPY, size.0, size.1, left, top, right, bottom, pitch, *within];
-                words(&short, &[*number, *surface], "")
-            }
+            Self::Copy(order) => encode_order(Self::COPY, order),
+            Self::ScreenCopy(order) => encode_order(Self::SCREEN_COPY, order),
             Self::Start(screen) => {
                 let (screen, at) = match *screen {
                     Screen::Card(Vendor::Amd, at) => (1, at),
@@ -221,6 +229,18 @@ impl Word {
                 };
                 words(&[Self::NOT_COPIED, kind], &[*number], why)
             }
+            Self::PresentCopy { number, surface, size, pitch, slot, within } => {
+                let short = [Self::PRESENT_COPY, size.0, size.1, pitch.unwrap_or(0), *slot, *within];
+                words(&short, &[*number, *surface], "")
+            }
+            Self::PresentRing { generation, width, height, format, handles } => {
+                let short = [Self::PRESENT_RING, *generation, *width, *height, *format as u32];
+                words(&short, handles, "")
+            }
+            Self::Presented { number, generation, slot, width, height, format, by_card } => {
+                let short = [Self::PRESENTED, *generation, *slot, *width, *height, *format as u32, *by_card];
+                words(&short, &[*number], "")
+            }
         }
     }
 
@@ -243,15 +263,8 @@ impl Word {
                 is_long(1, 1)?;
                 Self::Forget { surface: long(1, 0)? }
             }
-            Self::COPY => {
-                is_long(9, 2)?;
-                let side = |at| short(at).map(|side| side as i32);
-                let part = Rectangle { left: side(3)?, top: side(4)?, right: side(5)?, bottom: side(6)? };
-                let size = (short(1)?, short(2)?);
-                let pitch = short(7).filter(|pitch| *pitch != 0);
-                let (number, surface, within) = (long(9, 0)?, long(9, 1)?, short(8)?);
-                Self::Copy(Order { number, surface, size, part, pitch, within })
-            }
+            Self::COPY => parse_order(bytes).map(Self::Copy)?,
+            Self::SCREEN_COPY => parse_order(bytes).map(Self::ScreenCopy)?,
             Self::BEGUN => {
                 is_long(1, 1)?;
                 Self::Begun { number: long(1, 0)? }
@@ -306,6 +319,42 @@ impl Word {
                 };
                 Self::NotCopied { number: long(2, 0)?, kind, why: text(16)? }
             }
+            Self::PRESENT_COPY => {
+                is_long(6, 2)?;
+                let size = (short(1)?, short(2)?);
+                let pitch = short(3).filter(|pitch| *pitch != 0);
+                Self::PresentCopy {
+                    number: long(6, 0)?,
+                    surface: long(6, 1)?,
+                    size,
+                    pitch,
+                    slot: short(4)?,
+                    within: short(5)?,
+                }
+            }
+            Self::PRESENT_RING => {
+                is_long(5, 3)?;
+                let handles = [long(5, 0)?, long(5, 1)?, long(5, 2)?];
+                Self::PresentRing {
+                    generation: short(1)?,
+                    width: short(2)?,
+                    height: short(3)?,
+                    format: short(4)? as i32,
+                    handles,
+                }
+            }
+            Self::PRESENTED => {
+                is_long(7, 1)?;
+                Self::Presented {
+                    number: long(7, 0)?,
+                    generation: short(1)?,
+                    slot: short(2)?,
+                    width: short(3)?,
+                    height: short(4)?,
+                    format: short(5)? as i32,
+                    by_card: short(6)?,
+                }
+            }
             _ => return None,
         })
     }
@@ -338,6 +387,28 @@ impl Word {
         from.read_exact(&mut bytes)?;
         Self::parse(&bytes).map(Some).ok_or_else(|| io::Error::other("a word that makes no sense"))
     }
+}
+
+fn encode_order(tag: u32, order: &Order) -> Vec<u8> {
+    let Order { number, surface, size, part, pitch, within } = order;
+    let [left, top, right, bottom] = [part.left, part.top, part.right, part.bottom].map(|side| side as u32);
+    let pitch = pitch.unwrap_or(0);
+    let short = [tag, size.0, size.1, left, top, right, bottom, pitch, *within];
+    words(&short, &[*number, *surface], "")
+}
+
+fn parse_order(bytes: &[u8]) -> Option<Order> {
+    let short = |at: usize| u32_at(bytes, 4 * at).ok();
+    let long = |after: usize, at: usize| u64_at(bytes, 4 * after + 8 * at).ok();
+    if bytes.len() != 4 * 9 + 8 * 2 {
+        return None;
+    }
+    let side = |at| short(at).map(|side| side as i32);
+    let part = Rectangle { left: side(3)?, top: side(4)?, right: side(5)?, bottom: side(6)? };
+    let size = (short(1)?, short(2)?);
+    let pitch = short(7).filter(|pitch| *pitch != 0);
+    let (number, surface, within) = (long(9, 0)?, long(9, 1)?, short(8)?);
+    Some(Order { number, surface, size, part, pitch, within })
 }
 
 /// As much of the text as there is room for.

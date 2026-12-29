@@ -56,7 +56,7 @@ impl Screen {
     fn start_copy(&mut self, work: Work, reply: Reply<Status>) -> Result<(), (Status, Reply<Status>)> {
         let copies = match work {
             Work::Screen(_) => &mut self.screens,
-            Work::Card(_) => &mut self.others,
+            Work::Window(_) | Work::Card(_) => &mut self.others,
         };
         if copies.is_none() {
             match Copies::new(Arc::clone(&self.gpu), Arc::clone(&self.log), Arc::clone(&self.trouble)) {
@@ -103,6 +103,7 @@ impl Picture for Screen {
     fn finished(&mut self, copy: CopyToStaging, reply: Reply<Status>) {
         let begun = match request::read(&*self.gpu, &self.log, &copy) {
             Ok(Request::Screen(desktop)) => self.start_copy(Work::Screen(desktop), reply),
+            Ok(Request::Window(desktop)) => self.start_copy(Work::Window(desktop), reply),
             Ok(Request::Copy(copy)) => self.start_copy(Work::Card(copy), reply),
             Err(status) => Err((status, reply)),
         };

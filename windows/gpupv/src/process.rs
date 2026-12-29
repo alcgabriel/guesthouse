@@ -127,6 +127,7 @@ impl ToCopier {
                 let buffer = asked.buffer.clone().ok_or_else(|| io::Error::other("a copy to nowhere"))?;
                 (number, Said::Copied(made, buffer))
             }
+            Word::Presented { number, .. } => (number, Said::Presented),
             Word::NotCopied { number, kind, why } => (number, Said::Not(kind, why)),
             Word::Modelled { number, data } => (number, Said::Model(data)),
             Word::Begun { number } => {
@@ -164,6 +165,11 @@ impl Copier for ToCopier {
     fn copy(&self, order: Order, say: CopierSays) {
         lock(&self.asked).waiting.insert(order.number, say);
         self.send(Word::Copy(order));
+    }
+
+    fn present_copy(&self, order: Order, say: CopierSays) {
+        lock(&self.asked).waiting.insert(order.number, say);
+        self.send(Word::ScreenCopy(order));
     }
 
     fn model(&self, model: Model, say: CopierSays) {

@@ -34,6 +34,8 @@ const SHARED_BY_HANDLE: u32 = 0x40;
 /// here knows nothing of the guest's programs and would let no other process of ours open it. So it isn't
 /// told: which guest program may is for the guest's kernel to say, and only those get a handle.
 const RESTRICTED: u32 = 0x10;
+/// `D3DKMT_CREATEALLOCATIONFLAGS::SwapChainBackBuffer`: a windowed DXGI BLT swapchain backbuffer.
+const SWAP_CHAIN_BACK_BUFFER: u32 = 0x400;
 /// Those, and: not secured, for a window, and how the processor sees it.
 const KNOWN_FLAGS: u32 =
     NEW_RESOURCE | 0x4 | 0x100 | 0x200 | 0x400 | 0x4000 | SHARED | SHARED_BY_HANDLE | RESTRICTED;
@@ -120,10 +122,25 @@ impl Session {
             })?);
         }
         let new = ask.flags & NEW_RESOURCE != 0;
+        let shared = ask.flags & SHARED != 0;
+        let resource = u32_at(m, HEADER_SIZE + 4)?;
+        // A new resource has no number yet, and only a resource can be shared.
+        if (new && resource != 0) || (shared && !new) {
+            return Err(INVALID);
+        }
+        let is_screen = entries.iter().any(|entry| entry.flags & PRIMARY != 0);
+        let is_swap_chain = !shared
+            && !is_screen
+            && resource == 0
+            && ask.flags & SWAP_CHAIN_BACK_BUFFER != 0
+            && entries.len() == 1;
         let (runtime_data, resource_data) = ask.resource_data()?;
         // Before anything is counted or looked at, as this is what the driver gets.
-        let model =
-            if new && ask.flags & SHARED == 0 { self.model_for(&entries, runtime_data) } else { None };
+        let model = if (new || is_swap_chain) && !shared {
+            self.model_for(&entries, runtime_data, is_screen || is_swap_chain)
+        } else {
+            None
+        };
         let of_runtime = model.as_ref().map_or(runtime_data.len(), |model| model.data.len());
         // What describes a new resource is there once. Otherwise each allocation has it for itself.
         let of_all = of_runtime + resource_data.len();
@@ -132,12 +149,6 @@ impl Session {
             .enumerate()
             .map(|(index, entry)| entry.private.len() + if index == 0 || !new { of_all } else { 0 });
         let taken = self.room_for(&sizes, descriptions)?;
-        let resource = u32_at(m, HEADER_SIZE + 4)?;
-        let shared = ask.flags & SHARED != 0;
-        // A new resource has no number yet, and only a resource can be shared.
-        if (new && resource != 0) || (shared && !new) {
-            return Err(INVALID);
-        }
         let of_device = |memory: &&Arc<Memory>| memory.device.handle == device.handle;
         let parent = match resource {
             0 => None,
@@ -156,7 +167,6 @@ impl Session {
             return Err(Status::NO_MEMORY.into());
         }
 
-        let is_screen = entries.iter().any(|entry| entry.flags & PRIMARY != 0);
         let kind = match (is_screen, new, resource) {
             (true, ..) => "a screen's surface",
             (_, true, _) if shared => "a shared resource",
@@ -186,7 +196,20 @@ impl Session {
             })
         };
         let flags = ask.flags & !(RESTRICTED | ACROSS_CARDS | NEEDS_NO_ZEROES);
-        let to_be_shown = if is_screen { flags_to_be_shown(flags) } else { flags };
+        // Make single Direct3D 2D surfaces shareable when possible so the copier can read BLT window presents.
+        let is_window_surface = !shared
+            && !is_screen
+            && resource == 0
+            && entries.len() == 1
+            && (is_swap_chain
+                || (new
+                    && !runtime_data.is_empty()
+                    && described(self.card.vendor, entries[0].private).is_some()));
+        let to_be_shown = if is_screen || is_window_surface {
+            flags_to_be_shown(flags | if is_swap_chain { NEW_RESOURCE } else { 0 })
+        } else {
+            flags
+        };
         let with_model = model.as_ref().map(|model| make(to_be_shown, &model.data));
         if let Some(Err(status)) = &with_model {
             self.say(format_args!("a screen's surface isn't made with that: {:#x}", status.0));
@@ -199,11 +222,20 @@ impl Session {
             let how = made.as_ref().map_or_else(|status| format!("{:#x}", status.0), |_| "made".into());
             self.say(format_args!("a screen's surface with flags {to_be_shown:#x}: {how}"));
         }
+        if is_window_surface && let Err(status) = &made {
+            self.say(format_args!(
+                "a window surface wasn't made shareable (flags {flags:#x} -> {to_be_shown:#x}): {:#x}",
+                status.0
+            ));
+        }
         let (made, passed) = match made {
             // It can be drawn on at least, if not shown.
             Err(_) if to_be_shown != flags => (make(flags, runtime_data)?, flags),
             made => (made?, to_be_shown),
         };
+        let promoted = !new && resource == 0 && passed & NEW_RESOURCE != 0 && made.resource != 0;
+        let host_resource = made.resource;
+        let guest_resource = if promoted { 0 } else { made.resource };
         let flags_of = |entry: &AllocationEntry<'_>| Flags {
             asked: [ask.flags, entry.flags],
             passed: [passed, flags_for_the_host(entry.flags)],
@@ -213,7 +245,8 @@ impl Session {
         let (pieces, sizes): (Vec<Piece>, Vec<Option<u64>>) =
             of_each.map(|(&(handle, _), &size)| self.piece(&device, handle, size, !is_for_copier)).unzip();
         // From here on each piece of memory gives itself back if something fails.
-        let mut memories = memories(&device, if new { made.resource } else { 0 }, parent, pieces, taken);
+        let mut memories =
+            memories(&device, if new || promoted { made.resource } else { 0 }, parent, pieces, taken);
         self.all_known("made", &sizes, made.each.iter().map(|(_, private)| private.len()), None)?;
         self.check_places(objects, memories.iter().flat_map(|memory| &memory.each))?;
         self.take_the_rest(&mut memories, &stated, &sizes)?;
@@ -227,7 +260,7 @@ impl Session {
         }
 
         CreateAllocationAnswer::begin(entries.len(), &mut out.bytes);
-        CreateAllocationAnswer::set_resource(made.resource, &mut out.bytes);
+        CreateAllocationAnswer::set_resource(guest_resource, &mut out.bytes);
         if by_number {
             CreateAllocationAnswer::set_global_share(asked.number, &mut out.bytes);
         }
@@ -259,11 +292,11 @@ impl Session {
                 primary: primary != 0,
                 rows,
                 is_shareable: passed & SHARED != 0,
-                backing: Backing::Host { resource: made.resource, allocation: handle },
+                backing: Backing::Host { resource: host_resource, allocation: handle },
             };
             let allocation = Allocation {
                 device: device.handle,
-                resource: made.resource,
+                resource: guest_resource,
                 surface,
                 reach,
                 memory: Backed::Host { memory, place },
