@@ -28,6 +28,7 @@ mod throwaway;
 mod tpm_jail;
 mod ubuntu;
 
+pub use agent_controller::{AGENT_V2_CHARDEV, AGENT_V2_PORT_NAME, AGENT_V2_SOCKET};
 pub use amd::{AmdBoot, RENDER_SERVER};
 pub use android::{AndroidBoot, AndroidCard, LOGCAT_FILE};
 pub use arguments::XHCI_PORTS;

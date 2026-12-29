@@ -38,6 +38,8 @@ members = [
 # `-p guesthouse-kosm-panel`.
 default-members = [
     "shared/account",
+    "shared/agent-broker",
+    "shared/agent-proto",
     "shared/answers",
     "linux/app-core",
     "linux/backend",
@@ -148,6 +150,8 @@ guesthouse-remote-view-core = { path = "shared/remote-view" }
 guesthouse-report-core = { path = "shared/report" }
 guesthouse-basics = { path = "shared/basics" }
 guesthouse-account-core = { path = "shared/account" }
+guesthouse-agent-broker = { path = "shared/agent-broker" }
+guesthouse-agent-proto = { path = "shared/agent-proto" }
 guesthouse-clipboard-core = { path = "shared/clipboard" }
 guesthouse-answers-core = { path = "shared/answers" }
 guesthouse-carry-core = { path = "shared/carry" }

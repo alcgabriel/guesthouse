@@ -5,6 +5,7 @@
 //! stays out, and so does every other VM. What the network may do follows the machine's mode: NAT
 //! is the internet for the guest, so only binds are held to the forwarded ports.
 
+use super::agent_controller::AGENT_V2_SOCKET;
 use super::arguments::{MONITOR_SOCKETS, words};
 use super::clipboard_port::CLIPBOARD_SOCKET;
 use super::forwarding_jail::DEVICES as CARD_NODES;
@@ -503,6 +504,9 @@ impl VmPlan {
         }
         if self.has_clipboard_port() {
             files.push(listening(CLIPBOARD_SOCKET));
+        }
+        if matches!(self.boot, Boot::Gpu) {
+            files.push(listening(AGENT_V2_SOCKET));
         }
         files.extend(plugin_sockets.iter().map(|file| (file.as_str(), true)));
         let at_descriptors = files.into_iter().zip(FIRST_UNIX_FD..);

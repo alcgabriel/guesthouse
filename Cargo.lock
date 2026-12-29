@@ -2282,6 +2282,23 @@ name = "guesthouse-account-core"
 version = "0.26.0"
 
 [[package]]
+name = "guesthouse-agent-broker"
+version = "0.26.0"
+dependencies = [
+ "guesthouse-agent-proto",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "guesthouse-agent-proto"
+version = "0.26.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "guesthouse-answers-core"
 version = "0.26.0"
 
@@ -2316,6 +2333,7 @@ name = "guesthouse-app-core"
 version = "0.26.0"
 dependencies = [
  "guesthouse-account-core",
+ "guesthouse-agent-broker",
  "guesthouse-answers-core",
  "guesthouse-backend-intel",
  "guesthouse-backend-nvidia",
