@@ -364,6 +364,12 @@ fn copy_of(context: &Context, source: &Machine, name: &str, throwaway: bool) -> 
         extra_disks,
         start_with_pc: false,
         throwaway: source.throwaway || throwaway,
+        // `allow_mcp` stays as it is, so a program that made a throwaway copy can use it. What reaches
+        // further, into the guest's commands and this PC's folders, was allowed for the original alone.
+        allow_mcp_exec: false,
+        allow_mcp_admin: false,
+        mcp_folders: Vec::new(),
+        mcp_cp_max_mib: None,
         ..source.clone()
     }
 }

@@ -528,7 +528,7 @@ fn exec_sigint_during_ssh_check_and_upload_cancels_with_exit_130() {
     }
 }
 
-pub(super) fn spawn_one_shot_v2_broker(socket_path: &std::path::Path) -> thread::JoinHandle<()> {
+fn spawn_one_shot_v2_broker(socket_path: &std::path::Path) -> thread::JoinHandle<()> {
     use guesthouse_guest_exec::v2::{CLIENT_STREAM_ID, OpenRequestV2, V2FrameDecoder};
     use guesthouse_guest_exec::{FrameType, encode_frame};
     use std::io::Write;

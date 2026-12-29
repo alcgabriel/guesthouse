@@ -37,6 +37,7 @@ fn quick_cp() -> CpOptions {
             write: Duration::from_secs(5),
         },
         wait: None,
+        each_try: None,
         put_cancel_wait: None,
     }
 }

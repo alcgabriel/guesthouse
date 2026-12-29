@@ -2,6 +2,8 @@
 
 use super::connect::ConnectError;
 use super::copy::{run_cp_get, run_cp_put};
+use super::copy_fs::{AnchoredDir, OpenedLocalSource};
+use super::copy_mcp::{CopyLimits, LimitedCopy, run_cp_get_anchored, run_cp_put_opened};
 use super::mock::{MockBroker, stream_pair};
 use super::mock_guest::MockGuest;
 use super::promise::{NO_DESKTOP, OLD_GUEST};
@@ -18,7 +20,7 @@ use guesthouse_guest_exec::v2::{
 use guesthouse_guest_exec::{ExecError, ExecOpen, ExecResultPayload, FrameType};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::fs;
+use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
@@ -466,11 +468,17 @@ fn a_slow_connection_of_a_copy_ends_with_the_wait_and_writes_nothing() {
     fs::create_dir(&folder).unwrap();
     let target = folder.join("file.txt");
     fs::write(&target, b"old").unwrap();
+    let dir = AnchoredDir::open(&folder).unwrap();
+    let limits = CopyLimits { max_bytes: 1024, timeout: Duration::from_millis(500) };
 
-    // 1. Slow connector ignoring cancel on cp_out with wait=10ms: must not overwrite target.
+    // 1. Slow connector ignoring cancel on cp_out with wait=10ms, timeout=500ms: must not overwrite target.
     let options = CpOptions { wait: Some(Duration::from_millis(10)), ..quick_cp() };
     let late = LateV2::new(options.cancel.clone(), true, Duration::from_millis(2500), Duration::ZERO);
-    let copied = run_cp_get(&late, "/f", target.to_str().unwrap(), &options);
+    let LimitedCopy::Ended(copied) =
+        run_cp_get_anchored(&late, "/f", dir.clone(), "file.txt", limits, &options)
+    else {
+        panic!("unexpected too large");
+    };
     assert_eq!(copied.error, Some(ExecError::AgentUnreachable), "{copied:?}");
     let message = copied.message.as_deref().unwrap();
     assert!(message.contains("while it was waited for"), "{message}");
@@ -478,12 +486,14 @@ fn a_slow_connection_of_a_copy_ends_with_the_wait_and_writes_nothing() {
     assert_eq!(late.join(), 0, "no OPEN sent once the wait clock fired");
     assert_eq!(fs::read(&target).unwrap(), b"old", "target file must stay untouched");
 
-    // 2. Slow cancelling connector on cp_in with wait=10ms (v1): ends at wait + LAST_TRY.
+    // 2. Slow cancelling connector on cp_in with wait=10ms, timeout=500ms (v1): ends at wait + LAST_TRY.
     let (host, guest_end) = stream_pair();
     let guest = MockGuest::start(&guest_end, 4);
     let broker = MockBroker::start(&host);
     broker.wait_for_guest();
     let src_path = scratch.write("in.txt", "abc");
+    let source =
+        OpenedLocalSource { file: File::open(&src_path).unwrap(), size: 3, basename: "in.txt".into() };
     let options = CpOptions { wait: Some(Duration::from_millis(10)), ..quick_cp() };
     let late_v1 = LateV1 {
         broker,
@@ -492,7 +502,9 @@ fn a_slow_connection_of_a_copy_ends_with_the_wait_and_writes_nothing() {
         delay: Duration::from_secs(6),
     };
     let begun = Instant::now();
-    let copied = run_cp_put(&late_v1, src_path.to_str().unwrap(), "/up", &options);
+    let LimitedCopy::Ended(copied) = run_cp_put_opened(&late_v1, source, "/up", limits, &options) else {
+        panic!("unexpected too large");
+    };
     let took = begun.elapsed();
     assert_eq!(copied.error, Some(ExecError::AgentUnreachable), "{copied:?}");
     let message = copied.message.as_deref().unwrap();
@@ -501,7 +513,7 @@ fn a_slow_connection_of_a_copy_ends_with_the_wait_and_writes_nothing() {
     assert!(took < Duration::from_secs(5), "{took:?}");
     assert_eq!(guest.read_file("/up"), None, "nothing written to guest");
 
-    // 3. The same on cp_out: slow connector is also bounded by the wait clock.
+    // 3. CLI cp_get with --wait (no each_try): slow connector is also bounded by the wait clock.
     let options = CpOptions { wait: Some(Duration::from_millis(10)), ..quick_cp() };
     let late = LateV2::new(options.cancel.clone(), false, Duration::from_secs(6), Duration::ZERO);
     let begun = Instant::now();
@@ -526,10 +538,53 @@ fn a_slow_connection_of_a_copy_ends_with_the_wait_and_writes_nothing() {
     options.timing.hello = Duration::from_secs(10);
     let silent = SilentV1(RefCell::default());
     let begun = Instant::now();
-    let copied = run_cp_get(&silent, "/f", target.to_str().unwrap(), &options);
+    let LimitedCopy::Ended(copied) = run_cp_get_anchored(&silent, "/f", dir, "file.txt", limits, &options)
+    else {
+        panic!("unexpected too large");
+    };
     let took = begun.elapsed();
     assert_eq!(copied.error, Some(ExecError::AgentUnreachable), "{copied:?}");
     assert!(copied.message.as_deref().unwrap().contains("Nothing was started"), "{copied:?}");
     assert!(took < Duration::from_secs(5), "{took:?}");
     assert_eq!(fs::read(&target).unwrap(), b"old");
+}
+
+#[test]
+fn a_copy_begun_in_time_gets_its_whole_timeout() {
+    let scratch = Scratch::new();
+    let folder = scratch.path("out");
+    fs::create_dir(&folder).unwrap();
+    let target = folder.join("file.txt");
+    fs::write(&target, b"old").unwrap();
+    let dir = AnchoredDir::open(&folder).unwrap();
+    // Connection finishes at 900ms (within wait + LAST_TRY, but longer than timeout 700ms).
+    // Transfer then takes 250ms (< 700ms): must succeed because timeout starts once connected.
+    let limits = CopyLimits { max_bytes: 1024, timeout: Duration::from_millis(700) };
+    let options = CpOptions { wait: Some(Duration::from_millis(10)), ..quick_cp() };
+    let late =
+        LateV2::new(options.cancel.clone(), false, Duration::from_millis(900), Duration::from_millis(250));
+    let LimitedCopy::Ended(copied) =
+        run_cp_get_anchored(&late, "/f", dir.clone(), "file.txt", limits, &options)
+    else {
+        panic!("unexpected too large");
+    };
+    assert_eq!((copied.error, copied.bytes), (None, 3), "{copied:?}");
+    assert_eq!(late.join(), 1);
+    assert_eq!(fs::read(&target).unwrap(), b"new");
+
+    // Once begun in time, exceeding --timeout still aborts without overwriting the target.
+    fs::write(&target, b"keep").unwrap();
+    let limits = CopyLimits { max_bytes: 1024, timeout: Duration::from_millis(300) };
+    let options = CpOptions { wait: Some(Duration::from_millis(10)), ..quick_cp() };
+    let late =
+        LateV2::new(options.cancel.clone(), false, Duration::from_millis(50), Duration::from_millis(900));
+    let LimitedCopy::Ended(copied) = run_cp_get_anchored(&late, "/f", dir, "file.txt", limits, &options)
+    else {
+        panic!("unexpected too large");
+    };
+    assert_eq!(copied.error, Some(ExecError::Timeout), "{copied:?}");
+    let message = copied.message.as_deref().unwrap();
+    assert!(!message.contains("Nothing was started"), "{message}");
+    assert_eq!(late.join(), 1);
+    assert_eq!(fs::read(&target).unwrap(), b"keep");
 }

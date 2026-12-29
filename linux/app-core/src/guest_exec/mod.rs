@@ -25,6 +25,8 @@ mod copy_io;
 #[cfg(test)]
 mod copy_io_tests;
 pub(crate) mod copy_mcp;
+#[cfg(test)]
+mod copy_mcp_tests;
 mod copy_stage;
 #[cfg(test)]
 mod copy_stage_tests;
@@ -67,6 +69,7 @@ pub use agent_sock::AgentSockConnector;
 pub use client::{ExecOptions, Output, Timing, run_exec};
 pub use connect::{ConnectError, GuestConnector, GuestPathStyle, GuestStream, WireMode};
 pub use copy::{CpOptions, run_cp_get, run_cp_put};
+pub(crate) use copy_fs::{AnchoredDir, OpenedLocalSource, RESOLVE_CONFINED, walk};
 pub use live::LiveWriter;
 pub use ssh::{SshExecConnector, SshStream};
 pub use tcp::{TcpExecConnector, TcpGuestStream};

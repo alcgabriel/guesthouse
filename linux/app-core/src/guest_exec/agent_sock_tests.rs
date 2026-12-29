@@ -402,6 +402,7 @@ fn live_agent_mock_interop() {
             write: Duration::from_secs(5),
         },
         wait: None,
+        each_try: None,
         put_cancel_wait: Some(Duration::from_secs(3)),
     };
 
@@ -660,6 +661,7 @@ fn live_real_broker_interop() {
             write: Duration::from_secs(10),
         },
         wait: None,
+        each_try: None,
         put_cancel_wait: Some(Duration::from_secs(8)),
     };
     let exec_opts = |cancel: Arc<AtomicBool>| super::ExecOptions {

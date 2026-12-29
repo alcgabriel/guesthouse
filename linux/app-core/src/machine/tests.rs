@@ -662,3 +662,57 @@ fn vmm_backend_defaults_to_qemu_and_is_omitted_until_changed() {
     let radeon = load_text(FROM_RELEASE_0_6_1, "radeon-vmm").unwrap();
     assert_eq!(radeon.vmm_backend, VmmBackend::Qemu);
 }
+
+/// A machine that lets `ruxn-mcp` do everything it can.
+fn open_to_mcp() -> Machine {
+    let folder = |name: &str, mode, hidden| McpFolder {
+        name: name.into(),
+        path: format!("/srv/{name}"),
+        mode,
+        hidden,
+    };
+    Machine {
+        allow_mcp: true,
+        allow_mcp_exec: true,
+        allow_mcp_admin: true,
+        mcp_folders: vec![
+            folder("in", McpFolderMode::Read, false),
+            folder("both", McpFolderMode::ReadWrite, false),
+        ],
+        mcp_cp_max_mib: Some(128),
+        ..sample()
+    }
+}
+
+#[test]
+fn what_mcp_may_do_is_off_and_stays_out_of_the_file_until_it_is_allowed() {
+    let text = serde_json::to_string(&sample()).unwrap();
+    assert!(!text.contains("mcp"), "an older build reads it as before: {text}");
+    let read: Machine = serde_json::from_str(&text).unwrap();
+    assert!(!read.allow_mcp && !read.allow_mcp_exec && !read.allow_mcp_admin);
+    assert!(read.mcp_folders.is_empty() && read.mcp_cp_max_mib.is_none());
+
+    let text = serde_json::to_string(&open_to_mcp()).unwrap();
+    assert!(text.contains(r#"{"name":"both","path":"/srv/both","mode":"read_write"}"#), "{text}");
+    let read: Machine = serde_json::from_str(&text).unwrap();
+    assert_eq!(Machine { id: "sample".into(), ..read }, open_to_mcp());
+
+    // Folders saved before `hidden` load with it off; when turned on it round-trips.
+    let mut with_hidden = open_to_mcp();
+    with_hidden.mcp_folders[1].hidden = true;
+    let text = serde_json::to_string(&with_hidden).unwrap();
+    assert!(
+        text.contains(r#"{"name":"both","path":"/srv/both","mode":"read_write","hidden":true}"#),
+        "{text}"
+    );
+    let read: Machine = serde_json::from_str(&text).unwrap();
+    assert_eq!((read.mcp_folders[0].hidden, read.mcp_folders[1].hidden), (false, true));
+}
+
+#[test]
+fn the_size_of_an_mcp_copy_has_a_default_and_never_leaves_its_range() {
+    let mib = |set| Machine { mcp_cp_max_mib: set, ..sample() }.effective_mcp_cp_max_bytes() / (1024 * 1024);
+    assert_eq!(mib(None), u64::from(DEFAULT_MCP_CP_MAX_MIB));
+    assert_eq!((mib(Some(0)), mib(Some(1)), mib(Some(200))), (1, 1, 200));
+    assert_eq!(mib(Some(u32::MAX)), u64::from(MAX_MCP_CP_MAX_MIB));
+}

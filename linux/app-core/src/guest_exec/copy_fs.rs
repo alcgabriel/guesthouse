@@ -57,12 +57,10 @@ pub(crate) trait CpSink: Send {
     /// after `sync_all()`, and claims `gate` immediately before `renameat`.
     fn commit(&mut self, is_cancelled: &dyn Fn() -> bool, gate: &CommitGate) -> Result<(), CommitError>;
     /// Optional shared cleanup handle so cancellation can unlink a staged temp file synchronously.
-    #[cfg(test)]
     fn staged_cleanup(&self) -> Option<StagedFileCleanup> {
         None
     }
     /// Associates the transfer's [`CommitGate`] with the sink before any staging file is created.
-    #[cfg(test)]
     fn set_gate(&mut self, _gate: CommitGate) {}
 }
 
@@ -75,6 +73,11 @@ pub(crate) struct AnchoredDir {
 impl AnchoredDir {
     pub(crate) fn fd(&self) -> &Arc<OwnedFd> {
         &self.fd
+    }
+
+    /// Takes a directory handle that was opened beneath another anchored one.
+    pub(crate) fn from_fd(fd: OwnedFd) -> Self {
+        Self { fd: Arc::new(fd) }
     }
 
     /// Anchors a user-supplied parent/ancestor directory with `O_PATH | O_DIRECTORY | O_CLOEXEC`.
@@ -104,7 +107,6 @@ impl AnchoredDir {
 
     /// Anchors `folder` by resolving its parent with [`open_parent`](Self::open_parent) and
     /// opening its final component with [`open_child_dir_nofollow`](Self::open_child_dir_nofollow).
-    #[cfg(test)]
     pub(crate) fn open(folder: &Path) -> io::Result<Self> {
         let raw = folder
             .to_str()

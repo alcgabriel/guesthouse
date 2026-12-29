@@ -9,6 +9,7 @@
 use crate::context::Context;
 use crate::machine::Machine;
 use crate::process_stat::Seen;
+use crate::processes::still_running;
 use std::sync::OnceLock;
 
 pub(crate) struct OneRun {
@@ -26,6 +27,12 @@ impl OneRun {
     /// Whether `vm`, which was just found to run the machine, is the one that did at the first look.
     pub(crate) fn is_still(&self, vm: Option<Seen>) -> bool {
         self.is_the_machine() && vm.is_some_and(|vm| *self.vm.get_or_init(|| vm) == vm)
+    }
+
+    /// The same with no look for who runs the machine now, so it takes no time: whether the VM of the first look
+    /// is still going.
+    pub(crate) fn goes_on(&self) -> bool {
+        self.is_the_machine() && self.vm.get().is_some_and(|vm| still_running(&self.context, *vm))
     }
 
     fn is_the_machine(&self) -> bool {

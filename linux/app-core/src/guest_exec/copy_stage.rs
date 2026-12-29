@@ -773,12 +773,10 @@ impl CpSink for AnchoredFileSink {
         )
     }
 
-    #[cfg(test)]
     fn staged_cleanup(&self) -> Option<StagedFileCleanup> {
         Some(self.cleanup.clone())
     }
 
-    #[cfg(test)]
     fn set_gate(&mut self, gate: CommitGate) {
         self.gate = Some(gate);
     }

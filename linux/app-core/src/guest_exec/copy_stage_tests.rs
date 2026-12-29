@@ -39,6 +39,7 @@ fn fast_cp() -> CpOptions {
             write: Duration::from_millis(300),
         },
         wait: None,
+        each_try: None,
         put_cancel_wait: None,
     }
 }

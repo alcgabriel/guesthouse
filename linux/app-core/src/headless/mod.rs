@@ -16,12 +16,18 @@ mod host_ram;
 mod idle;
 mod json_out;
 mod make;
+mod mcp_agent;
+mod mcp_down;
+mod mcp_files;
+mod mcp_folder;
 mod mcp_forwarded;
 pub(crate) mod mcp_frames;
 mod mcp_guest;
 mod mcp_pair;
 mod mcp_pointer;
+mod mcp_run;
 mod mcp_screen;
+mod mcp_tries;
 mod open;
 mod pause;
 mod pci;
@@ -49,7 +55,7 @@ use crate::network_settings::network_in_use;
 use crate::setup::checks::machine_gpu_warning;
 use crate::slots;
 use crate::tasks::{State, Status, launch_if, status, still_working};
-use args::{Command, parse};
+use args::{Command, Parsed, parse};
 use json_out::{Output, non_empty};
 use pick::find;
 use serde_json::{Value, json};
@@ -137,6 +143,13 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
                              program's path or name. The entries go when the machine is removed
   allow-mcp                  (via set MACHINE allow-mcp on|off)
   mcp-screen MACHINE         local stdio screenshot & input handler for ruxn-mcp
+  mcp-agent MACHINE          runs one command or copies one file for ruxn-mcp, as far as the
+                             machine's settings allow: a line of JSON on its input asks, and a line
+                             of JSON answers. Closing its input cancels what still runs
+  mcp-folder MACHINE list|add NAME PATH read|write|read-write [--hidden]|remove NAME [--json]
+                             the folders of this PC that ruxn-mcp may copy files from (read) or to
+                             (write) for a machine. It is told their names, never their paths.
+                             Hidden names (starting with .) are refused unless --hidden is given
   mcp-pair MACHINE [SECONDS] open pairing for a machine whose remote view is on, for ruxn-mcp: a
                              line of JSON for each change, and accept, decline or close on its
                              input. It stays until the pairing is over
@@ -191,8 +204,13 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
   set MACHINE SETTING VALUE  cores, ram, vram, screen, refresh, network, passt, bridge, only-through,
                              dns, sound, microphone, share, window-speed, dlss, start-unjailed, remote-desktop, ssh,
                              app-windows, remote-view, auto-snapshot, share-read-only, iso,
-                             throwaway, vendor-id, allow-mcp, virtio-net, virtio-disk, backend,
+                             throwaway, vendor-id, allow-mcp, allow-mcp-exec, allow-mcp-admin,
+                             mcp-cp-max-mib, virtio-net, virtio-disk, backend,
                              on-close, pause-on-sleep, idle-action, idle-minutes, system-drive
+                             allow-mcp-exec lets ruxn-mcp run commands in the guest and
+                             allow-mcp-admin lets them ask for administrator rights, both only with
+                             allow-mcp on. mcp-cp-max-mib is the largest file it may copy, from 1 to
+                             512 MiB, or default for 64
                              ram takes a size in GiB or auto for installed Windows guests.
                              only-through is an interface's name, such as wg0, or off. dns is an
                              IPv4 address, or auto. iso is an ISO path, or none. vendor-id takes
@@ -271,7 +289,7 @@ pub fn run_cli(arguments: &[String]) -> u8 {
 /// Same as [`run_cli`], directing stdout writes into `out` so tests can inspect exact stdout
 /// bytes while exercising the real process context and bounded stderr paths.
 pub fn run_cli_with_out(arguments: &[String], out: &mut dyn Write) -> u8 {
-    if matches!(arguments.first().map(String::as_str), Some("exec" | "cp")) {
+    if matches!(arguments.first().map(String::as_str), Some("exec" | "cp" | "mcp-agent")) {
         let _ = guesthouse_relay::signal::watch_for_end();
     }
     let context = match Context::from_process() {
@@ -290,6 +308,9 @@ pub fn run_cli_with_out(arguments: &[String], out: &mut dyn Write) -> u8 {
             }
             if cp::is_cp(arguments) {
                 return cp::report_context_error(arguments, error.to_string(), out);
+            }
+            if matches!(parse(arguments), Ok(Parsed { command: Command::McpAgent(_), .. })) {
+                return mcp_agent::report_context_error(out);
             }
             eprintln!("{error}");
             return 1;
@@ -340,7 +361,7 @@ pub fn run_with_exit(
     run_io(context, arguments, out, &mut err)
 }
 
-/// Runs `arguments` with explicit stdout and stderr sinks (used by [`run_with_exit`] and tests). The two
+/// Runs `arguments` with explicit stdout and stderr sinks (used by [`run_with_exit`] and tests). The four
 /// that are handled first write what they answer themselves, failures included.
 pub(super) fn run_io(
     context: &Context,
@@ -354,6 +375,13 @@ pub(super) fn run_io(
         Command::Exec(request) => exec::run(context, &request, out),
         // `cp` bypasses `Plain`: `--json` writes raw JSON and text mode sanitizes its own output.
         Command::Cp(request) => cp::run(context, &request, out),
+        // `mcp-agent` bypasses `Plain`: its answer is one raw line of JSON.
+        Command::McpAgent(name) => mcp_agent::run(context, name, out).map(|()| 0),
+        Command::McpFolder { name, change } => {
+            let machine = find(context, name)?;
+            mcp_folder::run(context, machine, &change, parsed.json, &mut plain::Plain(out))?;
+            Ok(0)
+        }
         command => {
             let mut output = Output::new(parsed.json, out, err);
             let leased = command.leased();
@@ -379,7 +407,9 @@ pub(super) fn run_io(
 
 fn dispatch(context: &Context, command: Command<'_>, out: &mut Output<'_>) -> Result<()> {
     match command {
-        Command::Exec(_) | Command::Cp(_) => unreachable!("handled in run_io"),
+        Command::Exec(_) | Command::Cp(_) | Command::McpAgent(_) | Command::McpFolder { .. } => {
+            unreachable!("handled in run_io")
+        }
         Command::Help => writeln!(out.plain(), "{USAGE}")?,
         Command::Plugins(change) => plugins::run(context, &change, out)?,
         Command::List => list(context, out)?,
@@ -510,6 +540,10 @@ fn list(context: &Context, out: &mut Output<'_>) -> Result<()> {
                     "running": st.state == State::Running,
                     "paused": st.state == State::Paused,
                     "allow_mcp": machine.allow_mcp,
+                    "allow_mcp_exec": machine.allow_mcp_exec,
+                    "allow_mcp_admin": machine.allow_mcp_admin,
+                    "mcp_cp_max_mib": machine.effective_mcp_cp_max_mib(),
+                    "mcp_folders": mcp_folder::without_paths(machine),
                     "remote_view": remote,
                 })
             })

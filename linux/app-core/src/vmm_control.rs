@@ -31,7 +31,7 @@ pub(crate) mod stand_in;
 mod tests;
 
 pub(crate) use qmp::{
-    InputSessions, ask_qmp, ask_qmp_handing, ask_qmp_with_listener, existing_sibling_vmm_socket,
+    InputSessions, ask_qmp, ask_qmp_handing, ask_qmp_of, ask_qmp_with_listener, existing_sibling_vmm_socket,
     is_vmm_socket, read_native_forwards,
 };
 
@@ -219,14 +219,14 @@ impl VmmControlClient {
     }
 }
 
-#[cfg(test)]
 impl VmmControlClient {
-    /// As if this process had answered it before.
+    /// Speaks to this process alone, as if it had answered before.
     pub(crate) fn answered_before_by(self, pid: u32) -> Self {
         Self { peer: OnceLock::from(pid), ..self }
     }
 
     /// As if the VMM had to run as this user.
+    #[cfg(test)]
     pub(crate) fn of_user(self, uid: Uid) -> Self {
         Self { uid, ..self }
     }

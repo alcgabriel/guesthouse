@@ -28,6 +28,10 @@ guesthouse-vm share [--json]
 guesthouse-vm host-ram [desktop|server] [--json]
 guesthouse-vm exec NAME [--timeout DUR] [--cwd DIR] [--env K|K=V] [--admin|--desktop] [--wait [DUR]] [--json] -- CMD [ARGS...]
 guesthouse-vm cp SRC DST [--wait [DUR]] [--json]
+guesthouse-vm mcp-agent NAME
+guesthouse-vm mcp-folder NAME list [--json]
+guesthouse-vm mcp-folder NAME add FOLDER PATH read|write|read-write [--hidden] [--json]
+guesthouse-vm mcp-folder NAME remove FOLDER [--json]
 
 guesthouse-vm new NAME --iso PATH [--kind windows|ubuntu|plain] [--disk GIB] [--disk-folder PATH]
                        [--cores N] [--ram GIB] [--user NAME] [--amd-card PCI]
@@ -251,9 +255,13 @@ A program that has to find its copy even if it is ended while the copy is made c
 | `ssh` | on or off | Windows |
 | `vendor-id` | `retry`: a machine kept on Microsoft's vendor ID after starts without its GPU has its card maker's tried again at the next start. Some games will not start on Microsoft's. It counts from the next start. | Windows |
 | `system-drive` | a whole drive of this PC to start from in place of the disk image, by its name under `/dev/disk/by-id` or any path to it, or `none` for the image. Only while it's off. See [Starting from a drive of this PC](#starting-from-a-drive-of-this-pc) | Windows on an NVIDIA card |
+| `allow-mcp` | on or off: whether `ruxn-mcp` may see and control the machine's screen. Nothing below counts without it | all |
+| `allow-mcp-exec` | on or off: whether `ruxn-mcp` may run commands in the guest. See [Commands and files for ruxn-mcp](#commands-and-files-for-ruxn-mcp) | all |
+| `allow-mcp-admin` | on or off: whether those commands may ask for administrator rights, with `allow-mcp-exec` on | all |
+| `mcp-cp-max-mib` | the largest file `ruxn-mcp` may copy, from 1 to 512 MiB, or `default` for 64 | all |
 | `backing-files` | the files a disk built by hand on another file is built on, nearest first, with a colon between them, or `none`. See [A disk built on another file](#a-disk-built-on-another-file) | all |
 
-These are the settings pages' own checks, and a running machine refuses what the page greys out, which is all of them except `screen` and `refresh` on Windows, `window-speed`, `dlss`, `remote-desktop`, `ssh`, `app-windows`, `remote-view`, `stream-clocks` and `vendor-id`. `app-windows` can be changed at any time, and a running machine has it from its next start. The first two take effect at once if Windows is up on the display driver, as they do in the app, and `window-speed` and `dlss` at the next start. `remote-desktop` and `ssh` reach Windows at once if it's running, and `set` waits for that and says how it went. Otherwise they reach it at the next start, or at the install of a machine that hasn't been installed yet. Everything else in a machine's settings is still the app's, such as HDR, core pinning, Use the entire CPU, the clipboard, USB devices and snapshots.
+These are the settings pages' own checks, and a running machine refuses what the page greys out, which is all of them except `screen` and `refresh` on Windows, `window-speed`, `dlss`, `remote-desktop`, `ssh`, `app-windows`, `remote-view`, `stream-clocks`, `vendor-id` and the ones for `ruxn-mcp`, which count from its next request. `app-windows` can be changed at any time, and a running machine has it from its next start. The first two take effect at once if Windows is up on the display driver, as they do in the app, and `window-speed` and `dlss` at the next start. `remote-desktop` and `ssh` reach Windows at once if it's running, and `set` waits for that and says how it went. Otherwise they reach it at the next start, or at the install of a machine that hasn't been installed yet. Everything else in a machine's settings is still the app's, such as HDR, core pinning, Use the entire CPU, the clipboard, USB devices and snapshots.
 
 `auto-snapshot` can be changed at any time, and it counts from the next start. A machine that was never told is off, and `show` says which. A throwaway takes none, whatever it says, and `show` says so.
 
@@ -442,6 +450,40 @@ A command in a Linux guest has the user's rights, but none of what a program of 
 - On Windows every command runs in the desktop session, so there it changes nothing.
 - The guest needs up-to-date Guesthouse Tools. An older one is never asked to run the command without the desktop: the error is `start_failed`, and the message says what to update.
 
+## Commands and files for ruxn-mcp
+
+`ruxn-mcp` can run commands in a guest, and copy single files between the guest and folders of this PC that you name. Both are off for every machine until you turn them on, and both need `allow-mcp`:
+
+```
+guesthouse-vm set NAME allow-mcp on
+guesthouse-vm set NAME allow-mcp-exec on
+guesthouse-vm mcp-folder NAME add project ~/project read
+```
+
+`mcp-folder` keeps the folders. Each has a name of up to 64 letters, digits, `_` and `-`, which is all that `ruxn-mcp` is told: `list --json` gives names, modes and whether hidden names are allowed, and only `mcp-folder` and `show` give paths. `read` lets files in the folder be copied into the guest, `write` lets files of the guest be copied into the folder, and `read-write` is both. The folder has to be there, and can't be a symbolic link, your home folder, a hidden folder in it, or one that holds a machine's files or is inside of Guesthouse's own. Copying needs no `allow-mcp-exec`, and a folder is of no use to a command.
+
+Any part of `host_path` that starts with `.` (such as `.env` or `.git/config`) is refused with `permission_denied` unless `--hidden` was given when the folder was added. Hidden files often hold secrets or tool configuration, and writing into `.git/` can make your next `git` command run a program on this PC. Even without `--hidden`, giving `write` or `read-write` access on a git checkout is a risk because tracked files, build scripts or tool configuration in the checkout can affect commands you run on this PC; prefer `read` on a checkout or a separate output folder for `write`. `mcp-folder list`, `list --json` and `show` report when `--hidden` is set.
+
+`mcp-agent NAME` is what `ruxn-mcp` starts. It reads one line of JSON of at most 256 KiB, does the one thing it asks for, and answers with one line:
+
+```
+{"op": "exec", "command": "ls", "args": ["-l"], "cwd": "/tmp", "env": {"A": "1"}, "admin": false, "desktop": false, "timeout_ms": 600000, "wait_ms": 60000}
+{"op": "cp_in", "folder": "project", "host_path": "src/main.c", "guest_path": "/tmp/main.c", "timeout_ms": 120000}
+{"op": "cp_out", "folder": "project", "host_path": "out.log", "guest_path": "/tmp/out.log"}
+```
+
+- `cp_in` copies from this PC into the guest and `cp_out` the other way. `host_path` starts at the folder. A folder that isn't there isn't made, and a file that is there is replaced once the new one is whole.
+- A command without `admin` never has administrator rights. If the guest's user has nothing less, as in a Windows with UAC off or signed in as the built-in Administrator, it is refused with `permission_denied` before it starts. The guest has to promise that, which needs `agent.sock` or a Linux guest over SSH and up-to-date Guesthouse Tools. If the guest or the broker beside its VM is from an older Guesthouse, nothing is sent to it, and the message says what to update or restart. Your own `guesthouse-vm exec` without `--admin` runs with the rights that the guest's user has.
+- What the machine allows counts when the request comes and again each time that it is sent to the guest, as it may wait for the guest's agent in between. A permission or a folder that you take back meanwhile ends it with `permission_denied`, and nothing is sent.
+- `timeout_ms` is at most 600000. Without it a command has 600 seconds and a copy 120. It counts from when the request comes, and the answer is there at most 8 seconds after it is up. With `wait_ms` it counts from when the agent is there.
+- `desktop` is `--desktop`, and not to be had together with `admin`. `wait_ms`, for commands and copies, is `--wait`, at most 600000, and without it there is no such wait. An `mcp-agent` from before them refuses a request that has one, as any field that it doesn't know, with `invalid_argument` and before it does anything.
+- `{"ok": true, "result": {...}}` says it was allowed and tried. The result is what `--json` prints for `exec` and `cp`, without a `message` when there is none, and with at most 32 KiB each of `stdout` and `stderr`. Its `error` is `null` if it went well, and with an error there is no `exit_code`.
+- `{"ok": false, "code": "...", "message": "..."}` says it was not. The code is `permission_denied`, `invalid_argument`, `not_found`, `size_limit_exceeded`, `cancelled` or `error`.
+- It ends with 0 in both cases, and with 2 only when the words it was started with are wrong.
+- Keep its input open until the answer comes. Once the input ends, or it gets SIGTERM or SIGINT, it cancels what still runs.
+
+A machine's copy made with `duplicate` keeps `allow-mcp`, so that a throwaway made through `ruxn-mcp` can be used by it, and has none of the rest. An export carries none of these settings, and an import takes none.
+
 ## Starting it by hand
 
 `guesthouse-vm command NAME` prints what would start a machine: the daemon with its environment, then QEMU's words, as a script. It starts nothing. It is for running the machine from your own script or from libvirt, and [standalone](standalone.md) says how.
@@ -459,10 +501,11 @@ Most `guesthouse-vm` commands accept `--json` for scripts and automation.
 - **Stdout is JSON only:** When `--json` is passed, `stdout` receives a single line of compact UTF-8 JSON with deterministically sorted object keys (except `windows --json`, which passes through the guest helper's raw JSON line and preserves the helper's original key order, and `exec` and `cp`, whose keys come in the order of the table below), bypassing terminal control-character escaping so string values round-trip verbatim.
 - **Progress and diagnostics go to stderr:** Task steps, reading notices, driver extraction progress, recipe previews, cost estimates, and warnings are routed to `stderr` (sanitized for terminals) and never mixed into `stdout`.
 - **Confirmation refusals:** Destructive or review-gated commands invoked without `--yes` (or without `--yes --sha256 HASH` for `plugins enable`) exit with code `1` and print a structured JSON object on `stdout` with `"error": "confirmation_required"`, `"message"`, and command-specific review fields (such as `"sha256"` and `"permissions"` for `plugins enable`, or `"snapshot"` / `"files"` / `"recipe"`).
-- **Runtime failures:** Except for `exec` and `cp` below, runtime errors (unknown machine, machine not in the required state, invalid setting value, task failure, etc.) exit with code `1` and print `{"error":"failed","message":"..."}` on `stdout` (with `"checks"` additionally included when `setup --json` stops because host checks failed or because no `--driver` was passed while NVIDIA's driver is still missing; later `setup` failures such as a bad `--driver` installer or an unknown `--card` emit the standard `{"error":"failed","message":"..."}` without `"checks"`). The human error message is also written to `stderr`.
+- **Runtime failures:** Except for `exec`, `cp` and `mcp-folder` below, runtime errors (unknown machine, machine not in the required state, invalid setting value, task failure, etc.) exit with code `1` and print `{"error":"failed","message":"..."}` on `stdout` (with `"checks"` additionally included when `setup --json` stops because host checks failed or because no `--driver` was passed while NVIDIA's driver is still missing; later `setup` failures such as a bad `--driver` installer or an unknown `--card` emit the standard `{"error":"failed","message":"..."}` without `"checks"`). The human error message is also written to `stderr`.
 - **Leases:** `set`, `off` and `remove` with `--lease` exit with code `3` when the machine doesn't have that lease or is gone, and print `{"error":"lease_ended","machines":"...","message":"..."}`. `machines` is the folder they looked in. If its drive isn't there, the copy isn't either: only a folder that is the one from before says that the copy is gone. Nothing was deleted then, or the copy is gone already. `message` says which files are the reason if the copy stays because of them, and is worth showing to a person. See [Copies a program makes for itself](#copies-a-program-makes-for-itself).
 - **`exec` and `cp`:** They always answer with their own result object, whose `error` says why there is no result (such as `vm_not_running` or `timeout`), and exit with the codes below. An unknown machine is `start_failed`.
-- **Startup environment limitation:** `GUESTHOUSE_SLOT` is validated during process startup before CLI argument parsing and dispatch. If `GUESTHOUSE_SLOT` is invalid, `exec` and `cp` answer with `start_failed` and code `125`, and every other command exits with code `1`, writes the error to `stderr` only, and leaves `stdout` empty even when `--json` is passed.
+- **`mcp-folder`:** A runtime failure exits with code `1`, writes the reason to `stderr` only and leaves `stdout` empty. Control characters in a folder's path are shown as codes, as in its text output.
+- **Startup environment limitation:** `GUESTHOUSE_SLOT` is validated during process startup before CLI argument parsing and dispatch. If `GUESTHOUSE_SLOT` is invalid, `exec` and `cp` answer with `start_failed` and code `125`, `mcp-agent` answers with code `error`, and every other command exits with code `1`, writes the error to `stderr` only, and leaves `stdout` empty even when `--json` is passed.
 - **Usage errors:** Unknown commands, unknown options (including passing `--json` to an exception command), or missing positional arguments fail during argument parsing with exit code `2`, usage text on `stderr`, and empty `stdout`.
 - **`list --json` housekeeping:** Like plain `list`, `list --json` still performs its existing abandoned-duplicate sweep, finished-throwaway cleanup, and pause reconciliation before printing the machine array; no new side effects are added. A machine whose settings can't be read is not in the array: the reason is on `stderr`, as is what the cleanup deleted, and the exit code is still `0`.
 
@@ -487,15 +530,15 @@ These commands intentionally do not accept `--json` (passing `--json` returns ex
 - `command`: runnable standalone shell script
 - `pci setup`: shell commands for host VFIO/udev setup
 - `log` and `plugins logs`: raw log tails
-- `mcp-screen` and `mcp-pair`: already structured internal stdio JSON protocols
+- `mcp-agent`, `mcp-screen` and `mcp-pair`: already structured internal stdio JSON protocols. The last two stay for many requests, and are for the machine as it runs when they start. Once it is turned off, `mcp-screen` answers each request with the code `vm_not_running` and `mcp-pair` ends, also if the machine has been started again or another one has its slot or its name by then. A restart of the guest from inside is no such end. Turning `allow-mcp` off counts from the next request, and from the next step of an input under way.
 
 ### JSON payloads by command
 
 | Command | Top-level shape / fields |
 |---|---|
-| `list --json` | Array of `{id, name, os, running, paused, allow_mcp, remote_view}` (`remote_view` is `null` or `{port, address, fingerprint}`) |
+| `list --json` | Array of `{id, name, os, running, paused, allow_mcp, allow_mcp_exec, allow_mcp_admin, mcp_cp_max_mib, mcp_folders, remote_view}` (`remote_view` is `null` or `{port, address, fingerprint}`, and `mcp_folders` is `[{name, mode, hidden}]`, with no paths) |
 | `status NAME --json` | `{id, name, kind, state, step, busy, action, slot, error, display_problem, identity_note, jail_note, card_note, guest_gpu, network_cut, restore_point}` |
-| `show NAME --json` | `{id, name, kind, folder, cores, entire_cpu, ram_gib, automatic_ram, ram_label, backend, made_for_native, old_disk, profile, start_unjailed, allow_mcp, on_close, pause_on_sleep, idle_action, idle_minutes, throwaway, lease, system_drive, iso, extra_disks, pci, backing_files, recipe, installing, token_refused_note, ...}` plus kind-specific fields (`vram_gib`, `screen`, `refresh_hz`, `sound`, `microphone`, `window_speed`, `auto_snapshot`, `virtio_disk`, `virtio_disk_leaving`, `dlss`, `stream_clocks`, `display_driver`, `vendor_id`, `remote_desktop`, `ssh`, `app_windows`, `remote_view`, `lean`, `lean_detail`, `defender`, `start_snapshots`, `virtio_net`, `network`, `passt`, `only_through`, `dns`, `bridge`, `share`, `share_read_only`, `share_address`, `forwards`, `ram_*`) |
+| `show NAME --json` | `{id, name, kind, folder, cores, entire_cpu, ram_gib, automatic_ram, ram_label, backend, made_for_native, old_disk, profile, start_unjailed, allow_mcp, allow_mcp_exec, allow_mcp_admin, mcp_cp_max_mib, mcp_cp_max_mib_is_default, mcp_folders: [{name, mode, path, hidden}], on_close, pause_on_sleep, idle_action, idle_minutes, throwaway, lease, system_drive, iso, extra_disks, pci, backing_files, recipe, installing, token_refused_note, ...}` plus kind-specific fields (`vram_gib`, `screen`, `refresh_hz`, `sound`, `microphone`, `window_speed`, `auto_snapshot`, `virtio_disk`, `virtio_disk_leaving`, `dlss`, `stream_clocks`, `display_driver`, `vendor_id`, `remote_desktop`, `ssh`, `app_windows`, `remote_view`, `lean`, `lean_detail`, `defender`, `start_snapshots`, `virtio_net`, `network`, `passt`, `only_through`, `dns`, `bridge`, `share`, `share_read_only`, `share_address`, `forwards`, `ram_*`) |
 | `start NAME [--no-wait] --json` | `{id, name, state, slot, already_running, waited, warning, note}` |
 | `stop NAME --json` / `off NAME --json` | `{id, name, state, forced, already_off, note}` |
 | `pause NAME --json` | `{id, name, state, already_paused, note}` |
@@ -516,6 +559,8 @@ These commands intentionally do not accept `--json` (passing `--json` returns ex
 | `host-ram [desktop\|server] --json` | `{mode, total_bytes, total_gib, keeps_bytes, keeps_gib, limit_gib}` |
 | `exec NAME ... --json -- CMD` | `{exit_code, error, message, duration_ms, stdout, stderr, truncated, killed_children}` (`exit_code` is `null` with an `error`) |
 | `cp SRC DST --json` | `{error, message, files, bytes, skipped}` |
+| `mcp-folder NAME list --json` | Array of `{name, mode, path, hidden}` |
+| `mcp-folder NAME add\|remove ... --json` | `{name, mode, path, hidden}` |
 | `new NAME ... --json` | `{id, name, kind, macos, android, folder, disk, disk_folder, cores, ram_gib, backend, made_for_native, installing, remote_desktop, ssh, lean, scan_exclusions, recipe, notes}` (custom recipe without `--yes`: `confirmation_required` with `recipe`) |
 | `install NAME [--no-wait] --json` | `{id, name, installed, manual_completion_required, waited, macos, warning, note, ...}` (`state` with `--no-wait`; `backend`, `old_disk` when waited; macOS emits `installed: false` and `manual_completion_required: true` because Apple's installer must be finished in its window) |
 | `remove NAME [--yes] --json` | `{id, name, removed, deleted_files, left_behind}` (without `--yes`: `confirmation_required` with `id`, `name`, `deletes_files`, `disk`) |

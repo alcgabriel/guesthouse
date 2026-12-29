@@ -21,7 +21,7 @@ use crate::guest_exec::copy_fs::{
     cp_finish_ending, cp_unconfirmed_end_message, merge_cleanup_warning, resolve_remote_dst,
 };
 use crate::guest_exec::copy_io::{AsyncCpSink, AsyncCpSource, SourcePoll, sink_error_to_pair};
-use crate::guest_exec::copy_mcp::try_copy;
+use crate::guest_exec::copy_mcp::{in_time, try_copy};
 use crate::guest_exec::v2_client::{run_cp_get_v2, run_cp_put_v2};
 use crate::random::random_bytes;
 use guesthouse_guest_exec::frame::encode_hello;
@@ -48,6 +48,8 @@ pub struct CpOptions {
     pub timing: Timing,
     /// As with a command: see [`ExecOptions::wait`](super::ExecOptions::wait).
     pub wait: Option<Duration>,
+    /// What a try has to end in once it reached the agent, for a copy whose time is none of the wait.
+    pub(crate) each_try: Option<Duration>,
     /// Optional override for `CpPut` cancel-confirmation wait (defaults to [`CP_PUT_CANCEL_WAIT`]).
     pub(crate) put_cancel_wait: Option<Duration>,
 }
@@ -305,17 +307,20 @@ impl<'a> CpClient<'a> {
         if let Err(result) = self.handshake().and_then(|()| wait_try.open()) {
             return result;
         }
-        if self.cancelled() {
-            return cancelled_before_start();
-        }
-        let stream_id = match self.session.open() {
-            Ok(stream_id) => stream_id,
-            Err(error) => return cp_failed(error, error.to_string()),
-        };
-        if let Err(result) = self.send_open(stream_id, open) {
-            return result;
-        }
-        transfer(&mut self, stream_id)
+        let options = self.options;
+        in_time(options.each_try, options, || {
+            if self.cancelled() {
+                return cancelled_before_start();
+            }
+            let stream_id = match self.session.open() {
+                Ok(stream_id) => stream_id,
+                Err(error) => return cp_failed(error, error.to_string()),
+            };
+            if let Err(result) = self.send_open(stream_id, open) {
+                return result;
+            }
+            transfer(&mut self, stream_id)
+        })
     }
 
     fn run_get<S: CpSink + Send + 'static>(&mut self, sink: &mut AsyncCpSink<S>) -> CpResult {

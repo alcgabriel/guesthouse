@@ -252,6 +252,13 @@ fn settings_to_carry(context: &Context, machine: &Machine) -> Machine {
         android_data: android_data.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default(),
         // The card is this PC's.
         android_gpu: String::new(),
+        // What a program may do with the machine is for its user on each PC to say, and the folders are
+        // this PC's.
+        allow_mcp: false,
+        allow_mcp_exec: false,
+        allow_mcp_admin: false,
+        mcp_folders: Vec::new(),
+        mcp_cp_max_mib: None,
         ..machine.clone()
     }
 }

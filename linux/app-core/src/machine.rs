@@ -12,10 +12,12 @@ use std::fs;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 mod drive;
+mod mcp;
 mod problems;
 mod system_drive;
 
 pub use drive::Drive;
+pub use mcp::{DEFAULT_MCP_CP_MAX_MIB, MAX_MCP_CP_MAX_MIB, McpFolder, McpFolderMode};
 pub use system_drive::{DRIVES_FOLDER, SystemDrive};
 
 /// The sizes offered, which the display driver has.
@@ -379,6 +381,22 @@ pub struct Machine {
     /// of the file when off, so an older build can still read it.
     #[serde(default, skip_serializing_if = "is_off")]
     pub allow_mcp: bool,
+    /// Allows `ruxn-mcp` to run commands in the guest too (`guesthouse-vm mcp-agent`). It counts only
+    /// with `allow_mcp`. Left out of the file when off, so an older build can still read it.
+    #[serde(default, skip_serializing_if = "is_off")]
+    pub allow_mcp_exec: bool,
+    /// Allows those commands to ask for administrator rights in the guest. It counts only with
+    /// `allow_mcp_exec`. Left out of the file when off, so an older build can still read it.
+    #[serde(default, skip_serializing_if = "is_off")]
+    pub allow_mcp_admin: bool,
+    /// The folders of this PC that `ruxn-mcp` may copy files from or to, each by a name of its own.
+    /// Left out of the file when there are none, so an older build can still read it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_folders: Vec<McpFolder>,
+    /// The largest file such a copy may move, in MiB. None is [`DEFAULT_MCP_CP_MAX_MIB`]. Left out of
+    /// the file when none, so an older build can still read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_cp_max_mib: Option<u32>,
     /// The glyph and the colour of the machine's icon, by the words the app's `MachineGlyph` and
     /// `MachineTint` keep them by. None is the kind's own. Left out of the file when none, so an older
     /// build can still read it.
@@ -466,6 +484,10 @@ impl Machine {
             start_snapshots: 0,
             throwaway: false,
             allow_mcp: false,
+            allow_mcp_exec: false,
+            allow_mcp_admin: false,
+            mcp_folders: Vec::new(),
+            mcp_cp_max_mib: None,
             icon: None,
             icon_color: None,
             pci_devices: Vec::new(),
@@ -605,6 +627,12 @@ impl Machine {
     pub fn amd_card(&self) -> Option<&str> {
         let linux_gpu = self.wants_forwarded_gpu() || self.own_linux_gpu();
         Some(self.amd_gpu.as_str()).filter(|pci| linux_gpu && !pci.is_empty())
+    }
+
+    /// Whether this guest's desktop, once it is on the card, is shown as the forwarded card's frames. On
+    /// AMD's card it stays on QEMU's display, and so does one the guest itself keeps on the plain screen.
+    pub fn has_forwarded_frames(&self) -> bool {
+        self.amd_card().is_none() && (self.wants_forwarded_gpu() || self.own_linux_gpu())
     }
 
     /// The maker of the card a Windows guest's GPU-PV runs on. None for any other kind of machine.

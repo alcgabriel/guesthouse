@@ -756,6 +756,38 @@ fn a_raw_machines_copy_has_its_snapshots_and_says_what_they_take() {
     assert_eq!(time_of(&context, &source), (4, true), "the original goes nowhere");
 }
 
+/// A throwaway that a program made has to answer to it, and gets nothing more than that.
+#[test]
+fn a_copy_keeps_allow_mcp_and_none_of_what_reaches_further() {
+    use crate::machine::{McpFolder, McpFolderMode};
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let source = Machine {
+        allow_mcp: true,
+        allow_mcp_exec: true,
+        allow_mcp_admin: true,
+        mcp_folders: vec![McpFolder {
+            name: "in".into(),
+            path: "/srv/in".into(),
+            mode: McpFolderMode::ReadWrite,
+            hidden: true,
+        }],
+        mcp_cp_max_mib: Some(128),
+        ..create(&context, &new_plain(&scratch, "Lab", "")).unwrap()
+    };
+    source.save(&context).unwrap();
+    let copy = copy_called(&context, &source, "Lab Copy").unwrap();
+    assert!(copy.allow_mcp);
+    assert!(!copy.allow_mcp_exec && !copy.allow_mcp_admin);
+    assert!(copy.mcp_folders.is_empty() && copy.mcp_cp_max_mib.is_none());
+    assert_eq!(
+        load(&context, &source.id).unwrap().mcp_folders,
+        source.mcp_folders,
+        "the original keeps its own"
+    );
+    assert!(!copy_of(&context, &Machine { allow_mcp: false, ..source }, "Other", true).allow_mcp);
+}
+
 #[test]
 fn a_copy_and_a_throwaway_copy_leave_passed_through_pci_devices_behind() {
     let scratch = Scratch::new();

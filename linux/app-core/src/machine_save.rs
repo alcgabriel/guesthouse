@@ -178,7 +178,6 @@ fn put(
 
 /// Changes the settings of the machine `which` is of: `change` gets them as their file has them, looks at all
 /// it depends on there, and changes them. If it refuses, nothing is saved. Gives the machine as it was saved.
-#[cfg(test)]
 pub(crate) fn change_saved(
     context: &Context,
     which: &WhichMachine,

@@ -1,20 +1,26 @@
 //! `--wait` and `--desktop`: how they are read, and what is waited for.
 
 use super::cp_tests::parse_cp;
-use super::exec_io_tests::spawn_one_shot_v2_broker;
 use super::exec_tests::{fast_options, parse_exec, strings};
+use super::mcp_agent_tests::{Guest, code, machine, result};
 use super::*;
-use crate::guest_exec::ExecOptions;
-use crate::guest_exec::connect::WAIT_FOR;
+use crate::guest_exec::connect::{ConnectError, GuestConnector, GuestStream, WAIT_FOR};
+use crate::guest_exec::{ExecOptions, GuestPathStyle};
 use crate::headless::args::parse;
 use crate::headless::awaited::AwaitedConnector;
 use crate::headless::exec::{ExecMode, connector_for, execute};
+use crate::headless::mcp_agent::serve;
+use crate::machine::{McpFolder, McpFolderMode};
 use crate::process_stat::stand_in::write_stat;
 use crate::processes::stand_in::fake_process;
 use crate::tasks::{TaskRecord, write_task};
 use guesthouse_guest_exec::v2::AGENT_SOCKET_NAME;
+use guesthouse_guest_exec::{ExecError, ExecResultPayload, FrameType, OpenKind};
 use serde_json::{Value, json};
-use std::os::unix::net::UnixListener;
+use std::io::BufReader;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -101,16 +107,8 @@ fn exec(context: &Context, machine: &Machine, wait: Duration) -> (Value, Duratio
 const LONG: Duration = Duration::from_secs(60);
 const AT_ONCE: Duration = Duration::from_secs(5);
 
-fn one_called_work(scratch: &Scratch, change: impl FnOnce(&mut Machine)) -> Context {
-    let context = scratch_context(scratch);
-    let mut machine = make(&context, "work", "Office PC", Kind::Plain);
-    change(&mut machine);
-    machine.save(&context).unwrap();
-    context
-}
-
 fn machine_of(scratch: &Scratch, change: impl FnOnce(&mut Machine)) -> (Context, Machine) {
-    let context = one_called_work(scratch, change);
+    let context = machine(scratch, change);
     let machine = find(&context, "work").unwrap();
     (context, machine)
 }
@@ -152,6 +150,8 @@ fn a_machine_that_starts_is_waited_for_until_its_agent_is_there() {
         (&json!("vm_not_running"), &json!("Office PC is starting."))
     );
 
+    let guest =
+        Guest::new(|peer, _| peer.exited(ExecResultPayload { exit_code: Some(0), ..Default::default() }));
     let begun = Instant::now();
     let starts = {
         let (context, machine) = (context.clone(), machine.clone());
@@ -160,7 +160,8 @@ fn a_machine_that_starts_is_waited_for_until_its_agent_is_there() {
             mark_running(&context, &machine);
             write_task(&context, None, &TaskRecord::default()).unwrap();
             thread::sleep(Duration::from_millis(700));
-            spawn_one_shot_v2_broker(&context.run_folder(None).join(AGENT_SOCKET_NAME)).join().unwrap();
+            let listener = UnixListener::bind(context.run_folder(None).join(AGENT_SOCKET_NAME)).unwrap();
+            guest.talk(listener.accept().unwrap().0);
         })
     };
     let (said, _) = exec(&context, &machine, LONG);
@@ -207,4 +208,134 @@ fn another_run_of_the_machine_is_never_asked() {
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         assert_eq!(std::io::Read::read(&mut peer, &mut [0; 64]).unwrap(), 0, "nothing was sent to it");
     }
+}
+
+/// There is no way to its agent yet.
+struct NotYet;
+
+impl GuestConnector for NotYet {
+    fn connect(&self) -> std::result::Result<Box<dyn GuestStream>, ConnectError> {
+        Err(ConnectError { error: ExecError::AgentUnreachable, message: "not yet".into() })
+    }
+}
+
+#[test]
+fn a_copy_through_mcp_has_all_of_its_time_once_the_agent_is_there() {
+    let scratch = Scratch::new();
+    let folder = scratch.path("home/files");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("a.txt"), "inside").unwrap();
+    let context = machine(&scratch, |machine| {
+        let path = folder.display().to_string();
+        machine.mcp_folders =
+            vec![McpFolder { name: "files".into(), path, mode: McpFolderMode::ReadWrite, hidden: false }];
+        machine.linux_gpu = true;
+    });
+    mark_running(&context, &find(&context, "work").unwrap());
+    let ask = |op: &str, host_path: &str| {
+        json!({
+            "op": op, "folder": "files", "host_path": host_path, "guest_path": "/f", "timeout_ms": 800,
+            "wait_ms": 30_000
+        })
+    };
+    // Each takes most of the time that the copy has, and the wait before it takes more than what is left. No longer
+    // than that, as there are only a few threads for files, which the tests beside this one need too.
+    let serves = Guest::new(|peer, open| {
+        while matches!(open, OpenKind::CpPut(_)) && peer.next().is_some_and(|data| !data.payload.is_empty()) {
+        }
+        thread::sleep(Duration::from_millis(400));
+        if matches!(open, OpenKind::CpGet(_)) {
+            peer.send(FrameType::Data, b"inside");
+            peer.send(FrameType::Data, b"");
+        }
+        peer.copied(6);
+    });
+    let hangs = Guest::new(|peer, _| while peer.next().is_some() {});
+    for (op, host_path, guest, error) in [
+        ("cp_in", "a.txt", &serves, Value::Null),
+        ("cp_out", "new.txt", &serves, Value::Null),
+        ("cp_in", "a.txt", &hangs, json!("timeout")),
+    ] {
+        let tries = AtomicUsize::new(0);
+        let connect = || -> Box<dyn GuestConnector> {
+            // One for the start and one for the first try.
+            if tries.fetch_add(1, Ordering::AcqRel) < 2 { Box::new(NotYet) } else { Box::new(guest.clone()) }
+        };
+        let begun = Instant::now();
+        let answer = mcp(&context, &ask(op, host_path), &connect);
+        assert_eq!(result(&answer)["error"], error, "{op}: {answer}");
+        assert!(begun.elapsed() > Duration::from_millis(850), "{op}: {:?}", begun.elapsed());
+    }
+    assert_eq!(fs::read(folder.join("new.txt")).unwrap(), b"inside");
+}
+
+/// A way on which no guest promises anything, as there is to a Windows before its `agent.sock`.
+struct Unasked;
+
+impl GuestConnector for Unasked {
+    fn connect(&self) -> std::result::Result<Box<dyn GuestStream>, ConnectError> {
+        panic!("nothing may go this way")
+    }
+
+    fn path_style(&self) -> GuestPathStyle {
+        GuestPathStyle::Windows
+    }
+}
+
+fn mcp(context: &Context, request: &Value, connect: &dyn Fn() -> Box<dyn GuestConnector>) -> Value {
+    let (mut ours, theirs) = UnixStream::pair().unwrap();
+    writeln!(ours, "{request}").unwrap();
+    let mut out = Vec::new();
+    let connect = |_, _| connect();
+    serve(context, "work", BufReader::new(theirs), &mut out, &Arc::default(), &connect).unwrap();
+    serde_json::from_slice(&out).unwrap()
+}
+
+#[test]
+fn mcp_waits_for_the_way_that_keeps_admin_rights_from_a_command() {
+    let scratch = Scratch::new();
+    let context = machine(&scratch, |machine| {
+        (machine.allow_mcp_exec, machine.kind) = (true, Kind::Windows);
+    });
+    mark_running(&context, &find(&context, "work").unwrap());
+    let guest = Guest::new(|peer, open| {
+        let OpenKind::Exec(open) = open else { panic!("{open:?}") };
+        assert!(open.unprivileged && open.timeout_ms == Some(600));
+        peer.exited(ExecResultPayload { exit_code: Some(0), ..Default::default() });
+    });
+    let tries = AtomicUsize::new(0);
+    let connect = || -> Box<dyn GuestConnector> {
+        // One for the start and one for each try.
+        if tries.fetch_add(1, Ordering::AcqRel) < 3 { Box::new(Unasked) } else { Box::new(guest.clone()) }
+    };
+    let ask = |wait_ms: u64| json!({"op": "exec", "command": "id", "timeout_ms": 600, "wait_ms": wait_ms});
+    assert_eq!(result(&mcp(&context, &ask(30_000), &connect))["exit_code"], 0);
+    // It never came, which is no word on what the machine allows.
+    let answer = mcp(&context, &ask(100), &|| Box::new(Unasked));
+    assert_eq!(result(&answer)["error"], "agent_unreachable");
+    assert!(result(&answer)["message"].as_str().unwrap().contains("agent.sock"), "{answer}");
+}
+
+#[test]
+fn mcp_reads_desktop_and_wait_ms() {
+    let scratch = Scratch::new();
+    let context = machine(&scratch, |machine| {
+        (machine.allow_mcp_exec, machine.allow_mcp_admin) = (true, true);
+    });
+    let never = || -> Box<dyn GuestConnector> { Box::new(Guest::never()) };
+    for wrong in [
+        json!({"op": "exec", "command": "id", "wait_ms": 0}),
+        json!({"op": "exec", "command": "id", "wait_ms": 600_001}),
+        json!({"op": "exec", "command": "id", "wait_ms": "5s"}),
+        json!({"op": "exec", "command": "id", "desktop": 1}),
+        json!({"op": "exec", "command": "id", "desktop": true, "admin": true}),
+        json!({"op": "exec", "command": "id", "wait": 1}),
+    ] {
+        assert_eq!(code(&mcp(&context, &wrong, &never)), "invalid_argument", "{wrong}");
+    }
+    // This guest is from before the field.
+    let asked = json!({"op": "exec", "command": "id", "desktop": true});
+    let answer = mcp(&context, &asked, &never);
+    assert_eq!(result(&answer)["error"], "start_failed");
+    assert!(result(&answer)["message"].as_str().unwrap().contains("update Guesthouse"), "{answer}");
 }

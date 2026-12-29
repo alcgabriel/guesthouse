@@ -128,7 +128,19 @@ fn list_json_keeps_exact_existing_field_set() {
     let (listed, _) = json_ok(&context, "list --json");
     let obj = listed[0].as_object().unwrap();
     let keys: Vec<&str> = obj.keys().map(String::as_str).collect();
-    let expected = ["allow_mcp", "id", "name", "os", "paused", "remote_view", "running"];
+    let expected = [
+        "allow_mcp",
+        "allow_mcp_admin",
+        "allow_mcp_exec",
+        "id",
+        "mcp_cp_max_mib",
+        "mcp_folders",
+        "name",
+        "os",
+        "paused",
+        "remote_view",
+        "running",
+    ];
     assert_eq!(keys, expected);
 }
 
@@ -627,6 +639,7 @@ fn runtime_failures_emit_json_error_and_exceptions_reject_json_flag() {
         &["plugins", "logs", "work", "watcher", "--json"][..],
         &["mcp-screen", "work", "--json"][..],
         &["mcp-pair", "work", "--json"][..],
+        &["mcp-agent", "work", "--json"][..],
     ] {
         let (out, _, res) = said_args(&context, cmd);
         assert!(out.is_empty(), "usage error must write nothing to stdout for {cmd:?}: {out:?}");

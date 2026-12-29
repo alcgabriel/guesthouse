@@ -3,15 +3,16 @@
 
 use super::agent_sock::AgentSockConnector;
 use super::copy::{run_cp_get, run_cp_put};
+use super::copy_mcp::{CopyLimits, LimitedCopy, run_cp_put_opened};
 use super::tests::{command, quick};
 use super::v2_client_tests::{MockV2BrokerEnd, fail_all_json};
-use super::{CpOptions, ExecOptions, GuestPathStyle, Output, run_exec};
+use super::{CpOptions, ExecOptions, GuestPathStyle, OpenedLocalSource, Output, run_exec};
 use crate::testing::Scratch;
 use guesthouse_guest_exec::v2::{
     DEFAULT_INITIAL_WINDOW, FEATURE_EXEC_UNPRIVILEGED, HelloV2, OpenRequestV2, encode_exec_result_v2,
 };
 use guesthouse_guest_exec::{ExecError, ExecOpen, ExecResultPayload, Frame, FrameType};
-use std::fs;
+use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
@@ -99,6 +100,17 @@ fn a_request_goes_to_the_next_agent_when_nothing_was_started() {
     let source = scratch.write("in", FILE);
     let copied = run_cp_put(&connector(&socket), source.to_str().unwrap(), "C:\\in", &copying());
     assert_eq!(copied.error, None, "{copied:?}");
+    assert_eq!(there.join().unwrap(), FILE);
+
+    let there = next(1);
+    let opened = OpenedLocalSource {
+        file: File::open(&source).unwrap(),
+        size: FILE.len() as u64,
+        basename: "in".into(),
+    };
+    let limits = CopyLimits { max_bytes: 1024, timeout: Duration::from_secs(20) };
+    let copied = run_cp_put_opened(&connector(&socket), opened, "C:\\in", limits, &copying());
+    assert!(matches!(&copied, LimitedCopy::Ended(result) if result.error.is_none()), "{copied:?}");
     assert_eq!(there.join().unwrap(), FILE);
 }
 

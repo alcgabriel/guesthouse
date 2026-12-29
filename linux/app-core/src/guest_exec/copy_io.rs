@@ -393,7 +393,6 @@ impl AsyncCpSink<AnchoredFileSink> {
 }
 
 impl<S: CpSink + Send + 'static> AsyncCpSink<S> {
-    #[cfg(test)]
     pub(crate) fn from_sink(mut sink: S, cancel: Arc<AtomicBool>, look: Duration) -> Result<Self, CpResult> {
         let slot = reserve_slot(&cancel, look)?;
 
@@ -689,7 +688,6 @@ impl AsyncCpSource<File> {
 }
 
 impl<R: Read + Send + 'static> AsyncCpSource<R> {
-    #[cfg(test)]
     pub(crate) fn from_reader(reader: R, cancel: Arc<AtomicBool>, look: Duration) -> Result<Self, CpResult> {
         let slot = reserve_slot(&cancel, look)?;
 

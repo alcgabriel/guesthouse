@@ -43,6 +43,7 @@ const DELETE: &str = "--delete";
 const MINUTES: &str = "--minutes";
 const JSON: &str = "--json";
 const START_MENU: &str = "--start-menu";
+const HIDDEN: &str = "--hidden";
 
 /// What `new` was told. Whatever it wasn't told, the New Machine dialog's choice stands.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -100,6 +101,14 @@ pub(super) enum PciChange<'a> {
     Setup { bdf: &'a str },
 }
 
+/// `mcp-folder`: the folders of this PC that `ruxn-mcp` may copy files from or to for a machine.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum McpFolderChange<'a> {
+    List,
+    Add { folder: &'a str, path: &'a str, mode: &'a str, hidden: bool },
+    Remove { folder: &'a str },
+}
+
 /// `plugins`: what is on this PC's shelf, and a plugin on a machine. `plugin` is a plugin's id. `yes`
 /// on Enable is the SHA-256 of the plugin's folder the user said yes to, which `--yes` goes with.
 #[derive(Debug, PartialEq, Eq)]
@@ -133,6 +142,11 @@ pub(super) enum Command<'a> {
     /// Copies one file to or from a running guest.
     Cp(super::cp::CpRequest),
     McpScreen(&'a str),
+    McpAgent(&'a str),
+    McpFolder {
+        name: &'a str,
+        change: McpFolderChange<'a>,
+    },
     McpPair {
         machine: &'a str,
         seconds: Option<u64>,
@@ -384,6 +398,11 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Parsed<'_>, Pro
             let split = Split::new(command, rest, &[], &[])?;
             Ok(plain(Command::McpScreen(split.exactly(command, machine, 1)?[0])))
         }
+        "mcp-agent" => {
+            let split = Split::new(command, rest, &[], &[])?;
+            Ok(plain(Command::McpAgent(split.exactly(command, machine, 1)?[0])))
+        }
+        "mcp-folder" => parse_mcp_folder(rest),
         "mcp-pair" => {
             let split = Split::new(command, rest, &[], &[])?;
             let seconds =
@@ -688,6 +707,22 @@ fn parse_disk(rest: &[String]) -> std::result::Result<Parsed<'_>, Problem> {
         }
     };
     Ok(Parsed { command, json })
+}
+
+fn parse_mcp_folder(rest: &[String]) -> std::result::Result<Parsed<'_>, Problem> {
+    let split = Split::new("mcp-folder", rest, &[], &[HIDDEN, JSON])?;
+    let hidden = split.has(HIDDEN);
+    let (name, change) = match *split.words.as_slice() {
+        [name, "list"] if !hidden => (name, McpFolderChange::List),
+        [name, "add", folder, path, mode] => (name, McpFolderChange::Add { folder, path, mode, hidden }),
+        [name, "remove", folder] if !hidden => (name, McpFolderChange::Remove { folder }),
+        _ => {
+            return Err(mistake(
+                "mcp-folder needs a machine and list, add NAME PATH read|write|read-write [--hidden], or remove NAME.",
+            ));
+        }
+    };
+    Ok(Parsed { command: Command::McpFolder { name, change }, json: split.has(JSON) })
 }
 
 fn parse_pci(rest: &[String]) -> std::result::Result<Parsed<'_>, Problem> {
