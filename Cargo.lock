@@ -3039,6 +3039,7 @@ version = "0.26.0"
 dependencies = [
  "guesthouse-basics",
  "guesthouse-catalog-core",
+ "guesthouse-clipboard-core",
  "guesthouse-control",
  "guesthouse-download-core",
  "guesthouse-firmware-store",

@@ -38,6 +38,8 @@ serde_json = "1"
 guesthouse-hcs.workspace = true
 # The guest's screen ports, for Guesthouse's own viewer.
 guesthouse-frames-core.workspace = true
+# Shared clipboard framing and size checks for Windows guest clipboard bridging.
+guesthouse-clipboard-core.workspace = true
 # Handle type verification and duplication for copy-free GPU texture rings.
 guesthouse-gpupv = { path = "../gpupv" }
 # Starting a machine's viewer in the user's session: an S4U logon with the VM group, cut down, and

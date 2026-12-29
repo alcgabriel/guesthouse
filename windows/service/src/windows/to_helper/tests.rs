@@ -138,3 +138,43 @@ fn a_viewer_that_says_anything_but_a_text_or_mode_loses_the_way() {
     helper.read_exact(&mut got).unwrap();
     assert_eq!(got, expected);
 }
+
+#[test]
+fn two_way_clipboard_pipe_bridges_host_and_guest_text() {
+    use guesthouse_clipboard_core::numbered_text_line;
+    use guesthouse_hcs::serial::SerialPort;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let helper = Loopback { at: listener.local_addr().unwrap(), is_up: Arc::new(AtomicBool::new(true)) };
+    let (given, clip_handle) = start_with_clipboard(helper, std::process::id(), true).unwrap();
+    // SAFETY: handles were duplicated into this process for this test alone.
+    let [mut says, texts] =
+        given.map(|handle| File::from(unsafe { OwnedHandle::from_raw_handle(handle as _) }));
+    let clip_owned = unsafe { OwnedHandle::from_raw_handle(clip_handle.unwrap() as _) };
+    let clip = SerialPort::from_opened(clip_owned);
+
+    let (mut guest, _) = listener.accept().unwrap();
+    assert_eq!(hears(&mut says), Some(HelperSays::There));
+
+    // Read hello from clipboard pipe.
+    let mut buf = [0u8; 512];
+    let n = clip.read(&mut buf).unwrap();
+    let hello = std::str::from_utf8(&buf[..n]).unwrap();
+    assert!(hello.contains("\"hello\":1") && hello.contains("\"took\""), "{hello}");
+
+    // Host -> guest numbered text produces a `took` reply and forwards Packet::Clipboard.
+    clip.write_all(numbered_text_line("from host", 7).as_bytes()).unwrap();
+    takes(&mut guest, &text("from host"));
+    let n = clip.read(&mut buf).unwrap();
+    assert_eq!(std::str::from_utf8(&buf[..n]).unwrap().trim(), "{\"took\":7}");
+
+    // Guest -> host Packet::Clipboard arrives as a JSON text line on the clipboard pipe.
+    guest.write_all(&text("from guest")).unwrap();
+    let n = clip.read(&mut buf).unwrap();
+    assert_eq!(std::str::from_utf8(&buf[..n]).unwrap().trim(), "{\"text\":\"from guest\"}");
+
+    // Closing the viewer pipes tears down the helper connection cleanly.
+    drop(clip);
+    drop((says, texts));
+    assert_eq!(guest.read(&mut [0]).unwrap(), 0);
+}
