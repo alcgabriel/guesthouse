@@ -30,6 +30,15 @@ fn watching_real_tasks(context: &mut Context) {
     context.processes = "/proc".into();
 }
 
+/// Waits for a task that was started with `--no-wait`, as the next one is refused while it runs.
+fn wait_for_the_task(context: &Context) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while crate::tasks::task_alive(context, &crate::tasks::read_task(context, None)) {
+        assert!(std::time::Instant::now() < end, "the task did not end");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 fn said(context: &Context, command: &str) -> (String, std::result::Result<(), Problem>) {
     let mut out = Vec::new();
     let result = run(context, &words(command), &mut out);
