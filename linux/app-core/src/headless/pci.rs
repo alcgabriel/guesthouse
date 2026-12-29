@@ -144,7 +144,7 @@ mod tests {
         assert!(listed.contains("0000:31:00.3"), "{listed}");
         let added = say(&context, "pci add win 0000:31:00.3");
         assert!(added.contains("Added PCI device 0000:31:00.3"), "{added}");
-        assert!(added.contains("sudo modprobe vfio-pci iommufd"), "{added}");
+        assert!(added.contains("sudo modprobe -a vfio-pci iommufd"), "{added}");
         let shown = say(&context, "show win");
         assert!(shown.contains("pci") && shown.contains("0000:31:00.3"), "{shown}");
         assert!(say(&context, "pci list win").contains("0000:31:00.3"));
