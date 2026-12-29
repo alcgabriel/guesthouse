@@ -99,7 +99,7 @@ pub(super) enum PciChange<'a> {
 /// on Enable is the SHA-256 of the plugin's folder the user said yes to, which `--yes` goes with.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum PluginsChange<'a> {
-    List { machine: Option<&'a str>, json: bool },
+    List { machine: Option<&'a str> },
     Install { folder: &'a str },
     Enable { machine: &'a str, plugin: &'a str, yes: Option<&'a str> },
     Disable { machine: &'a str, plugin: &'a str },
@@ -108,12 +108,17 @@ pub(super) enum PluginsChange<'a> {
     Logs { machine: &'a str, plugin: &'a str },
 }
 
+/// A parsed command together with whether `--json` was requested.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Parsed<'a> {
+    pub command: Command<'a>,
+    pub json: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Command<'a> {
     Help,
-    List {
-        json: bool,
-    },
+    List,
     Share,
     /// What this PC is for, or none to ask.
     HostRam(Option<&'a str>),
@@ -157,11 +162,8 @@ pub(super) enum Command<'a> {
         name: &'a str,
         minutes: Option<&'a str>,
     },
-    /// The cells of a running Windows guest's app windows. `json` is the helper's own layout, not lines.
-    Windows {
-        name: &'a str,
-        json: bool,
-    },
+    /// The cells of a running Windows guest's app windows. With `--json`, the helper's own layout.
+    Windows(&'a str),
     /// Starts a program of the guest, by its path in the guest.
     App {
         name: &'a str,
@@ -265,7 +267,10 @@ impl<'a> Split<'a> {
         let mut rest = rest.iter().map(String::as_str);
         while let Some(word) = rest.next() {
             if valued.contains(&word) {
-                let value = rest.next().ok_or_else(|| mistake(format!("{word} needs a value.")))?;
+                let value = rest
+                    .next()
+                    .filter(|next| !valued.contains(next) && !switches.contains(next))
+                    .ok_or_else(|| mistake(format!("{word} needs a value.")))?;
                 split.values.push((word, value));
             } else if switches.contains(&word) {
                 split.switches.push(word);
@@ -297,185 +302,214 @@ impl<'a> Split<'a> {
     }
 }
 
-pub(super) fn parse(arguments: &[String]) -> std::result::Result<Command<'_>, Problem> {
+pub(super) fn parse(arguments: &[String]) -> std::result::Result<Parsed<'_>, Problem> {
     let Some((command, rest)) = arguments.split_first() else { return Err(Problem::Usage(USAGE.to_owned())) };
     let command = command.as_str();
     let machine = "a machine";
+    let plain = |cmd| Parsed { command: cmd, json: false };
+    let with_json = |cmd, split: &Split<'_>| Parsed { command: cmd, json: split.has(JSON) };
     match command {
-        "help" | "-h" | "--help" => Ok(Command::Help),
+        "help" | "-h" | "--help" => {
+            if rest.iter().any(|word| word == JSON) {
+                return Err(mistake(format!("{command} has no option {JSON}.")));
+            }
+            Ok(plain(Command::Help))
+        }
         "list" => {
             let split = Split::new(command, rest, &[], &[JSON])?;
             split.exactly(command, "", 0)?;
-            Ok(Command::List { json: split.has(JSON) })
+            Ok(with_json(Command::List, &split))
         }
         "share" => {
-            Split::new(command, rest, &[], &[])?.exactly(command, "", 0)?;
-            Ok(Command::Share)
+            let split = Split::new(command, rest, &[], &[JSON])?;
+            split.exactly(command, "", 0)?;
+            Ok(with_json(Command::Share, &split))
         }
         "host-ram" => {
-            let split = Split::new(command, rest, &[], &[])?;
-            match split.words.as_slice() {
-                [] => Ok(Command::HostRam(None)),
-                [word] if HostUse::from_word(word).is_some() => Ok(Command::HostRam(Some(word))),
+            let split = Split::new(command, rest, &[], &[JSON])?;
+            let word = match split.words.as_slice() {
+                [] => None,
+                [word] if HostUse::from_word(word).is_some() => Some(*word),
                 _ => {
-                    Err(mistake(format!("{command} takes desktop or server, or nothing to say which it is.")))
+                    return Err(mistake(format!(
+                        "{command} takes desktop or server, or nothing to say which it is."
+                    )));
                 }
-            }
+            };
+            Ok(with_json(Command::HostRam(word), &split))
         }
         "mcp-screen" => {
             let split = Split::new(command, rest, &[], &[])?;
-            Ok(Command::McpScreen(split.exactly(command, machine, 1)?[0]))
+            Ok(plain(Command::McpScreen(split.exactly(command, machine, 1)?[0])))
         }
         "mcp-pair" => {
             let split = Split::new(command, rest, &[], &[])?;
             let seconds =
                 |word: &str| word.parse().map_err(|_| mistake(format!("{word} is not a number of seconds.")));
             match split.words.as_slice() {
-                [machine] => Ok(Command::McpPair { machine, seconds: None }),
-                [machine, word] => Ok(Command::McpPair { machine, seconds: Some(seconds(word)?) }),
+                [machine] => Ok(plain(Command::McpPair { machine, seconds: None })),
+                [machine, word] => Ok(plain(Command::McpPair { machine, seconds: Some(seconds(word)?) })),
                 _ => Err(mistake(format!(
                     "{command} needs {machine}, and takes the seconds pairing stays open."
                 ))),
             }
         }
-        "status" | "show" | "stop" | "off" | "log" | "command" | "refresh-clean" | "pause" | "continue" => {
+        "log" | "command" => {
             let split = Split::new(command, rest, &[], &[])?;
             let name = split.exactly(command, machine, 1)?[0];
-            Ok(match command {
+            Ok(plain(if command == "command" { Command::Standalone(name) } else { Command::Log(name) }))
+        }
+        "status" | "show" | "stop" | "off" | "refresh-clean" | "pause" | "continue" => {
+            let split = Split::new(command, rest, &[], &[JSON])?;
+            let name = split.exactly(command, machine, 1)?[0];
+            let cmd = match command {
                 "status" => Command::Status(name),
                 "show" => Command::Show(name),
                 "stop" => Command::Stop(name),
+                "off" => Command::Off(name),
                 "pause" => Command::Pause(name),
                 "continue" => Command::Continue(name),
-                "off" => Command::Off(name),
-                "command" => Command::Standalone(name),
-                "refresh-clean" => Command::RefreshClean(name),
-                _ => Command::Log(name),
-            })
+                _ => Command::RefreshClean(name),
+            };
+            Ok(with_json(cmd, &split))
         }
         "recipes" => {
-            Split::new(command, rest, &[], &[])?.exactly(command, "", 0)?;
-            Ok(Command::Recipes)
+            let split = Split::new(command, rest, &[], &[JSON])?;
+            split.exactly(command, "", 0)?;
+            Ok(with_json(Command::Recipes, &split))
         }
         "recipe" | "lean" | "scan-all" => {
-            let split = Split::new(command, rest, &[], &[NO_WAIT])?;
+            let split = Split::new(command, rest, &[], &[NO_WAIT, JSON])?;
             let (name, wait) = (split.exactly(command, machine, 1)?[0], !split.has(NO_WAIT));
-            Ok(match command {
+            let cmd = match command {
                 "recipe" => Command::RunRecipe { name, wait },
                 "lean" => Command::Lean { name, wait },
                 _ => Command::ScanAll { name, wait },
-            })
+            };
+            Ok(with_json(cmd, &split))
         }
         "idle" => {
-            let split = Split::new(command, rest, &[MINUTES], &[])?;
-            Ok(Command::Idle { name: split.exactly(command, machine, 1)?[0], minutes: split.value(MINUTES) })
+            let split = Split::new(command, rest, &[MINUTES], &[JSON])?;
+            let name = split.exactly(command, machine, 1)?[0];
+            Ok(with_json(Command::Idle { name, minutes: split.value(MINUTES) }, &split))
         }
         "windows" => {
             let split = Split::new(command, rest, &[], &[JSON])?;
-            Ok(Command::Windows { name: split.exactly(command, machine, 1)?[0], json: split.has(JSON) })
+            Ok(with_json(Command::Windows(split.exactly(command, machine, 1)?[0]), &split))
         }
         "app" => {
-            let split = Split::new(command, rest, &[], &[START_MENU])?;
+            let split = Split::new(command, rest, &[], &[START_MENU, JSON])?;
             let [name, program] = split.exactly(command, "a machine and a program", 2)? else {
                 unreachable!("exactly two words")
             };
-            Ok(Command::App { name, program, start_menu: split.has(START_MENU) })
+            Ok(with_json(Command::App { name, program, start_menu: split.has(START_MENU) }, &split))
         }
         "apps" => {
-            let split = Split::new(command, rest, &[], &[])?;
-            Ok(Command::Apps(split.exactly(command, machine, 1)?[0]))
+            let split = Split::new(command, rest, &[], &[JSON])?;
+            Ok(with_json(Command::Apps(split.exactly(command, machine, 1)?[0]), &split))
         }
         "launcher" => {
-            let split = Split::new(command, rest, &[], &[])?;
+            let split = Split::new(command, rest, &[], &[JSON])?;
             let words = &split.words;
             let (name, action) = match words[..] {
                 [name, action] | [name, action, _] => (name, action),
                 _ => return Err(mistake("launcher needs a machine and list, add or remove.")),
             };
-            match (action, words.get(2).copied()) {
-                ("list", None) => Ok(Command::Launcher { name, action, program: None }),
-                ("list", Some(_)) => Err(mistake("launcher list takes no program.")),
+            let cmd = match (action, words.get(2).copied()) {
+                ("list", None) => Command::Launcher { name, action, program: None },
+                ("list", Some(_)) => return Err(mistake("launcher list takes no program.")),
                 ("add" | "remove", Some(program)) => {
-                    Ok(Command::Launcher { name, action, program: Some(program) })
+                    Command::Launcher { name, action, program: Some(program) }
                 }
-                ("add" | "remove", None) => Err(mistake(format!("launcher {action} needs a program."))),
+                ("add" | "remove", None) => {
+                    return Err(mistake(format!("launcher {action} needs a program.")));
+                }
                 (other, _) => {
-                    Err(mistake(format!("launcher has no action {other}. It has list, add and remove.")))
+                    return Err(mistake(format!(
+                        "launcher has no action {other}. It has list, add and remove."
+                    )));
                 }
-            }
+            };
+            Ok(with_json(cmd, &split))
         }
         "start" | "install" => {
-            let split = Split::new(command, rest, &[], &[NO_WAIT])?;
+            let split = Split::new(command, rest, &[], &[NO_WAIT, JSON])?;
             let (name, wait) = (split.exactly(command, machine, 1)?[0], !split.has(NO_WAIT));
-            Ok(if command == "start" {
+            let cmd = if command == "start" {
                 Command::Start { name, wait }
             } else {
                 Command::Install { name, wait }
-            })
+            };
+            Ok(with_json(cmd, &split))
         }
         "snapshots" => {
-            let split = Split::new(command, rest, &[], &[])?;
-            Ok(Command::Snapshots(split.exactly(command, machine, 1)?[0]))
+            let split = Split::new(command, rest, &[], &[JSON])?;
+            Ok(with_json(Command::Snapshots(split.exactly(command, machine, 1)?[0]), &split))
         }
         "go-back" => {
-            let split = Split::new(command, rest, &[], &[YES])?;
+            let split = Split::new(command, rest, &[], &[YES, JSON])?;
             let words = match split.words.len() {
                 2 => &split.words[..],
                 _ => split.exactly(command, machine, 1)?,
             };
-            Ok(Command::GoBack { name: words[0], snapshot: words.get(1).copied(), yes: split.has(YES) })
+            let cmd =
+                Command::GoBack { name: words[0], snapshot: words.get(1).copied(), yes: split.has(YES) };
+            Ok(with_json(cmd, &split))
         }
         "take-snapshot" => {
-            let split = Split::new(command, rest, &[], &[])?;
+            let split = Split::new(command, rest, &[], &[JSON])?;
             let [name, snapshot] = split.exactly(command, "a machine and a name", 2)? else {
                 unreachable!("exactly two words")
             };
-            Ok(Command::TakeSnapshot { name, snapshot })
+            Ok(with_json(Command::TakeSnapshot { name, snapshot }, &split))
         }
         "delete-snapshot" => {
-            let split = Split::new(command, rest, &[], &[YES])?;
+            let split = Split::new(command, rest, &[], &[YES, JSON])?;
             let [name, snapshot] = split.exactly(command, "a machine and a snapshot", 2)? else {
                 unreachable!("exactly two words")
             };
-            Ok(Command::DeleteSnapshot { name, snapshot, yes: split.has(YES) })
+            Ok(with_json(Command::DeleteSnapshot { name, snapshot, yes: split.has(YES) }, &split))
         }
         "old-disk" => {
-            let split = Split::new(command, rest, &[], &[YES])?;
+            let split = Split::new(command, rest, &[], &[YES, JSON])?;
             let (name, change) = match *split.words.as_slice() {
                 [name] => (name, OldDiskChange::Show),
                 [name, "go-back"] => (name, OldDiskChange::GoBack),
                 [name, "forget"] => (name, OldDiskChange::Forget),
                 _ => return Err(mistake("old-disk needs a machine, and takes go-back or forget.")),
             };
-            Ok(Command::OldDisk { name, change, yes: split.has(YES) })
+            Ok(with_json(Command::OldDisk { name, change, yes: split.has(YES) }, &split))
         }
         "remove" => {
-            let split = Split::new(command, rest, &[], &[YES])?;
-            Ok(Command::Remove { name: split.exactly(command, machine, 1)?[0], yes: split.has(YES) })
+            let split = Split::new(command, rest, &[], &[YES, JSON])?;
+            let name = split.exactly(command, machine, 1)?[0];
+            Ok(with_json(Command::Remove { name, yes: split.has(YES) }, &split))
         }
         "export" => {
-            let split = Split::new(command, rest, &[], &[NO_WAIT])?;
+            let split = Split::new(command, rest, &[], &[NO_WAIT, JSON])?;
             let [name, file] = split.exactly(command, "a machine and a file", 2)? else {
                 unreachable!("exactly two words")
             };
-            Ok(Command::Export { name, file, wait: !split.has(NO_WAIT) })
+            Ok(with_json(Command::Export { name, file, wait: !split.has(NO_WAIT) }, &split))
         }
         "import" => {
-            let split = Split::new(command, rest, &[NAME], &[])?;
-            Ok(Command::Import { file: split.exactly(command, "a file", 1)?[0], name: split.value(NAME) })
+            let split = Split::new(command, rest, &[NAME], &[JSON])?;
+            let file = split.exactly(command, "a file", 1)?[0];
+            Ok(with_json(Command::Import { file, name: split.value(NAME) }, &split))
         }
         "duplicate" => {
-            let split = Split::new(command, rest, &[NAME], &[NO_WAIT, THROWAWAY, DELETE_WHEN_STOPPED])?;
+            let switches = [NO_WAIT, THROWAWAY, DELETE_WHEN_STOPPED, JSON];
+            let split = Split::new(command, rest, &[NAME], &switches)?;
             let name = split.exactly(command, machine, 1)?[0];
             let (copy, throwaway, wait) = (split.value(NAME), split.has(THROWAWAY), !split.has(NO_WAIT));
             let delete = split.has(DELETE_WHEN_STOPPED);
             if delete && !throwaway {
                 return Err(mistake("--delete-when-stopped is for a --throwaway copy."));
             }
-            Ok(Command::Duplicate { name, copy, throwaway, delete, wait })
+            Ok(with_json(Command::Duplicate { name, copy, throwaway, delete, wait }, &split))
         }
         "new" => {
-            let split = Split::new(command, rest, &NEW_OPTIONS, &[YES])?;
+            let split = Split::new(command, rest, &NEW_OPTIONS, &[YES, JSON])?;
             let windows_server_index = split.value("--windows-server-index");
             if windows_server_index.is_some() {
                 for option in ["--windows-server-index", "--iso", "--kind"] {
@@ -506,17 +540,17 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Command<'_>, Pr
                 backend: split.value("--backend"),
                 yes: split.has(YES),
             };
-            Ok(Command::New { name, options: Box::new(options) })
+            Ok(with_json(Command::New { name, options: Box::new(options) }, &split))
         }
         "set" => {
-            let split = Split::new(command, rest, &[], &[])?;
+            let split = Split::new(command, rest, &[], &[JSON])?;
             let [name, key, value] = split.exactly(command, "a machine, a setting and a value", 3)? else {
                 unreachable!("exactly three words")
             };
-            Ok(Command::Set { name, key, value })
+            Ok(with_json(Command::Set { name, key, value }, &split))
         }
         "forward" => {
-            let split = Split::new(command, rest, &[], &[])?;
+            let split = Split::new(command, rest, &[], &[JSON])?;
             let [name, what, protocol, host, guest] =
                 split.exactly(command, "a machine, add or remove, a protocol, and two ports", 5)?
             else {
@@ -527,21 +561,24 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Command<'_>, Pr
                 "remove" => Forwarding::Remove { protocol, host, guest },
                 other => return Err(mistake(format!("forward is add or remove, not {other}."))),
             };
-            Ok(Command::Forward { name, change })
+            Ok(with_json(Command::Forward { name, change }, &split))
         }
         "plugins" => parse_plugins(rest),
         "disk" => parse_disk(rest),
         "pci" => parse_pci(rest),
         "setup" => {
-            let split = Split::new(command, rest, &SETUP_OPTIONS, &[])?;
+            let split = Split::new(command, rest, &SETUP_OPTIONS, &[JSON])?;
             split.exactly(command, "", 0)?;
-            Ok(Command::Setup { driver: split.value("--driver"), card: split.value("--card") })
+            Ok(with_json(
+                Command::Setup { driver: split.value("--driver"), card: split.value("--card") },
+                &split,
+            ))
         }
         other => Err(mistake(format!("there is no command called {other}."))),
     }
 }
 
-fn parse_plugins(rest: &[String]) -> std::result::Result<Command<'_>, Problem> {
+fn parse_plugins(rest: &[String]) -> std::result::Result<Parsed<'_>, Problem> {
     let split = Split::new("plugins", rest, &[SHA256], &[JSON, YES])?;
     let (json, yes, sha256) = (split.has(JSON), split.has(YES), split.value(SHA256));
     if yes != sha256.is_some() && split.words.first() == Some(&"enable") {
@@ -553,16 +590,15 @@ fn parse_plugins(rest: &[String]) -> std::result::Result<Command<'_>, Problem> {
         return Err(mistake("plugins has --sha256 only for enable."));
     }
     let change = match *split.words.as_slice() {
-        ["list"] if !yes => PluginsChange::List { machine: None, json },
-        ["list", machine] if !yes => PluginsChange::List { machine: Some(machine), json },
-        ["install", folder] if !json && !yes => PluginsChange::Install { folder },
-        ["enable", machine, plugin] if !json => PluginsChange::Enable { machine, plugin, yes: sha256 },
-        ["disable", machine, plugin] if !json && !yes => PluginsChange::Disable { machine, plugin },
-        ["set", machine, plugin, key, value] if !json && !yes => {
-            PluginsChange::Set { machine, plugin, key, value }
-        }
-        ["remove", plugin] if !json => PluginsChange::Remove { plugin, yes },
+        ["list"] if !yes => PluginsChange::List { machine: None },
+        ["list", machine] if !yes => PluginsChange::List { machine: Some(machine) },
+        ["install", folder] if !yes => PluginsChange::Install { folder },
+        ["enable", machine, plugin] => PluginsChange::Enable { machine, plugin, yes: sha256 },
+        ["disable", machine, plugin] if !yes => PluginsChange::Disable { machine, plugin },
+        ["set", machine, plugin, key, value] if !yes => PluginsChange::Set { machine, plugin, key, value },
+        ["remove", plugin] => PluginsChange::Remove { plugin, yes },
         ["logs", machine, plugin] if !json && !yes => PluginsChange::Logs { machine, plugin },
+        ["logs", _, _] if json && !yes => return Err(mistake("plugins logs has no option --json.")),
         _ => {
             return Err(mistake(
                 "plugins needs list [MACHINE] [--json], install ZIP_OR_FOLDER, enable MACHINE PLUGIN [--yes --sha256 HASH], disable \
@@ -570,53 +606,59 @@ fn parse_plugins(rest: &[String]) -> std::result::Result<Command<'_>, Problem> {
             ));
         }
     };
-    Ok(Command::Plugins(change))
+    Ok(Parsed { command: Command::Plugins(change), json })
 }
 
-fn parse_disk(rest: &[String]) -> std::result::Result<Command<'_>, Problem> {
-    let split = Split::new("disk", rest, &[DISK_FOLDER], &[DELETE])?;
+fn parse_disk(rest: &[String]) -> std::result::Result<Parsed<'_>, Problem> {
+    let split = Split::new("disk", rest, &[DISK_FOLDER], &[DELETE, JSON])?;
     let folder = split.value(DISK_FOLDER);
     let delete = split.has(DELETE);
-    match split.words.as_slice() {
-        [name, "list"] if folder.is_none() && !delete => Ok(Command::Disk { name, change: DiskChange::List }),
-        [name, "add", gib] if !delete => Ok(Command::Disk { name, change: DiskChange::Add { gib, folder } }),
+    let json = split.has(JSON);
+    let command = match split.words.as_slice() {
+        [name, "list"] if folder.is_none() && !delete => Command::Disk { name, change: DiskChange::List },
+        [name, "add", gib] if !delete => Command::Disk { name, change: DiskChange::Add { gib, folder } },
         [name, "attach", path] if folder.is_none() && !delete => {
-            Ok(Command::Disk { name, change: DiskChange::Attach { path } })
+            Command::Disk { name, change: DiskChange::Attach { path } }
         }
         [name, "grow", path, gib] if folder.is_none() && !delete => {
-            Ok(Command::Disk { name, change: DiskChange::Grow { path, gib } })
+            Command::Disk { name, change: DiskChange::Grow { path, gib } }
         }
         [name, "remove", path] if folder.is_none() => {
-            Ok(Command::Disk { name, change: DiskChange::Remove { path, delete } })
+            Command::Disk { name, change: DiskChange::Remove { path, delete } }
         }
-        _ => Err(mistake(
-            "disk needs a machine and list, add GIB [--folder PATH], attach PATH, grow PATH GIB, or remove PATH [--delete].",
-        )),
-    }
+        _ => {
+            return Err(mistake(
+                "disk needs a machine and list, add GIB [--folder PATH], attach PATH, grow PATH GIB, or remove PATH [--delete].",
+            ));
+        }
+    };
+    Ok(Parsed { command, json })
 }
 
-fn parse_pci(rest: &[String]) -> std::result::Result<Command<'_>, Problem> {
-    let split = Split::new("pci", rest, &[], &[])?;
+fn parse_pci(rest: &[String]) -> std::result::Result<Parsed<'_>, Problem> {
+    let split = Split::new("pci", rest, &[], &[JSON])?;
+    let json = split.has(JSON);
     let change = match *split.words.as_slice() {
         ["list"] => PciChange::List { machine: None },
         ["list", machine] => PciChange::List { machine: Some(machine) },
         ["add", machine, bdf] => PciChange::Add { machine, bdf },
         ["remove", machine, bdf] => PciChange::Remove { machine, bdf },
-        ["setup", bdf] => PciChange::Setup { bdf },
+        ["setup", bdf] if !json => PciChange::Setup { bdf },
+        ["setup", _] => return Err(mistake("pci setup has no option --json.")),
         _ => {
             return Err(mistake(
                 "pci needs list [MACHINE], add MACHINE BDF, remove MACHINE BDF, or setup BDF.",
             ));
         }
     };
-    Ok(Command::Pci(change))
+    Ok(Parsed { command: Command::Pci(change), json })
 }
 
 #[test]
 fn server_selection_requires_one_unambiguous_disc_kind_and_index() {
     let args =
         ["new", "vm", "--iso", "a.iso", "--kind", "windows", "--windows-server-index", "4"].map(String::from);
-    let Command::New { options, .. } = parse(&args).unwrap() else { panic!() };
+    let Command::New { options, .. } = parse(&args).unwrap().command else { panic!() };
     assert_eq!(options.windows_server_index, Some("4"));
     for (key, value) in [("--windows-server-index", "2"), ("--iso", "b.iso"), ("--kind", "plain")] {
         let mut repeated = args.to_vec();

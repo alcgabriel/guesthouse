@@ -30,10 +30,34 @@ fn watching_real_tasks(context: &mut Context) {
     context.processes = "/proc".into();
 }
 
+/// Waits for a task that was started with `--no-wait`, as the next one is refused while it runs.
+fn wait_for_the_task(context: &Context) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while crate::tasks::task_alive(context, &crate::tasks::read_task(context, None)) {
+        assert!(std::time::Instant::now() < end, "the task did not end");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 fn said(context: &Context, command: &str) -> (String, std::result::Result<(), Problem>) {
     let mut out = Vec::new();
     let result = run(context, &words(command), &mut out);
     (String::from_utf8(out).unwrap(), result)
+}
+
+fn said_io(context: &Context, command: &str) -> (String, String, std::result::Result<(), Problem>) {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let result = run_io(context, &words(command), &mut out, &mut err);
+    (String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap(), result)
+}
+
+fn said_args(context: &Context, arguments: &[&str]) -> (String, String, std::result::Result<(), Problem>) {
+    let args: Vec<String> = arguments.iter().map(|word| (*word).to_owned()).collect();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let result = run_io(context, &args, &mut out, &mut err);
+    (String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap(), result)
 }
 
 fn usage_of(command: &str) -> String {
@@ -340,6 +364,7 @@ mod copies_tests;
 mod drive_tests;
 mod host_ram_tests;
 mod idle_tests;
+mod json_tests;
 mod launcher_tests;
 mod making_tests;
 mod modes_tests;
@@ -347,6 +372,7 @@ mod open_tests;
 mod pause_tests;
 mod plugins_tests;
 mod recipes_tests;
+mod set_json_tests;
 mod settings_tests;
 mod share_tests;
 mod snapshots_tests;
