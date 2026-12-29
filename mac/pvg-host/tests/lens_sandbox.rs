@@ -517,12 +517,19 @@ fn seatbelt_child_and_unconfined_parent_concurrent_cap_enforcement() {
         let rows = rows(&text, CAP_VM);
         let of = |pid: u32| rows.iter().filter(move |row| row.pid == pid);
         let (ours, theirs) = (of(std::process::id()).count(), of(child_pid).count());
-        assert_eq!(ours as u64, parent_count);
+        let ours_events = of(std::process::id()).filter(|row| row.kind != "log.full").count();
+        assert_eq!(ours_events as u64, parent_count);
         assert!(theirs >= 1, "nothing from the sandboxed child:\n{text}");
         assert_eq!(ours + theirs, rows.len(), "a row of neither writer:\n{text}");
         for pid in [std::process::id(), child_pid] {
-            for (row, n) in of(pid).zip(1..) {
+            let pid_rows: Vec<_> = of(pid).collect();
+            let total = pid_rows.len();
+            for (idx, (row, n)) in pid_rows.into_iter().zip(1..).enumerate() {
                 assert_eq!(row.seq, n, "rows lost or out of order:\n{text}");
+                if idx + 1 == total && row.kind == "log.full" {
+                    assert_eq!(row.number("max_bytes"), Some(CAP), "{text}");
+                    continue;
+                }
                 if n % 2 == 0 {
                     assert_eq!((row.kind, row.number("paused_ms")), ("vm.pause", Some(n)), "{text}");
                 } else {
@@ -531,6 +538,8 @@ fn seatbelt_child_and_unconfined_parent_concurrent_cap_enforcement() {
                 }
             }
         }
+        assert_eq!(rows.last().map(|r| r.kind), Some("log.full"), "missing closing log.full:\n{text}");
+        assert_eq!(rows.iter().filter(|r| r.kind == "log.full").count(), 1, "duplicate log.full:\n{text}");
     }
 }
 

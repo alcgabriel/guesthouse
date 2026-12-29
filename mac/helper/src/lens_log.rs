@@ -10,9 +10,10 @@
 //! 4096 UTF-8 bytes (excluding the trailing newline), coordinated via a bounded exclusive `flock`
 //! on the open descriptor plus a single `O_APPEND` `write(2)` syscall, and total file growth stops
 //! cleanly at `max_bytes` (default 16 MiB) across all writers. For logs at or above 8 MiB,
-//! high-rate `gpu.present` and periodic `gpu.vram` rows stop at 75% of the cap (12 MiB of 16 MiB)
-//! with a single truncation notice so faults, queue stalls, cap-exceedance events, and VM pause
-//! transitions retain dedicated headroom.
+//! high-rate `gpu.present` rows stop at 75% of the cap (12 MiB of 16 MiB) with a single
+//! `log.reduced` notice so `gpu.vram`, faults, queue stalls, cap-exceedance events, and VM pause
+//! transitions retain dedicated headroom. Room for one closing `log.full` line is reserved from
+//! log open.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions, Permissions};
@@ -34,13 +35,19 @@ const FLOCK_WAIT_LIMIT: Duration = Duration::from_millis(100);
 const FLOCK_INITIAL_BACKOFF: Duration = Duration::from_micros(250);
 const FLOCK_MAX_BACKOFF: Duration = Duration::from_millis(2);
 const TAIL_INSPECT_BYTES: u64 = 64 * 1024;
-const TRUNCATED_MARKER_NEEDLE: &[u8] = b"\"layer\":\"truncated\"";
+const PRESENT_KIND: &str = "gpu.present";
+const LOG_REDUCED_KIND: &str = "log.reduced";
+const LOG_FULL_KIND: &str = "log.full";
+const REDUCED_MARKER_NEEDLE: &[u8] = b"\"kind\":\"log.reduced\"";
+const LEGACY_TRUNCATED_MARKER_NEEDLE: &[u8] = b"\"layer\":\"truncated\"";
+const FULL_MARKER_NEEDLE: &[u8] = b"\"kind\":\"log.full\"";
 
 #[derive(Default)]
 struct InodeCoord {
     next_seq: u64,
     damaged: bool,
     truncated_emitted: bool,
+    full_emitted: bool,
 }
 
 fn inode_table() -> &'static Mutex<HashMap<(u64, u64), InodeCoord>> {
@@ -156,8 +163,10 @@ pub struct LensLog {
     tail_verified: bool,
     marker_scanned: bool,
     max_bytes: u64,
+    event_limit: u64,
     high_rate_cap: u64,
     high_rate_truncated: bool,
+    full_emitted: bool,
     damaged: bool,
     warned_error: bool,
 }
@@ -243,6 +252,7 @@ impl LensLog {
         let mut repaired = false;
         let mut tail_damaged = false;
         let mut marker_seen = false;
+        let mut full_seen = false;
         if written_bytes > 0 {
             let outcome = inspect_and_repair_tail(&mut file, max_bytes);
             written_bytes = outcome.len;
@@ -251,9 +261,14 @@ impl LensLog {
             repaired = outcome.repaired;
             tail_damaged = outcome.damaged;
             marker_seen = outcome.marker_seen;
+            full_seen = outcome.full_seen;
         }
+        let vm_escaped = escape_json(vm_name);
+        let pid = std::process::id();
+        let reserve = max_full_line_bytes(pid, &vm_escaped, max_bytes);
+        let event_limit = max_bytes.saturating_sub(reserve);
         let high_rate_cap = default_present_cap(max_bytes);
-        let (next_id, high_rate_truncated, damaged) = {
+        let (next_id, high_rate_truncated, full_emitted, damaged) = {
             let mut table = inode_table().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let entry = table.entry(inode).or_default();
             if repaired {
@@ -265,21 +280,26 @@ impl LensLog {
             if marker_seen {
                 entry.truncated_emitted = true;
             }
+            if full_seen {
+                entry.full_emitted = true;
+            }
             entry.next_seq = entry.next_seq.max(start_seq.max(1));
-            (entry.next_seq, entry.truncated_emitted, entry.damaged)
+            (entry.next_seq, entry.truncated_emitted, entry.full_emitted, entry.damaged)
         };
         Ok(Self {
             file,
             inode,
-            vm_escaped: escape_json(vm_name),
-            pid: std::process::id(),
+            vm_escaped,
+            pid,
             next_id,
             written_bytes,
             tail_verified,
-            marker_scanned: marker_scanned || high_rate_truncated,
+            marker_scanned: marker_scanned || (high_rate_truncated && full_emitted),
             max_bytes,
+            event_limit,
             high_rate_cap,
             high_rate_truncated,
+            full_emitted,
             damaged,
             warned_error: false,
         })
@@ -290,9 +310,8 @@ impl LensLog {
         self.inode
     }
 
-    /// Overrides the byte ceiling after which high-rate `gpu.present` and periodic `gpu.vram`
-    /// events stop so higher-priority diagnostic events retain the remaining budget up to
-    /// `max_bytes`.
+    /// Overrides the byte ceiling after which high-rate `gpu.present` events stop so `gpu.vram`
+    /// and higher-priority diagnostic events retain the remaining budget up to `max_bytes`.
     pub fn with_present_cap(mut self, present_cap: u64) -> Self {
         self.high_rate_cap = present_cap.min(self.max_bytes);
         self
@@ -304,8 +323,11 @@ impl LensLog {
 
     /// Writes `item` while waiting at most `lock_budget` for the cross-process file lock.
     pub fn write_event_with_lock_budget(&mut self, item: StampedEvent, lock_budget: Duration) -> bool {
-        let is_high_rate = matches!(item.event, LensEvent::GpuPresent { .. } | LensEvent::GpuVram { .. });
-        if self.damaged || self.written_bytes >= self.max_bytes || (is_high_rate && self.high_rate_truncated)
+        let is_high_rate = matches!(item.event, LensEvent::GpuPresent { .. });
+        if self.damaged
+            || self.full_emitted
+            || self.written_bytes >= self.max_bytes
+            || (is_high_rate && self.high_rate_truncated)
         {
             return false;
         }
@@ -366,14 +388,15 @@ impl LensLog {
         self.next_id = entry.next_seq;
     }
 
-    fn sync_shared_state(&mut self) -> (u64, bool, bool) {
+    fn sync_shared_state(&mut self) -> (u64, bool, bool, bool) {
         let mut table = inode_table().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let entry = table.entry(self.inode).or_default();
         entry.next_seq = entry.next_seq.max(self.next_id.max(1));
         self.next_id = entry.next_seq;
         self.damaged |= entry.damaged;
         self.high_rate_truncated |= entry.truncated_emitted;
-        (self.next_id, self.damaged, self.high_rate_truncated)
+        self.full_emitted |= entry.full_emitted;
+        (self.next_id, self.damaged, self.high_rate_truncated, self.full_emitted)
     }
 
     fn advance_shared_seq(&mut self, next_seq: u64) {
@@ -393,6 +416,12 @@ impl LensLog {
         self.high_rate_truncated = true;
         let mut table = inode_table().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         table.entry(self.inode).or_default().truncated_emitted = true;
+    }
+
+    fn mark_shared_full(&mut self) {
+        self.full_emitted = true;
+        let mut table = inode_table().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        table.entry(self.inode).or_default().full_emitted = true;
     }
 
     fn format_record(&self, id: u64, ts_ns: u64, kind: &str, data_json: &str) -> String {
@@ -438,8 +467,8 @@ impl LensLog {
                 return false;
             }
         };
-        let (id, damaged, truncated) = self.sync_shared_state();
-        if damaged || (is_high_rate && truncated) {
+        let (id, damaged, truncated, full) = self.sync_shared_state();
+        if damaged || full || (is_high_rate && truncated) {
             return false;
         }
         let line = self.format_record(id, ts_ns, kind, data_json);
@@ -475,8 +504,22 @@ impl LensLog {
                 }
             }
         }
-        if current_len >= self.max_bytes {
-            self.written_bytes = self.max_bytes;
+        if !self.marker_scanned && current_len > 0 {
+            let fd = self.file.as_raw_fd();
+            self.marker_scanned = true;
+            let (reduced_seen, full_seen) = file_marker_flags(fd, current_len.min(self.max_bytes));
+            if reduced_seen {
+                self.mark_shared_truncated();
+            }
+            if full_seen {
+                self.mark_shared_full();
+                self.written_bytes = current_len;
+                return false;
+            }
+        }
+        if current_len >= self.event_limit {
+            self.emit_full_marker(id, ts_ns, current_len, &mut write_raw, &mut truncate_to);
+            self.mark_shared_full();
             return false;
         }
         if is_high_rate
@@ -484,32 +527,27 @@ impl LensLog {
             && (current_len >= self.high_rate_cap
                 || current_len.saturating_add(line.len() as u64) > self.high_rate_cap)
         {
-            // If open-time inspection could not acquire the lock, scan now under `flock` before
-            // emitting so a restarted helper never duplicates an already-persisted notice.
-            if !self.marker_scanned {
-                let fd = self.file.as_raw_fd();
-                self.marker_scanned = true;
-                if current_len > 0 && file_contains_truncated_marker(fd, current_len.min(self.max_bytes)) {
+            if !self.high_rate_truncated {
+                let emitted =
+                    self.emit_reduced_marker(id, ts_ns, current_len, &mut write_raw, &mut truncate_to);
+                if emitted || self.damaged {
                     self.mark_shared_truncated();
-                    self.written_bytes = current_len;
-                    return false;
+                } else if current_len >= self.event_limit {
+                    self.emit_full_marker(id, ts_ns, current_len, &mut write_raw, &mut truncate_to);
+                    self.mark_shared_full();
                 }
-            }
-            if self.emit_high_rate_truncated_marker(id, ts_ns, current_len, &mut write_raw, &mut truncate_to)
-                || self.damaged
-            {
-                self.mark_shared_truncated();
             }
             return false;
         }
-        if current_len.saturating_add(line.len() as u64) > self.max_bytes {
-            self.written_bytes = current_len;
+        if current_len.saturating_add(line.len() as u64) > self.event_limit {
+            self.emit_full_marker(id, ts_ns, current_len, &mut write_raw, &mut truncate_to);
+            self.mark_shared_full();
             return false;
         }
         self.commit_line(id, current_len, line.as_bytes(), &mut write_raw, &mut truncate_to)
     }
 
-    fn emit_high_rate_truncated_marker<FW, FT>(
+    fn emit_reduced_marker<FW, FT>(
         &mut self,
         id: u64,
         ts_ns: u64,
@@ -521,16 +559,35 @@ impl LensLog {
         FW: FnMut(&[u8]) -> Result<(), (usize, io::Error)>,
         FT: FnMut(u64) -> io::Result<()>,
     {
-        let data = format!(
-            "{{\"layer\":\"truncated\",\"reason\":\"present_budget_reached\",\
-             \"present_budget_bytes\":{},\"max_file_bytes\":{}}}",
-            self.high_rate_cap, self.max_bytes
-        );
-        let marker = self.format_record(id, ts_ns, "gpu.present", &data);
+        let data = format!("{{\"left_out\":[\"{PRESENT_KIND}\"],\"max_bytes\":{}}}", self.max_bytes);
+        let marker = self.format_record(id, ts_ns, LOG_REDUCED_KIND, &data);
+        if marker.len() - 1 > MAX_EVENT_LINE_BYTES
+            || current_len.saturating_add(marker.len() as u64) > self.event_limit
+        {
+            return false;
+        }
+        self.commit_line(id, current_len, marker.as_bytes(), write_raw, truncate_to)
+    }
+
+    fn emit_full_marker<FW, FT>(
+        &mut self,
+        id: u64,
+        ts_ns: u64,
+        current_len: u64,
+        write_raw: &mut FW,
+        truncate_to: &mut FT,
+    ) -> bool
+    where
+        FW: FnMut(&[u8]) -> Result<(), (usize, io::Error)>,
+        FT: FnMut(u64) -> io::Result<()>,
+    {
+        let data = format!("{{\"max_bytes\":{}}}", self.max_bytes);
+        let marker = self.format_record(id, ts_ns, LOG_FULL_KIND, &data);
         if marker.len() - 1 > MAX_EVENT_LINE_BYTES
             || current_len.saturating_add(marker.len() as u64) > self.max_bytes
         {
-            return true;
+            self.written_bytes = current_len;
+            return false;
         }
         self.commit_line(id, current_len, marker.as_bytes(), write_raw, truncate_to)
     }
@@ -581,6 +638,7 @@ struct TailInspect {
     repaired: bool,
     damaged: bool,
     marker_seen: bool,
+    full_seen: bool,
 }
 
 fn pread_exact(fd: libc::c_int, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
@@ -638,18 +696,33 @@ where
 
 /// Scans `[0, scan_len)` in bounded chunks via `pread` for an existing high-rate truncation
 /// notice so helper restarts never emit duplicates even after > 64 KiB of later diagnostics.
-fn file_contains_truncated_marker(fd: libc::c_int, scan_len: u64) -> bool {
-    let needle = TRUNCATED_MARKER_NEEDLE;
-    let overlap = needle.len().saturating_sub(1);
+fn file_marker_flags(fd: libc::c_int, scan_len: u64) -> (bool, bool) {
+    let max_needle =
+        REDUCED_MARKER_NEEDLE.len().max(LEGACY_TRUNCATED_MARKER_NEEDLE.len()).max(FULL_MARKER_NEEDLE.len());
+    let overlap = max_needle.saturating_sub(1);
+    let mut reduced_seen = false;
+    let mut full_seen = false;
     let mut offset = 0u64;
     let mut buf = vec![0u8; TAIL_INSPECT_BYTES as usize];
     while offset < scan_len {
         let chunk = (scan_len - offset).min(TAIL_INSPECT_BYTES) as usize;
         if pread_exact(fd, offset, &mut buf[..chunk]).is_err() {
-            return false;
+            return (reduced_seen, full_seen);
         }
-        if buf[..chunk].windows(needle.len()).any(|w| w == needle) {
-            return true;
+        let slice = &buf[..chunk];
+        if !reduced_seen
+            && (slice.windows(REDUCED_MARKER_NEEDLE.len()).any(|w| w == REDUCED_MARKER_NEEDLE)
+                || slice
+                    .windows(LEGACY_TRUNCATED_MARKER_NEEDLE.len())
+                    .any(|w| w == LEGACY_TRUNCATED_MARKER_NEEDLE))
+        {
+            reduced_seen = true;
+        }
+        if !full_seen && slice.windows(FULL_MARKER_NEEDLE.len()).any(|w| w == FULL_MARKER_NEEDLE) {
+            full_seen = true;
+        }
+        if reduced_seen && full_seen {
+            break;
         }
         let next = offset.saturating_add(chunk as u64);
         if next >= scan_len {
@@ -657,11 +730,22 @@ fn file_contains_truncated_marker(fd: libc::c_int, scan_len: u64) -> bool {
         }
         offset = next.saturating_sub(overlap as u64);
     }
-    false
+    (reduced_seen, full_seen)
+}
+
+fn max_full_line_bytes(pid: u32, vm_escaped: &str, max_bytes: u64) -> u64 {
+    format!(
+        "{{\"id\":\"h{pid}-{}\",\"ts_ns\":{},\"guest_ts_ns\":null,\"source\":\"host\",\
+         \"vm\":\"{vm_escaped}\",\"kind\":\"{LOG_FULL_KIND}\",\"pid\":null,\"proc\":null,\
+         \"data\":{{\"max_bytes\":{max_bytes}}}}}\n",
+        u64::MAX,
+        u64::MAX,
+    )
+    .len() as u64
 }
 
 /// Inspects the existing log under `flock` on open: repairs any incomplete trailing fragment and
-/// checks whether a high-rate truncation marker already exists anywhere in the file.
+/// checks whether `log.reduced` (or legacy `layer:"truncated"`) or `log.full` already exists.
 fn inspect_and_repair_tail(file: &mut File, max_bytes: u64) -> TailInspect {
     let fallback_len = file.metadata().map_or(0, |m| m.len());
     let fd = file.as_raw_fd();
@@ -673,6 +757,7 @@ fn inspect_and_repair_tail(file: &mut File, max_bytes: u64) -> TailInspect {
             repaired: false,
             damaged: false,
             marker_seen: false,
+            full_seen: false,
         };
     };
     let Ok(cur_len) = file.seek(SeekFrom::End(0)) else {
@@ -683,6 +768,7 @@ fn inspect_and_repair_tail(file: &mut File, max_bytes: u64) -> TailInspect {
             repaired: false,
             damaged: false,
             marker_seen: false,
+            full_seen: false,
         };
     };
     if cur_len == 0 {
@@ -693,6 +779,7 @@ fn inspect_and_repair_tail(file: &mut File, max_bytes: u64) -> TailInspect {
             repaired: false,
             damaged: false,
             marker_seen: false,
+            full_seen: false,
         };
     }
     let (clean_len, verified, repaired, damaged) =
@@ -700,8 +787,9 @@ fn inspect_and_repair_tail(file: &mut File, max_bytes: u64) -> TailInspect {
             Ok(len) => (len, true, len < cur_len, false),
             Err(_) => (cur_len, false, false, true),
         };
-    let marker_seen = clean_len > 0 && file_contains_truncated_marker(fd, clean_len.min(max_bytes));
-    TailInspect { len: clean_len, verified, marker_scanned: true, repaired, damaged, marker_seen }
+    let (marker_seen, full_seen) =
+        if clean_len > 0 { file_marker_flags(fd, clean_len.min(max_bytes)) } else { (false, false) };
+    TailInspect { len: clean_len, verified, marker_scanned: true, repaired, damaged, marker_seen, full_seen }
 }
 
 fn default_present_cap(max_bytes: u64) -> u64 {
