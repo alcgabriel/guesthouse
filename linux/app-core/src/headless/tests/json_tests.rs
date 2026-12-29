@@ -726,10 +726,10 @@ fn duplicate_and_export_json_handle_no_wait_sweeps_and_replanned_copy_ids() {
     assert_eq!(no_wait["source_id"], source.id);
     assert_eq!(no_wait["provisional_copy_id"], "spare");
     assert!(no_wait.get("copy_id").is_none());
-    assert_eq!(no_wait["copy_name"], "Spare");
-    assert_eq!(no_wait["throwaway"], false);
+    assert_eq!((no_wait["copy_name"].as_str(), &no_wait["throwaway"]), (Some("Spare"), &false.into()));
     assert_eq!(no_wait["waited"], false);
     assert!(err.contains("This copies ") || err.contains("Its disk of "), "stderr={err:?}");
+    wait_for_the_task(&context);
 
     // Waited duplicate resolves the actual created machine id even when the task replans to another id.
     context.make_run_folder(None).unwrap();
@@ -739,7 +739,7 @@ fn duplicate_and_export_json_handle_no_wait_sweeps_and_replanned_copy_ids() {
         format!(
             "#!/bin/sh\ntries=0\nuntil grep -Eq '\"pid\": ?'$$'[,}}]' '{r}' 2>/dev/null || [ $tries -ge 100 ]; do\n  \
              sleep 0.05\n  tries=$((tries + 1))\ndone\n{body}\n\
-             echo '{{\"action\":\"duplicate\",\"machine\":\"office-pc\"}}' > '{r}'\n",
+             echo '{{\"action\":\"duplicate\",\"machine\":\"office-pc\"}}' > '{r}.new'\nmv '{r}.new' '{r}'\n",
             r = record.display(),
         )
     };
@@ -760,8 +760,7 @@ fn duplicate_and_export_json_handle_no_wait_sweeps_and_replanned_copy_ids() {
     let (waited, err) = json_ok(&context, "duplicate office-pc --name Spare --json");
     assert_eq!(waited["copy_id"], "spare-2");
     assert!(waited.get("provisional_copy_id").is_none());
-    assert_eq!(waited["copy_name"], "Spare");
-    assert_eq!(waited["throwaway"], false);
+    assert_eq!((waited["copy_name"].as_str(), &waited["throwaway"]), (Some("Spare"), &false.into()));
     assert_eq!(waited["waited"], true);
     assert!(err.contains("This copies ") || err.contains("Its disk of "), "stderr={err:?}");
 
@@ -787,8 +786,7 @@ fn duplicate_and_export_json_handle_no_wait_sweeps_and_replanned_copy_ids() {
     assert_eq!((&ambig2["error"], msg.contains("2 new copies")), (&"failed".into(), true));
 
     // Inherited throwaway=true from source without --throwaway is reported for --no-wait and waited.
-    let mut source = source;
-    source.throwaway = true;
+    let source = Machine { throwaway: true, ..source };
     source.save(&context).unwrap();
     scratch.program("program/guesthouse-task", "#!/bin/sh\nexit 0\n");
     let (ta_nowait, _) = json_ok(&context, "duplicate office-pc --name Ephemeral --no-wait --json");
@@ -796,6 +794,7 @@ fn duplicate_and_export_json_handle_no_wait_sweeps_and_replanned_copy_ids() {
         (&ta_nowait["provisional_copy_id"], &ta_nowait["throwaway"]),
         (&"ephemeral".into(), &true.into())
     );
+    wait_for_the_task(&context);
 
     let ta_body = format!(
         "{}\necho '10:00:00 office-pc was copied to ephemeral-2' >> '{}'",
@@ -813,7 +812,7 @@ fn duplicate_and_export_json_handle_no_wait_sweeps_and_replanned_copy_ids() {
     let export_file = scratch.path("office.guesthouse");
     let export_script = format!(
         "#!/bin/sh\ntries=0\nuntil grep -Eq '\"pid\": ?'$$'[,}}]' '{record}' 2>/dev/null || [ $tries -ge 100 ]; do\n  \
-         sleep 0.05\n  tries=$((tries + 1))\ndone\necho '{{\"action\":\"export\",\"machine\":\"office-pc\"}}' > '{record}'\n",
+         sleep 0.05\n  tries=$((tries + 1))\ndone\necho '{{\"action\":\"export\",\"machine\":\"office-pc\"}}' > '{record}.new'\nmv '{record}.new' '{record}'\n",
         record = record.display(),
     );
     scratch.program("program/guesthouse-task", &export_script);
@@ -822,6 +821,7 @@ fn duplicate_and_export_json_handle_no_wait_sweeps_and_replanned_copy_ids() {
     assert_eq!((&exp_nowait["id"], &exp_nowait["waited"]), (&"office-pc".into(), &false.into()));
     assert_eq!(exp_nowait["file"], export_file.display().to_string());
     assert!(!err.is_empty(), "export cost should route to stderr");
+    wait_for_the_task(&context);
 
     let (exp_wait, _) = json_ok(&context, &format!("export office-pc {} --json", export_file.display()));
     assert_eq!((&exp_wait["id"], &exp_wait["waited"]), (&"office-pc".into(), &true.into()));
