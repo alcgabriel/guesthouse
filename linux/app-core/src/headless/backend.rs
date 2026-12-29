@@ -1,6 +1,7 @@
 //! What runs a machine: `set MACHINE backend native|qemu`, and `old-disk` for what a switch keeps. The work
 //! is a task's, as it can take minutes and nothing else may happen to the machine meanwhile.
 
+use super::json_out::{Output, non_empty};
 use super::make::read_backend;
 use super::run_task_with;
 use crate::backend_switch::{FORGET_TASK, PUT_BACK_TASK, SWITCH_TASK};
@@ -9,6 +10,7 @@ use crate::failure::{Failure, Result};
 use crate::machine::{Machine, load};
 use crate::old_disk::{NONE_KEPT, Setup, going_to, old_disk};
 use crate::vmm_backend::VmmBackend;
+use serde_json::{Map, Value, json};
 use std::io::Write;
 
 pub(super) const SETTING: &str = "backend";
@@ -32,8 +34,8 @@ fn run(
     machine: &Machine,
     (action, words): (&str, &[&str]),
     did: impl Fn(&Machine, &Machine) -> bool,
-    out: &mut dyn Write,
-) -> Result<Machine> {
+    out: &mut Output<'_>,
+) -> Result<(Machine, Option<String>)> {
     let before = load(context, &machine.id)?;
     let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
     let said = run_task_with(context, machine, action, &words, true, out)?.unwrap_or_default().error;
@@ -42,19 +44,36 @@ fn run(
         return Err(Failure(said));
     }
     if !said.is_empty() {
-        writeln!(out, "Note: {said}")?;
+        writeln!(out.progress(), "Note: {said}")?;
     }
-    Ok(after)
+    Ok((after, non_empty(&said).map(str::to_owned)))
 }
 
-pub(super) fn set(context: &Context, machine: &Machine, word: &str, out: &mut dyn Write) -> Result<()> {
+pub(super) fn set(context: &Context, machine: &Machine, word: &str, out: &mut Output<'_>) -> Result<()> {
     let to = read_backend(SETTING, word)?;
-    let after = run(context, machine, (SWITCH_TASK, &[to.as_str()]), |before, after| before != after, out)?;
+    let (after, note) =
+        run(context, machine, (SWITCH_TASK, &[to.as_str()]), |before, after| before != after, out)?;
     if after.vmm_backend != to {
         return Err(Failure(format!("{} was not switched. The log has more.", machine.name)));
     }
-    writeln!(out, "{} runs on {} from its next start.", machine.name, name_of(to))?;
-    say_kept(&after, context, out)
+    if out.is_json() {
+        return out.write_json(&json!({
+            "id": machine.id,
+            "name": machine.name,
+            "setting": SETTING,
+            "value": to.as_str(),
+            "note": note,
+            "old_disks": kept_disks(context, &after),
+        }));
+    }
+    let mut plain = out.plain();
+    writeln!(plain, "{} runs on {} from its next start.", machine.name, name_of(to))?;
+    say_kept(&after, context, &mut plain)
+}
+
+/// The disks a switch kept, or `None` if there was no switch.
+fn kept_disks(context: &Context, machine: &Machine) -> Option<Vec<String>> {
+    old_disk(context, machine).map(|old| old.kept.disks().map(str::to_owned).collect())
 }
 
 /// What the machine keeps from before a switch, if it does.
@@ -78,20 +97,30 @@ pub(super) fn old(
     machine: &Machine,
     change: OldDiskChange,
     yes: bool,
-    out: &mut dyn Write,
+    out: &mut Output<'_>,
 ) -> Result<()> {
     let name = &machine.name;
     let old = old_disk(context, machine).ok_or_else(|| Failure::new(NONE_KEPT))?;
     // A going back that was cut short goes on to where it was going, and not back again.
     let to =
         going_to(context, machine).filter(|_| change == OldDiskChange::GoBack).unwrap_or(old.kept.clone());
+    let disk_list: Vec<String> = to.disks().map(str::to_owned).collect();
     let (disks, runs) = (listed(&to), name_of(to.backend));
     match change {
         OldDiskChange::Show => {
-            Ok(writeln!(out, "{name} ran on {runs} before, and what it had there is kept: {disks}.")?)
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": name,
+                    "backend": to.backend.as_str(),
+                    "disks": disk_list,
+                }));
+            }
+            Ok(writeln!(out.plain(), "{name} ran on {runs} before, and what it had there is kept: {disks}.")?)
         }
         OldDiskChange::GoBack if !yes => {
-            let left = match old.left_by_going_back(machine)[..] {
+            let left_items = old.left_by_going_back(machine);
+            let left = match left_items[..] {
                 [] => String::new(),
                 ref left => {
                     format!(
@@ -100,36 +129,83 @@ pub(super) fn old(
                     )
                 }
             };
-            Err(Failure(format!(
+            let message = format!(
                 "{name} goes back to {runs} and to {disks}, as they were before the switch. What was done on \
                  it since is not in there. It stays in {}, which is kept in its place.{left} {ASK_AGAIN}",
                 machine.disk
-            )))
+            );
+            let mut fields = Map::new();
+            fields.insert("id".to_owned(), json!(machine.id));
+            fields.insert("name".to_owned(), json!(name));
+            fields.insert("backend".to_owned(), json!(to.backend.as_str()));
+            fields.insert("disks".to_owned(), json!(disk_list));
+            fields.insert("current_disk".to_owned(), json!(machine.disk));
+            fields.insert("left_behind".to_owned(), json!(left_items));
+            out.confirm(fields, message)
         }
         OldDiskChange::GoBack => {
-            let after =
+            let (after, note) =
                 run(context, machine, (PUT_BACK_TASK, &[&to.disk]), |_, after| after.disk == to.disk, out)?;
-            writeln!(out, "{name} is back on {runs}.")?;
-            let kept = old_disk(context, &after).map_or(String::new(), |old| listed(&old.kept));
-            Ok(writeln!(out, "What it had meanwhile is kept: {kept}.")?)
+            let kept_list = kept_disks(context, &after).unwrap_or_default();
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": name,
+                    "backend": to.backend.as_str(),
+                    "kept_disks": kept_list,
+                    "note": note,
+                }));
+            }
+            let mut plain = out.plain();
+            writeln!(plain, "{name} is back on {runs}.")?;
+            Ok(writeln!(plain, "What it had meanwhile is kept: {}.", kept_list.join(", "))?)
         }
         OldDiskChange::Forget => {
             let files = old.files(context, machine);
+            let files_json: Vec<Value> =
+                files.iter().map(|(file, gib)| json!({"path": file, "gib": gib})).collect();
             if !yes {
-                writeln!(out, "{name} would forget these, and can't go back to them then:")?;
-            }
-            for (file, gib) in &files {
-                writeln!(out, "  {file} ({gib:.1} GiB)")?;
-            }
-            if !yes {
-                return Err(Failure(format!(
+                if !out.is_json() {
+                    let mut plain = out.plain();
+                    writeln!(plain, "{name} would forget these, and can't go back to them then:")?;
+                    for (file, gib) in &files {
+                        writeln!(plain, "  {file} ({gib:.1} GiB)")?;
+                    }
+                }
+                let message = format!(
                     "None of them is deleted: do that yourself once you don't need them. What is kept with them, \
                      the firmware settings, the TPM and the notes, goes. {ASK_AGAIN}"
-                )));
+                );
+                let mut fields = Map::new();
+                fields.insert("id".to_owned(), json!(machine.id));
+                fields.insert("name".to_owned(), json!(name));
+                fields.insert("files".to_owned(), Value::Array(files_json));
+                return out.confirm(fields, message);
+            }
+            if !out.is_json() {
+                let mut plain = out.plain();
+                for (file, gib) in &files {
+                    writeln!(plain, "  {file} ({gib:.1} GiB)")?;
+                }
             }
             let asked = [machine.disk.as_str(), &old.kept.disk];
-            run(context, machine, (FORGET_TASK, &asked), |_, after| old_disk(context, after).is_none(), out)?;
-            Ok(writeln!(out, "{name} has forgotten them. They stay until you delete them.")?)
+            let (_, note) = run(
+                context,
+                machine,
+                (FORGET_TASK, &asked),
+                |_, after| old_disk(context, after).is_none(),
+                out,
+            )?;
+            if out.is_json() {
+                return out.write_json(&json!({
+                    "id": machine.id,
+                    "name": name,
+                    "forgotten": true,
+                    "files": files_json,
+                    "note": note,
+                }));
+            }
+            Ok(writeln!(out.plain(), "{name} has forgotten them. They stay until you delete them.")?)
         }
     }
 }
