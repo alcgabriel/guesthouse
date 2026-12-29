@@ -5,9 +5,9 @@
 //! the TPM, which Windows may have sealed its disk's key in. What would clash with the original
 //! while both run is new: the id, the MAC, and the agent's token, which both are moved to at their
 //! next start. Extra disks come along from the machine's own folders, and one that is anywhere else
-//! stays with the original. Host drives do too, as two guests can't share a whole drive, and so
-//! does the remote view's switch with its port on the network: the copy starts with it off, and
-//! gets a port of its own when it is turned on.
+//! stays with the original. Host drives and passed-through PCI devices do too, as two guests can't
+//! share a whole drive or PCI device, and so does the remote view's switch with its port on the
+//! network: the copy starts with it off, and gets a port of its own when it is turned on.
 
 use crate::actions::Task;
 use crate::context::Context;
@@ -98,6 +98,8 @@ pub struct DuplicatePlan {
     pub disks_left_out: Vec<String>,
     /// Host drives the original has, which the copy doesn't.
     pub drives_left_out: usize,
+    /// Passed-through PCI devices the original has, which the copy doesn't.
+    pub pci_devices_left_out: usize,
     /// A throwaway copy that's deleted once it has run and stopped.
     pub delete_when_stopped: bool,
 }
@@ -117,10 +119,13 @@ impl DuplicatePlan {
             let disks = self.disks_left_out.join(", ");
             cost.push_str(&format!(" Not copied, as they are outside the machine's folders: {disks}."));
         }
-        match self.drives_left_out {
-            0 => cost,
-            _ => format!("{cost} Host drives stay with the original."),
+        if self.drives_left_out > 0 {
+            cost.push_str(" Host drives stay with the original.");
         }
+        if self.pci_devices_left_out > 0 {
+            cost.push_str(" PCI devices stay with the original.");
+        }
+        cost
     }
 }
 
@@ -316,6 +321,7 @@ fn copy_of(context: &Context, source: &Machine, name: &str, throwaway: bool) -> 
         mac: unused_mac(context),
         drives: Vec::new(),
         system_drive: None,
+        pci_devices: Vec::new(),
         extra_disks,
         start_with_pc: false,
         throwaway: source.throwaway || throwaway,
@@ -446,6 +452,7 @@ pub fn plan_duplicate(
         disk_gib,
         disks_left_out: extra.filter(|disk| !is_in_own_folders(context, source, disk)).cloned().collect(),
         drives_left_out: source.drives.len(),
+        pci_devices_left_out: source.pci_devices.len(),
         delete_when_stopped: false,
     })
 }

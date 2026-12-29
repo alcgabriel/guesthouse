@@ -52,7 +52,9 @@ refresh_ubuntu() {
     if ! cp -a "$installed" "$staged" || ! cp -R "$here/." "$staged/"; then
         fail "copying the scripts failed"
     fi
-    rm -rf "$staged/__pycache__" "$installed"
+    rm -rf "$staged/__pycache__"
+    sync -f "$staged" # or a power cut soon after leaves only empty scripts, and none to put that right
+    rm -rf "$installed"
     mv "$staged" "$installed" || fail "putting the scripts in place failed"
     "$installed/first-boot.sh" --refresh || fail "installing the settings failed"
 }
@@ -72,6 +74,7 @@ rm -rf "$previous"
 # Running scripts keep reading their old files, as these are moved or removed, never written over.
 cp -a "$installed" "$previous" || fail "keeping a copy of the scripts failed"
 kept_a_copy=1
+echo unfinished > "$guest_files_marker" # no image's id, so a refresh that's cut off is done again
 if [ -n "$own_family" ]; then
     bash "$here/setup-own.sh" --refresh || fail "setup-own.sh --refresh failed"
 else
@@ -83,6 +86,7 @@ if builds_differently; then
     rm -f "$root"/lib/modules/*/updates/nvfwd/built-for
 fi
 rm -rf "$previous" "$guest_files_problem"
+sync -f "$installed" "$root/etc" # or a power cut soon after leaves empty files that count as refreshed
 echo "$new_id" > "$guest_files_marker"
 # logind reads its settings again; the rest take effect as each part starts.
 systemctl reload systemd-logind 2>/dev/null || true
