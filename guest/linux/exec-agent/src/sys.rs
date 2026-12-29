@@ -9,7 +9,7 @@ use std::ffi::{CStr, CString, NulError, OsString, c_char};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -522,9 +522,147 @@ pub fn open_start(folder: &Path) -> io::Result<OwnedFd> {
     File::options().read(true).custom_flags(flags).open(folder).map(OwnedFd::from)
 }
 
+/// Opens a starting folder for listing, by a path whose links are followed.
+pub fn open_start_dir(folder: &Path) -> io::Result<OwnedFd> {
+    File::options().read(true).custom_flags(libc::O_DIRECTORY).open(folder).map(OwnedFd::from)
+}
+
 /// Opens the folder of that name in `folder`. A link isn't one.
 pub fn open_folder_at(folder: BorrowedFd<'_>, name: &CStr) -> io::Result<OwnedFd> {
     open_at(folder, name, libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+}
+
+/// Opens the folder of that name in `folder` for listing and metadata operations. A link isn't one.
+pub fn open_dir_at(folder: BorrowedFd<'_>, name: &CStr) -> io::Result<OwnedFd> {
+    open_at(folder, name, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+}
+
+/// Lists all entry names in an open directory, excluding `.` and `..`.
+pub fn read_dir_names(dir: BorrowedFd<'_>) -> io::Result<Vec<CString>> {
+    read_dir_names_capped(dir, usize::MAX)
+}
+
+/// Lists at most `max_entries` entry names in an open directory, excluding `.` and `..`.
+pub fn read_dir_names_capped(dir: BorrowedFd<'_>, max_entries: usize) -> io::Result<Vec<CString>> {
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` came from a successful `fdopendir` and is closed once here.
+            unsafe { libc::closedir(self.0) };
+        }
+    }
+
+    if max_entries == 0 {
+        return Ok(Vec::new());
+    }
+    let dup = dir.try_clone_to_owned()?;
+    let raw = dup.into_raw_fd();
+    // SAFETY: `raw` is a valid duplicated descriptor owned by this call. On success `fdopendir`
+    // takes ownership and `DirGuard` closes it; on failure we reclaim and close it below.
+    let dirp = unsafe { libc::fdopendir(raw) };
+    if dirp.is_null() {
+        let error = io::Error::last_os_error();
+        // SAFETY: `fdopendir` failed, so ownership of `raw` stayed with us.
+        drop(unsafe { OwnedFd::from_raw_fd(raw) });
+        return Err(error);
+    }
+    let guard = DirGuard(dirp);
+    // SAFETY: `guard.0` is an open `DIR` owned exclusively by this call.
+    unsafe { libc::rewinddir(guard.0) };
+
+    let mut names = Vec::new();
+    while names.len() < max_entries {
+        // SAFETY: the thread's errno location is valid for the life of the thread.
+        unsafe { *libc::__errno_location() = 0 };
+        // SAFETY: `guard.0` is open and not shared across threads.
+        let entry = unsafe { libc::readdir(guard.0) };
+        if entry.is_null() {
+            // SAFETY: as above.
+            let error = unsafe { *libc::__errno_location() };
+            if error != 0 {
+                return Err(io::Error::from_raw_os_error(error));
+            }
+            break;
+        }
+        // SAFETY: `entry` is non-null from `readdir`, and `d_name` ends with a zero byte.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        names.push(name.to_owned());
+    }
+    Ok(names)
+}
+
+/// Makes a directory of that name in `folder` with the given permission bits.
+pub fn mkdir_at(folder: BorrowedFd<'_>, name: &CStr, mode: u32) -> io::Result<()> {
+    // SAFETY: the folder is open and the name ends with a zero byte.
+    check(unsafe { libc::mkdirat(folder.as_raw_fd(), name.as_ptr(), (mode & 0o777) as libc::mode_t) })
+}
+
+/// Removes an empty directory from `folder`.
+pub fn remove_dir_at(folder: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
+    // SAFETY: the folder is open and the name ends with a zero byte.
+    check(unsafe { libc::unlinkat(folder.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) })
+}
+
+/// Gives an entry in `folder` another name there without replacing anything already at `to`.
+///
+/// Fails with [`io::ErrorKind::Unsupported`] if the kernel or filesystem does not support atomic
+/// `RENAME_NOREPLACE`, rather than falling back to a racy non-atomic rename.
+pub fn rename_noreplace_at(folder: BorrowedFd<'_>, from: &CStr, to: &CStr) -> io::Result<()> {
+    let dir = folder.as_raw_fd();
+    // SAFETY: the folder is open, and both names end with a zero byte.
+    let answer = unsafe {
+        libc::syscall(libc::SYS_renameat2, dir, from.as_ptr(), dir, to.as_ptr(), libc::RENAME_NOREPLACE)
+    };
+    check_rename_noreplace(check_call(answer))
+}
+
+pub(crate) fn check_rename_noreplace(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) => {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "atomic no-replace rename (RENAME_NOREPLACE) is not supported on this filesystem",
+            ))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Sets the permission bits (`mode & 0o777`) on an open file or directory descriptor.
+pub fn chmod_fd(fd: BorrowedFd<'_>, mode: u32) -> io::Result<()> {
+    // SAFETY: the descriptor is open and the call only changes its permission bits.
+    check(unsafe { libc::fchmod(fd.as_raw_fd(), (mode & 0o777) as libc::mode_t) })
+}
+
+/// Makes an unreadable subdirectory owned by the caller `0o700` without following symlinks.
+///
+/// Opens the target with `O_PATH | O_DIRECTORY | O_NOFOLLOW` to pin its directory inode, then
+/// applies `chmod` through `/proc/self/fd/<fd>` so no path lookup or symlink traversal occurs.
+pub fn chmod_dir_at_owner_rwx(folder: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
+    let pinned = open_folder_at(folder, name)?;
+    let proc_path =
+        CString::new(format!("/proc/self/fd/{}", pinned.as_raw_fd())).expect("decimal fd has no zero byte");
+    // SAFETY: `proc_path` ends with a zero byte and refers directly to the pinned directory inode.
+    check(unsafe { libc::chmod(proc_path.as_ptr(), 0o700) })
+}
+
+/// Flushes buffered data and metadata of an open file or directory descriptor to disk.
+pub fn sync_fd(fd: BorrowedFd<'_>) -> io::Result<()> {
+    // SAFETY: the descriptor is open.
+    check(unsafe { libc::fsync(fd.as_raw_fd()) })
+}
+
+/// Permission bits (`st_mode & 0o777`) of an open file or directory descriptor.
+pub fn fd_permissions(fd: BorrowedFd<'_>) -> io::Result<u32> {
+    let mut told = MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: the descriptor is open, and there is room for all the call writes.
+    check(unsafe { libc::fstat(fd.as_raw_fd(), told.as_mut_ptr()) })?;
+    // SAFETY: the call succeeded, so it filled this in.
+    Ok(unsafe { told.assume_init() }.st_mode & 0o777)
 }
 
 /// Opens the file of that name in `folder` for reading. It fails for a link, and doesn't wait for the
@@ -593,6 +731,16 @@ pub fn usual_permissions() -> u32 {
     // SAFETY: as above.
     unsafe { libc::umask(withheld) };
     0o666 & !withheld
+}
+
+/// The permission bits that a new directory of this process usually has. Only for a process that makes
+/// no file on another thread meanwhile.
+pub fn usual_dir_permissions() -> u32 {
+    // SAFETY: it takes a number and can't fail.
+    let withheld = unsafe { libc::umask(0o077) };
+    // SAFETY: as above.
+    unsafe { libc::umask(withheld) };
+    0o777 & !withheld
 }
 
 /// Has the signals that ask a process to end do nothing. One that has something to clean up when its

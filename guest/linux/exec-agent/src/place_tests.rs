@@ -153,3 +153,41 @@ fn a_mode_that_is_asked_for_never_has_a_file_run_as_its_owner() {
     assert_eq!(begun.finish(|| true), Ok(Some(0)));
     assert_eq!(fs::metadata(home.0.join("file")).unwrap().permissions().mode() & 0o7777, 0o751);
 }
+
+#[test]
+fn clear_in_folder_removes_staged_directory_tree_with_readonly_and_inaccessible_subdirs() {
+    let home = Home::new("clear-dir-tree");
+    let stage = home.0.join(TEMPORARY);
+    let ro_sub = stage.join("ro_sub");
+    let locked_sub = stage.join("locked_sub");
+    fs::create_dir_all(&ro_sub).unwrap();
+    fs::create_dir_all(&locked_sub).unwrap();
+    fs::write(ro_sub.join("file.txt"), b"data").unwrap();
+    fs::set_permissions(ro_sub.join("file.txt"), Permissions::from_mode(0o444)).unwrap();
+    fs::write(locked_sub.join("inner.txt"), b"secret").unwrap();
+    fs::set_permissions(&ro_sub, Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(&locked_sub, Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(&stage, Permissions::from_mode(0o555)).unwrap();
+
+    let parent = sys::open_start(&home.0).unwrap();
+    assert_eq!(Place::clear_in_folder(parent.as_fd(), TEMPORARY), Ok(()));
+    assert!(!stage.exists());
+    assert_eq!(fs::read_dir(&home.0).unwrap().count(), 0);
+}
+
+#[test]
+fn clear_in_folder_refuses_symlinks_inside_staged_directory_without_following_them() {
+    let home = Home::new("clear-dir-link");
+    let outside = Home::new("clear-dir-outside");
+    let keep = outside.0.join("keep.txt");
+    fs::write(&keep, b"untouched").unwrap();
+
+    let stage = home.0.join(TEMPORARY);
+    fs::create_dir(&stage).unwrap();
+    symlink(&outside.0, stage.join("escape")).unwrap();
+
+    let parent = sys::open_start(&home.0).unwrap();
+    let refused = Place::clear_in_folder(parent.as_fd(), TEMPORARY).unwrap_err();
+    assert!(refused.message.contains("symbolic link"), "{refused:?}");
+    assert_eq!(fs::read(&keep).unwrap(), b"untouched");
+}

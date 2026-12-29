@@ -10,8 +10,9 @@
 //! - [`desktop`] finds the desktop session that the guest's user is signed in to, and its environment.
 //! - [`child`] starts the command's program inside its cgroup.
 //! - [`exec`] sees one command through, from its OPEN to its RESULT.
-//! - [`copy`] does so with the copy of one file, whose own process is [`copy_worker`], as the guest's
-//!   user, and [`place`] is how that opens the file without following a link.
+//! - [`copy`] does so with the copy of a file or directory, whose own process is [`copy_worker`], as the
+//!   guest's user; [`place`] opens single files without following links and [`dir_copy`] streams
+//!   recursive PAX tar directory copies.
 //! - [`link`] is what the threads share: the session, its streams, and the frames to be written.
 //! - [`wire`] is the two versions of the protocol, which nothing else has to tell apart.
 //! - [`serve`] reads and writes the frames, over anything that reads and writes bytes.
@@ -34,6 +35,8 @@ mod copy;
 mod copy_worker;
 #[cfg(target_os = "linux")]
 mod desktop;
+#[cfg(target_os = "linux")]
+mod dir_copy;
 #[cfg(target_os = "linux")]
 mod exec;
 #[cfg(target_os = "linux")]
