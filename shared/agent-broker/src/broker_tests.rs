@@ -33,7 +33,7 @@ impl Session {
 }
 
 fn copy_in() -> Frame {
-    let open = OpenRequest::CpIn { path: "/up".into(), mode: None, size: None };
+    let open = OpenRequest::CpIn { path: "/up".into(), mode: None, size: None, recursive: false };
     Frame::json(FrameType::Open, CLIENT_STREAM_ID, &open).unwrap()
 }
 

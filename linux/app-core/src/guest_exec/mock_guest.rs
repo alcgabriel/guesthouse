@@ -120,7 +120,14 @@ impl State {
         if path == "premature-ok" {
             self.send_cp_result(
                 stream_id,
-                CpResultPayload { error: None, message: None, files: 1, bytes: 0, skipped: Vec::new() },
+                CpResultPayload {
+                    error: None,
+                    message: None,
+                    files: 1,
+                    bytes: 0,
+                    skipped: Vec::new(),
+                    failure_kind: None,
+                },
             );
             return;
         }
@@ -163,6 +170,7 @@ impl State {
                     files: 1,
                     bytes: put.received,
                     skipped: Vec::new(),
+                    failure_kind: None,
                 },
             );
             return;
@@ -508,6 +516,7 @@ impl CpGetWorker {
                 files: 0,
                 bytes: 0,
                 skipped: vec![target.to_owned()],
+                failure_kind: None,
             });
         }
         if path.starts_with("dir:") {
@@ -523,6 +532,7 @@ impl CpGetWorker {
                 files: 0,
                 bytes: 0,
                 skipped: vec!["\x1b[2Jlink".into()],
+                failure_kind: None,
             });
         }
         if let Some(total) = path.strip_prefix("synthetic:") {
@@ -561,6 +571,7 @@ impl CpGetWorker {
                 files: 1,
                 bytes: total,
                 skipped: Vec::new(),
+                failure_kind: None,
             });
         }
         Some(failed(ExecError::StartFailed, "file not found"))
@@ -593,15 +604,27 @@ impl CpGetWorker {
                 self.send_eof();
                 let digest = hex_digest(hasher.finalize());
                 self.agent.state().get_digests.insert(path.to_owned(), (total, digest));
-                CpResultPayload { error: None, message: None, files: 1, bytes: total, skipped: Vec::new() }
+                CpResultPayload {
+                    error: None,
+                    message: None,
+                    files: 1,
+                    bytes: total,
+                    skipped: Vec::new(),
+                    failure_kind: None,
+                }
             }
             SyntheticBehavior::DropPort => {
                 let _ = self.agent.state().port.shutdown_both();
                 CpResultPayload::default()
             }
-            SyntheticBehavior::MissingEof => {
-                CpResultPayload { error: None, message: None, files: 1, bytes: total, skipped: Vec::new() }
-            }
+            SyntheticBehavior::MissingEof => CpResultPayload {
+                error: None,
+                message: None,
+                files: 1,
+                bytes: total,
+                skipped: Vec::new(),
+                failure_kind: None,
+            },
             SyntheticBehavior::DataAfterEof => {
                 self.send_eof();
                 let _ = send_credited(&self.agent, self.stream_id, &self.killed, FrameType::Data, b"extra");
@@ -611,6 +634,7 @@ impl CpGetWorker {
                     files: 1,
                     bytes: total + 5,
                     skipped: Vec::new(),
+                    failure_kind: None,
                 }
             }
             SyntheticBehavior::FailAfter => CpResultPayload {
@@ -619,6 +643,7 @@ impl CpGetWorker {
                 files: 0,
                 bytes: 0,
                 skipped: Vec::new(),
+                failure_kind: None,
             },
         }
     }

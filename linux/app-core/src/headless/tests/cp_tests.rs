@@ -241,6 +241,7 @@ fn cp_text_mode_sanitizes_output_and_never_hangs_on_full_stderr_pipe() {
                 files: 1,
                 bytes: 5,
                 skipped: vec!["\x1b[31msym".into()],
+                failure_kind: None,
             },
             cancels: None,
         };
@@ -393,6 +394,7 @@ fn spawn_windows_tcp_cp_guest(
                         files: 1,
                         bytes: serve_bytes.len() as u64,
                         skipped: Vec::new(),
+                        failure_kind: None,
                     })
                     .encode()
                     .unwrap();
@@ -409,6 +411,7 @@ fn spawn_windows_tcp_cp_guest(
                             files: 1,
                             bytes: uploaded.len() as u64,
                             skipped: Vec::new(),
+                            failure_kind: None,
                         })
                         .encode()
                         .unwrap();

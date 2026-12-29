@@ -24,11 +24,11 @@ fn host_v2(window: u32) -> (HostV2, Option<Pretend>) {
 }
 
 fn put_with(path: &str, mode: Option<u32>) -> OpenKind {
-    OpenKind::CpPut(CpPutOpen { path: path.to_owned(), size_hint: None, mode })
+    OpenKind::CpPut(CpPutOpen { path: path.to_owned(), size_hint: None, mode, recursive: false })
 }
 
 fn get_of(path: &str) -> OpenKind {
-    OpenKind::CpGet(CpOpen { path: path.to_owned() })
+    OpenKind::CpGet(CpOpen { path: path.to_owned(), recursive: false })
 }
 
 #[test]

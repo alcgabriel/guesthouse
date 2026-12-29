@@ -432,6 +432,7 @@ fn cp_stage_subprocess_helper() {
                         files: 0,
                         bytes: 0,
                         skipped: Vec::new(),
+                        failure_kind: None,
                     }));
                 });
 

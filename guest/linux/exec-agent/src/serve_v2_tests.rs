@@ -129,7 +129,7 @@ fn output_of_any_length_comes_through_the_smallest_window() {
 fn a_result_has_the_shape_and_the_names_of_version_2() {
     let mut host = host(1);
     host.open(1, &exec("sleep", 0));
-    let copy = OpenKind::CpGet(CpOpen { path: "/x".to_owned() });
+    let copy = OpenKind::CpGet(CpOpen { path: "/x".to_owned(), recursive: false });
     host.open(2, &copy);
     let busy = host.finish(2);
     let text = |result: &Option<Vec<u8>>| String::from_utf8(result.clone().unwrap()).unwrap();

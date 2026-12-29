@@ -217,8 +217,8 @@ mod tests {
 
     #[test]
     fn a_worker_is_asked_for_one_thing_and_knows_the_unfinished_files_name() {
-        let get = OpenKind::CpGet(CpOpen { path: "a".to_owned() });
-        let open = CpPutOpen { path: "a".to_owned(), size_hint: None, mode: None };
+        let get = OpenKind::CpGet(CpOpen { path: "a".to_owned(), recursive: false });
+        let open = CpPutOpen { path: "a".to_owned(), size_hint: None, mode: None, recursive: false };
         let put = |name: &str| Asked::Put { open: open.clone(), temporary: name.to_owned() };
         let clear = |name: &str, folder| Asked::Clear { temporary: name.to_owned(), folder };
         let name = ".gh-cp-01.tmp";
@@ -240,7 +240,7 @@ mod tests {
     #[test]
     fn a_worker_hears_of_a_window_first_and_only_if_it_isnt_the_usual_one() {
         assert_eq!(window_frame(INITIAL_CREDIT), None);
-        let get = Asked::Open(OpenKind::CpGet(CpOpen { path: "a".to_owned() }));
+        let get = Asked::Open(OpenKind::CpGet(CpOpen { path: "a".to_owned(), recursive: false }));
         let window = window_frame(65_536).unwrap();
         let frames = [vec![window.clone()], get.frames().unwrap()].concat();
         assert_eq!(asked_with_window(&frames), Some((get, 65_536)));
@@ -252,7 +252,7 @@ mod tests {
 
     #[test]
     fn a_window_that_no_stream_can_start_with_is_refused() {
-        let get = Asked::Open(OpenKind::CpGet(CpOpen { path: "a".to_owned() }));
+        let get = Asked::Open(OpenKind::CpGet(CpOpen { path: "a".to_owned(), recursive: false }));
         let (kind, open) = get.frames().unwrap().remove(0);
         let read = |stream_id, window: u32| {
             let mut bytes =

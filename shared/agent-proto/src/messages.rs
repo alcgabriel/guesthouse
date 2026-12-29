@@ -8,6 +8,8 @@ pub const FEATURE_EXEC_UNPRIVILEGED: &str = "exec_unprivileged";
 pub const FEATURE_EXEC_DESKTOP: &str = "exec_desktop";
 /// The same for an exec's `stdin`.
 pub const FEATURE_EXEC_STDIN: &str = "exec_stdin";
+/// The same for recursive directory copy (`cp_in` / `cp_out` with `recursive: true`).
+pub const FEATURE_CP_DIR: &str = "cp_dir";
 
 /// The start of a session, from the host's broker, and the guest's answer. How both come to one is in
 /// `guesthouse-guest-exec`'s `start`.
@@ -59,9 +61,15 @@ pub enum OpenRequest {
         mode: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         size: Option<u64>,
+        /// Stream an uncompressed PAX tar archive of a directory. See [`FEATURE_CP_DIR`].
+        #[serde(default, skip_serializing_if = "is_false")]
+        recursive: bool,
     },
     CpOut {
         path: String,
+        /// Stream an uncompressed PAX tar archive of a directory. See [`FEATURE_CP_DIR`].
+        #[serde(default, skip_serializing_if = "is_false")]
+        recursive: bool,
     },
 }
 
@@ -141,6 +149,12 @@ impl ExecResult {
     /// Nothing was started, as the guest doesn't know how to stream standard input to a command.
     pub fn knows_no_stdin() -> Self {
         let why = "This guest can't take standard input for a command yet, so update Guesthouse Tools in the guest.";
+        Self { message: Some(why.into()), ..Self::failed(ExecError::StartFailed, 0) }
+    }
+
+    /// Nothing was started, as the guest doesn't support recursive folder copy yet.
+    pub fn knows_no_cp_dir() -> Self {
+        let why = "This guest doesn't support folder copy yet, so update Guesthouse Tools in the guest.";
         Self { message: Some(why.into()), ..Self::failed(ExecError::StartFailed, 0) }
     }
 }
@@ -235,9 +249,25 @@ mod tests {
         let decoded: OpenRequest = serde_json::from_slice(&raw).unwrap();
         assert_eq!(decoded, req);
 
-        let cp = OpenRequest::CpIn { path: "C:\\work\\a.bin".into(), mode: Some(0o644), size: Some(4096) };
+        let cp = OpenRequest::CpIn {
+            path: "C:\\work\\a.bin".into(),
+            mode: Some(0o644),
+            size: Some(4096),
+            recursive: false,
+        };
         let decoded_cp: OpenRequest = serde_json::from_slice(&serde_json::to_vec(&cp).unwrap()).unwrap();
         assert_eq!(decoded_cp, cp);
+
+        let cp_dir_in =
+            OpenRequest::CpIn { path: "C:\\work\\dir".into(), mode: None, size: None, recursive: true };
+        let raw_dir = serde_json::to_string(&cp_dir_in).unwrap();
+        assert_eq!(raw_dir, r#"{"op":"cp_in","path":"C:\\work\\dir","recursive":true}"#);
+        assert_eq!(serde_json::from_str::<OpenRequest>(&raw_dir).unwrap(), cp_dir_in);
+
+        let cp_dir_out = OpenRequest::CpOut { path: "/tmp/dir".into(), recursive: true };
+        let raw_out = serde_json::to_string(&cp_dir_out).unwrap();
+        assert_eq!(raw_out, r#"{"op":"cp_out","path":"/tmp/dir","recursive":true}"#);
+        assert_eq!(serde_json::from_str::<OpenRequest>(&raw_out).unwrap(), cp_dir_out);
     }
 
     #[test]

@@ -78,7 +78,12 @@ fn host(pretend: &Pretend, result: CpResultPayload, folder: Option<u64>) -> Host
     let mut host = Host::for_all(1, move |ticket, _| {
         settle(ticket, pretend.clone(), Talked { result: result.clone(), folder });
     });
-    host.open(&OpenKind::CpPut(CpPutOpen { path: "any".to_owned(), size_hint: None, mode: None }));
+    host.open(&OpenKind::CpPut(CpPutOpen {
+        path: "any".to_owned(),
+        size_hint: None,
+        mode: None,
+        recursive: false,
+    }));
     host
 }
 

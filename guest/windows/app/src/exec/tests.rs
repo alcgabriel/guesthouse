@@ -193,11 +193,11 @@ fn a_host_that_breaks_the_rules_loses_its_work_and_can_start_over() {
 }
 
 fn get(path: &str) -> OpenKind {
-    OpenKind::CpGet(CpOpen { path: path.to_owned() })
+    OpenKind::CpGet(CpOpen { path: path.to_owned(), recursive: false })
 }
 
 fn put(path: &str) -> OpenKind {
-    OpenKind::CpPut(CpPutOpen { path: path.to_owned(), size_hint: None, mode: None })
+    OpenKind::CpPut(CpPutOpen { path: path.to_owned(), size_hint: None, mode: None, recursive: false })
 }
 
 #[test]

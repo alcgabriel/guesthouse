@@ -141,11 +141,16 @@ fn exec_with_stdin(command: &str, number: usize) -> OpenKind {
 }
 
 fn get(length: usize) -> OpenKind {
-    OpenKind::CpGet(CpOpen { path: length.to_string() })
+    OpenKind::CpGet(CpOpen { path: length.to_string(), recursive: false })
 }
 
 fn put() -> OpenKind {
-    OpenKind::CpPut(CpPutOpen { path: r"C:\x".to_owned(), size_hint: None, mode: Some(0o6755) })
+    OpenKind::CpPut(CpPutOpen {
+        path: r"C:\x".to_owned(),
+        size_hint: None,
+        mode: Some(0o6755),
+        recursive: false,
+    })
 }
 
 fn host_with(max_streams: u32, window: u32) -> HostV2<TcpStream> {

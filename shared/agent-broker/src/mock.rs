@@ -154,7 +154,7 @@ fn handle_mock_request(shared: Arc<GuestShared>, sid: u32, req: OpenRequest) {
                 let _ = shared.send(&frame);
             }
         }
-        OpenRequest::CpOut { path } => {
+        OpenRequest::CpOut { path, .. } => {
             let mut remaining =
                 path.strip_prefix("size:").and_then(|raw| raw.parse::<usize>().ok()).unwrap_or(1024);
             let total = remaining as u64;

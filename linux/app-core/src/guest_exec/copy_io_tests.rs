@@ -354,6 +354,7 @@ fn cp_io_edge_subprocess_helper() {
                         files: 0,
                         bytes: 0,
                         skipped: Vec::new(),
+                        failure_kind: None,
                     }));
                 });
 
@@ -411,6 +412,7 @@ fn cp_io_edge_subprocess_helper() {
                         files: 0,
                         bytes: 0,
                         skipped: Vec::new(),
+                        failure_kind: None,
                     }));
                 });
 
@@ -462,6 +464,7 @@ fn cp_io_edge_subprocess_helper() {
                         files: 0,
                         bytes: 0,
                         skipped: Vec::new(),
+                        failure_kind: None,
                     }));
                 });
 
@@ -761,6 +764,7 @@ fn cp_put_default_cancel_wait_receives_delayed_guest_cleanup_warning() {
             files: 0,
             bytes: 0,
             skipped: Vec::new(),
+            failure_kind: None,
         }));
     });
 

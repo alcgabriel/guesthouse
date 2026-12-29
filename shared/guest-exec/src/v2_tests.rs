@@ -22,11 +22,16 @@ fn exec() -> ExecOpen {
 }
 
 fn put() -> OpenKind {
-    OpenKind::CpPut(CpPutOpen { path: "/tmp/a".into(), size_hint: Some(4096), mode: Some(0o644) })
+    OpenKind::CpPut(CpPutOpen {
+        path: "/tmp/a".into(),
+        size_hint: Some(4096),
+        mode: Some(0o644),
+        recursive: false,
+    })
 }
 
 fn get() -> OpenKind {
-    OpenKind::CpGet(CpOpen { path: r"C:\work\Übung.txt".into() })
+    OpenKind::CpGet(CpOpen { path: r"C:\work\Übung.txt".into(), recursive: false })
 }
 
 fn text(payload: Vec<u8>) -> String {
@@ -65,6 +70,7 @@ fn a_hello_is_the_json_the_host_reads_and_is_read_back() {
     ] {
         assert!(!expected.has(feature) && HelloV2::new(1, KIB_64).has(name));
     }
+    assert_eq!(FEATURE_CP_DIR, "cp_dir");
 }
 
 #[test]
@@ -104,7 +110,9 @@ fn nothing_longer_than_a_frame_is_read() {
 #[test]
 fn an_open_is_the_json_the_host_writes() {
     let bare = ExecOpen { args: vec![], cwd: None, env: vec![], admin: false, timeout_ms: None, ..exec() };
-    let bare_put = CpPutOpen { path: "a".into(), size_hint: None, mode: None };
+    let bare_put = CpPutOpen { path: "a".into(), size_hint: None, mode: None, recursive: false };
+    let dir_put = CpPutOpen { path: "/tmp/dir".into(), size_hint: None, mode: None, recursive: true };
+    let dir_get = CpOpen { path: "/tmp/dir".into(), recursive: true };
     for (open, json) in [
         (
             OpenKind::Exec(exec()),
@@ -125,7 +133,9 @@ fn an_open_is_the_json_the_host_writes() {
         ),
         (put(), r#"{"op":"cp_in","path":"/tmp/a","mode":420,"size":4096}"#),
         (OpenKind::CpPut(bare_put), r#"{"op":"cp_in","path":"a"}"#),
+        (OpenKind::CpPut(dir_put), r#"{"op":"cp_in","path":"/tmp/dir","recursive":true}"#),
         (get(), r#"{"op":"cp_out","path":"C:\\work\\Übung.txt"}"#),
+        (OpenKind::CpGet(dir_get), r#"{"op":"cp_out","path":"/tmp/dir","recursive":true}"#),
     ] {
         assert_eq!(text(encode_open_v2(&open).unwrap()), json);
         assert_eq!(decode_open_v2(json.as_bytes()), Ok(open));
@@ -190,9 +200,12 @@ fn debug_shows_no_text_of_an_open() {
         "Exec { argv: <3 redacted>, cwd: Some(<redacted>), env: <2 redacted>, admin: true, \
          unprivileged: false, desktop: false, stdin: false, timeout_ms: Some(5000) }"
     );
-    let cp_in = OpenRequestV2::CpIn { path: secret(), mode: Some(8), size: Some(5) };
-    assert_eq!(format!("{cp_in:?}"), "CpIn { path: <redacted>, mode: Some(8), size: Some(5) }");
-    for request in [exec, cp_in, OpenRequestV2::CpOut { path: secret() }] {
+    let cp_in = OpenRequestV2::CpIn { path: secret(), mode: Some(8), size: Some(5), recursive: false };
+    assert_eq!(
+        format!("{cp_in:?}"),
+        "CpIn { path: <redacted>, mode: Some(8), size: Some(5), recursive: false }"
+    );
+    for request in [exec, cp_in, OpenRequestV2::CpOut { path: secret(), recursive: true }] {
         for shown in [format!("{request:?}"), format!("{request:#?}")] {
             assert!(shown.contains("redacted>"), "{shown}");
             for text in [SECRET, "--password", "NAME", "value"] {
@@ -886,4 +899,30 @@ fn a_disconnect_goes_back_to_this_ends_own_numbers() {
     assert_eq!(session.disconnect(), [1, 2]);
     assert_eq!((session.negotiated_max_streams(), session.negotiated_window()), (8, 200_000));
     assert_eq!(session.receive(open(3)), Err(SessionError::NotConnected));
+}
+
+#[test]
+fn cp_result_failure_kind_round_trips_and_tolerates_unknown_values() {
+    use crate::CpFailureKind;
+    for kind in [CpFailureKind::ByteLimit, CpFailureKind::EntryLimit, CpFailureKind::PolicyDenied] {
+        let payload = CpResultPayload {
+            error: Some(ExecError::StartFailed),
+            message: Some("refused".into()),
+            failure_kind: Some(kind),
+            ..Default::default()
+        };
+        let encoded = encode_cp_result_v2(&payload).unwrap();
+        assert_eq!(decode_cp_result_v2(&encoded).unwrap(), payload);
+    }
+    // Omitted when None and ignored when error is None.
+    let ok = CpResultPayload { files: 1, bytes: 4, ..Default::default() };
+    let encoded_ok = encode_cp_result_v2(&ok).unwrap();
+    assert!(!std::str::from_utf8(&encoded_ok).unwrap().contains("failure_kind"));
+    assert_eq!(decode_cp_result_v2(&encoded_ok).unwrap().failure_kind, None);
+    // Future unknown failure_kind values decode safely as None.
+    let future =
+        br#"{"bytes":0,"files":0,"error":"start_failed","message":"x","failure_kind":"future_code"}"#;
+    let decoded = decode_cp_result_v2(future).unwrap();
+    assert_eq!(decoded.error, Some(ExecError::StartFailed));
+    assert_eq!(decoded.failure_kind, None);
 }

@@ -898,6 +898,7 @@ fn cp_cancel_right_after_full_open_or_mid_data_frame_still_sends_cancel_and_keep
                 files: 0,
                 bytes: 0,
                 skipped: Vec::new(),
+                failure_kind: None,
             }));
         });
         let res = run_cp_put(&connector, src.to_str().unwrap(), "/guest/dst.bin", &options);
@@ -933,6 +934,7 @@ fn cp_cancel_right_after_full_open_or_mid_data_frame_still_sends_cancel_and_keep
                 files: 0,
                 bytes: 0,
                 skipped: Vec::new(),
+                failure_kind: None,
             }));
         });
         let res = run_cp_get(&connector, "/guest/src.bin", dst.to_str().unwrap(), &options);

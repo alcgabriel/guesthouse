@@ -149,7 +149,7 @@ pub struct CpResult {
 
 impl From<CpResultPayload> for CpResult {
     fn from(said: CpResultPayload) -> Self {
-        let CpResultPayload { error, message, files, bytes, skipped } = said;
+        let CpResultPayload { error, message, files, bytes, skipped, failure_kind: _ } = said;
         Self { error, message, files, bytes, skipped }
     }
 }

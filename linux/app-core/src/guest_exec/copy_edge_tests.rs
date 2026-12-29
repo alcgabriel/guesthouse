@@ -123,6 +123,7 @@ fn cp_get_cancel_with_coalesced_data_eof_result_leaves_destination_untouched() {
             files: 1,
             bytes: 9,
             skipped: Vec::new(),
+            failure_kind: None,
         })
         .encode()
         .unwrap();
@@ -277,6 +278,7 @@ fn cp_put_preserves_confirmed_guest_commit_on_late_cancel_after_eof() {
             files: 1,
             bytes: 3,
             skipped: Vec::new(),
+            failure_kind: None,
         });
         far.finish(&result);
     });
@@ -351,6 +353,7 @@ fn cp_get_posix_backslash_filename_refused_into_dir_and_allowed_to_explicit_file
             files: 1,
             bytes: 4,
             skipped: Vec::new(),
+            failure_kind: None,
         }));
     });
     let win_ok2 = run_cp_get(&win_stream_connector, r"C:\records\final.txt", &dir_slash, &fast_cp());
@@ -385,6 +388,7 @@ fn cp_get_and_put_reject_invalid_files_count_zero_and_two() {
                     files: bad_files,
                     bytes: 9,
                     skipped: Vec::new(),
+                    failure_kind: None,
                 }));
             });
 
@@ -420,6 +424,7 @@ fn cp_get_and_put_reject_invalid_files_count_zero_and_two() {
                     files: bad_files,
                     bytes: 5,
                     skipped: Vec::new(),
+                    failure_kind: None,
                 }));
             });
 
@@ -916,6 +921,7 @@ fn cp_cancel_preserves_guest_cleanup_warning_and_connection_lost_in_result_and_j
                 files: 0,
                 bytes: 0,
                 skipped: Vec::new(),
+                failure_kind: None,
             }));
         });
         let res = run_cp_put(&connector, src.to_str().unwrap(), "/guest/dst.txt", &options);
@@ -967,6 +973,7 @@ fn cp_cancel_preserves_guest_cleanup_warning_and_connection_lost_in_result_and_j
                 files: 0,
                 bytes: 0,
                 skipped: Vec::new(),
+                failure_kind: None,
             }));
         });
         let get_res = run_cp_get(&connector, "/guest/src.txt", dst.to_str().unwrap(), &options);
