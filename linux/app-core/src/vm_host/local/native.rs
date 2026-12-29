@@ -269,7 +269,8 @@ impl LocalHost<'_> {
             };
             #[cfg(not(feature = "live-ram-preview"))]
             let memory = reserve()?;
-            let mut start = DaemonStart::new(self.context, plan.slot, &plan.ram, plan.vram.as_deref());
+            let mut start = DaemonStart::new(self.context, plan.slot, &plan.ram, plan.vram.as_deref())
+                .with_vm_name(&machine.name);
             if native_plan.jail_off {
                 start = start.without_jail();
             }

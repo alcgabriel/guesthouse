@@ -38,6 +38,7 @@ mod host_power;
 mod idle_watch;
 mod install;
 mod kali;
+pub(crate) mod lens;
 mod memory_pressure;
 mod pairing;
 mod pause;
@@ -237,6 +238,8 @@ struct Slot {
     travel_saved_modes: Option<Vec<String>>,
     /// When the screen size an ended Osmose viewer left was last given back, or tried (`room`).
     size_back: Option<Instant>,
+    /// Optional L0 Lens event log handle and pause duration state.
+    lens: lens::SlotLens,
 }
 
 impl Slot {
@@ -601,6 +604,7 @@ impl Agent {
         slot.snapshotting = false;
         slot.again = None;
         slot.disc = Arc::default();
+        lens::reset_lens(slot, event == Event::Start);
         self.set(id, slot, new);
         Ok(slot.run)
     }
@@ -674,6 +678,7 @@ impl Agent {
         if matches!(new, Status::Stopped | Status::Failed { .. }) {
             slot.for_apps = false;
             slot.rest.reset();
+            lens::reset_lens(slot, false);
         }
         if new != Status::Running && !new.stalled() {
             slot.held_up = None;

@@ -130,6 +130,8 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
+    outputs:
+      has-display-driver: ${{ steps.pack.outputs.has-display-driver }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -177,6 +179,8 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
+    outputs:
+      has-display-driver: ${{ steps.pack.outputs.has-display-driver }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -224,6 +228,8 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
+    outputs:
+      has-display-driver: ${{ steps.pack.outputs.has-display-driver }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -339,13 +345,16 @@ jobs:
           cache-from: type=gha,scope=test-build-img-shaders
           cache-to: type=gha,mode=max,scope=test-build-img-shaders
       - name: Pack payload
+        id: pack
         env:
           XZ_OPT: -T0
         run: |
           set -eu
           if [ -s "$RUNNER_TEMP/display-driver/GuesthouseDisplay.dll" ]; then
+            echo "has-display-driver=true" >>"$GITHUB_OUTPUT"
             sh packaging/build-in-images.sh --out "$RUNNER_TEMP/release" --display-driver "$RUNNER_TEMP/display-driver" payload
           else
+            echo "has-display-driver=false" >>"$GITHUB_OUTPUT"
             sh packaging/build-in-images.sh --out "$RUNNER_TEMP/release" payload
           fi
           mkdir -p dist
@@ -469,8 +478,16 @@ jobs:
 
   report:
     name: say where it is
-    needs: [check, payload, packages, upload]
-    if: always() && needs.check.result == 'success'
+    needs: [check, qemu, app, window, payload, packages, upload]
+    if: >-
+      always() &&
+      needs.check.result == 'success' &&
+      needs.qemu.result != 'cancelled' &&
+      needs.app.result != 'cancelled' &&
+      needs.window.result != 'cancelled' &&
+      needs.payload.result != 'cancelled' &&
+      needs.packages.result != 'cancelled' &&
+      needs.upload.result != 'cancelled'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -482,6 +499,7 @@ jobs:
           PR: ${{ needs.check.outputs.pr }}
           SHA: ${{ needs.check.outputs.sha }}
           FILES: ${{ needs.upload.outputs.files }}
+          HAS_DISPLAY_DRIVER: ${{ needs.payload.outputs.has-display-driver }}
           UPLOADED: ${{ needs.upload.result }}
           SAME_REPO: ${{ needs.check.outputs.same-repo }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -494,7 +512,11 @@ jobs:
               echo
               for file in $FILES; do echo "- https://pkg.ruxn.com/test/$PR/$file"; done
               echo
-              echo "Install a package with your package manager, such as \`sudo apt install ./FILE\`, or unpack the payload and run \`sh guesthouse-VERSION-x86_64/install.sh --payload guesthouse-VERSION-x86_64\`. A test build has no Windows display driver and isn't signed: check it against SHA256SUMS. It's removed after 14 days or once this is closed. Adding the label again builds again."
+              if [ "$HAS_DISPLAY_DRIVER" = true ]; then
+                echo "Install a package with your package manager, such as \`sudo apt install ./FILE\`, or unpack the payload and run \`sh guesthouse-VERSION-x86_64/install.sh --payload guesthouse-VERSION-x86_64\`. This build includes the latest release's Windows display driver; packages aren't signed, so check them against SHA256SUMS. It's removed after 14 days (or 3 days after merge), or once closed unmerged. Adding the label again builds again."
+              else
+                echo "Install a package with your package manager, such as \`sudo apt install ./FILE\`, or unpack the payload and run \`sh guesthouse-VERSION-x86_64/install.sh --payload guesthouse-VERSION-x86_64\`. A test build has no Windows display driver and isn't signed, so check it against SHA256SUMS. It's removed after 14 days (or 3 days after merge), or once closed unmerged. Adding the label again builds again."
+              fi
             } >"$body"
           elif [ "$SAME_REPO" = false ]; then
             echo "This PR is from a fork, so there's no test build of it. A maintainer can build it from a branch of this repository." >"$body"

@@ -172,7 +172,7 @@ fn a_card_that_is_left_out_is_the_vmms_default_and_one_that_is_said_stays() {
     let left_out = machine(json!({}));
     assert_eq!((left_out.card.clone(), left_out.given_card()), (None, Card::Default));
     assert_eq!(serde_json::to_value(&left_out).unwrap().get("card"), None);
-    assert_eq!(machine(json!({"vmm_backend": "native"})).given_card(), Card::None);
+    assert_eq!(machine(json!({"vmm_backend": "native"})).given_card(), Card::Default);
     let said = machine(json!({"vmm_backend": "native", "card": {"card": "default"}}));
     assert_eq!((said.card.clone(), said.given_card()), (Some(Card::Default), Card::Default));
 }

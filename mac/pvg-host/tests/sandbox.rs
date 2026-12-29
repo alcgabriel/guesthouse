@@ -21,7 +21,7 @@ use guesthouse_helper_mac::link::{MESSAGE_BYTES, send};
 use std::env;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
@@ -746,4 +746,145 @@ fn t_jail_pvg_allows_seccode_validity_via_trustd() {
         assert_eq!(valid_rc, 0, "SecStaticCodeCheckValidity failed inside pvg_host sandbox: {valid_rc}");
     }
     println!("T-JAIL-PVG trustd SecStaticCodeCheckValidity ok");
+}
+
+/// Kills and reaps a spawned sandbox child on drop if it was not already waited to exit.
+struct ChildGuard {
+    child: Option<std::process::Child>,
+}
+
+impl ChildGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn wait_bounded(
+        &mut self,
+        timeout: Duration,
+        detail: impl FnOnce() -> String,
+    ) -> std::process::ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.child.as_mut().expect("child active").try_wait().unwrap() {
+                self.child = None;
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "sandbox child did not exit within {timeout:?}:\n{}",
+                detail()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[test]
+fn t_jail_pvg_lens_preopened_fd_writes_under_seatbelt() {
+    use guesthouse_helper_mac::lens_log::{DEFAULT_MAX_FILE_BYTES, LENS_EVENTS_FILE};
+    use guesthouse_pvg_host::lens::LensSession;
+
+    const NAME: &str = "t_jail_pvg_lens_preopened_fd_writes_under_seatbelt";
+    if env::var(CHILD_VAR).as_deref() != Ok(NAME) {
+        let root = env::temp_dir().join(format!("t-jail-pvg-{NAME}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let stdout_path = root.join("child-stdout.txt");
+        let stderr_path = root.join("child-stderr.txt");
+        let stdout_file = File::create(&stdout_path).unwrap();
+        let stderr_file = File::create(&stderr_path).unwrap();
+        let mut child = ChildGuard::new(
+            Command::new(env::current_exe().unwrap())
+                .env(CHILD_VAR, NAME)
+                .env(ROOT_VAR, &root)
+                .env_remove("GUESTHOUSE_JAIL")
+                .args(["--exact", NAME, "--nocapture"])
+                .stdout(Stdio::from(stdout_file))
+                .stderr(Stdio::from(stderr_file))
+                .spawn()
+                .expect("spawn sandbox lens child"),
+        );
+        let read_output = || {
+            let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
+            let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+            format!("stdout:\n{stdout}\nstderr:\n{stderr}")
+        };
+        let status = child.wait_bounded(Duration::from_secs(15), read_output);
+        assert!(status.success(), "child failed ({status:?}):\n{}", read_output());
+        let text = fs::read_to_string(root.join(LENS_EVENTS_FILE)).expect("lens-events.jsonl written");
+        assert!(text.contains("\"vm\":\"lens-sandbox-vm\""), "{text}");
+        assert!(text.contains("\"kind\":\"gpu.present\""), "{text}");
+        assert!(text.contains("\"gpu_ns\":null"), "{text}");
+        assert!(text.contains("\"reason\":\"kosm_out_of_memory\""), "{text}");
+        assert!(text.contains("\"kind\":\"gpu.vram\""), "{text}");
+        assert!(text.contains("\"used_bytes\":"), "{text}");
+        assert!(text.contains("\"cap_bytes\":null"), "{text}");
+        assert!(text.contains("\"recommended_max_bytes\":"), "{text}");
+        assert!(text.contains("\"hostmem_bytes\":16777216"), "{text}");
+        assert!(!text.contains("\"cap_exceeded\""), "{text}");
+        assert!(
+            !text.contains("\"footprint_bytes\":null"),
+            "expected live phys_footprint inside Seatbelt:\n{text}"
+        );
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
+
+    let root = PathBuf::from(env::var_os(ROOT_VAR).expect("ROOT_VAR set by parent"));
+    let cache_dir = root.join("cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let cache_real = fs::canonicalize(&cache_dir).unwrap();
+    let root_real = fs::canonicalize(&root).unwrap();
+
+    // Pre-open the Lens log FD in `root_real` strictly BEFORE Seatbelt, while keeping `root_real`
+    // completely excluded from Seatbelt's `writable_dirs`.
+    let mut session = LensSession::open_with_limit(&root_real, "lens-sandbox-vm", DEFAULT_MAX_FILE_BYTES)
+        .expect("open lens session pre-sandbox");
+    let mut log_reader = File::open(root_real.join(LENS_EVENTS_FILE)).expect("open lens reader pre-sandbox");
+    let handle = session.handle();
+    handle.set_hostmem_bytes(16 << 20);
+
+    // Pre-warm CoreFoundation main bundle before Seatbelt, matching `kosm_only::run` (`warm_up_metal`).
+    // SAFETY: CoreFoundation owns the returned bundle; no reference is kept.
+    unsafe { CFBundleGetMainBundle() };
+    let metal_cache = cache_real.join("metal-cache");
+    let _ = guesthouse_pvg_host::sandbox::redirect_metal_shader_cache(&metal_cache);
+
+    let _applied = jail::pvg_host(&[cache_real], &[])
+        .expect("pvg_host sandbox entry must succeed")
+        .expect("sandbox must be active");
+    assert!(is_sandboxed(std::process::id()), "process must report sandboxed");
+    assert!(
+        refused(fs::write(root_real.join("escape.txt"), b"x")),
+        "run_dir must remain non-writable under Seatbelt"
+    );
+
+    // Start background flusher thread strictly AFTER Seatbelt entry.
+    session.start_flusher();
+    handle.record_frame_done(7, 123_456, 1, 1920, 1080, true, None);
+    handle.record_kosm_log(0, "ctx 3: out of memory");
+    // Poll up to 4 seconds for the first `gpu.vram` row through the pre-opened read descriptor.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut seen_vram = false;
+    while Instant::now() < deadline {
+        let mut contents = String::new();
+        log_reader.seek(SeekFrom::Start(0)).unwrap();
+        log_reader.read_to_string(&mut contents).unwrap();
+        if contents.contains("\"kind\":\"gpu.vram\"") {
+            seen_vram = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(seen_vram, "timed out waiting for gpu.vram row inside Seatbelt");
+    drop(session);
 }

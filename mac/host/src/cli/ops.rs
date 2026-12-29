@@ -301,6 +301,7 @@ fn finish_stopped_cleanup(
     if process::read_file(&host_pid_file).is_none_or(|p| !process::is_running(&p)) {
         let _ = fs::remove_file(&host_pid_file);
     }
+    crate::agent::lens::remove_pause_stamp(run_dir);
     throwaway::cleanup_after_stop(machines, id, run_dir, true);
     true
 }
@@ -661,5 +662,26 @@ mod tests {
         assert!(!machine_dir.exists(), "delete-when-stopped folder should be removed");
         assert!(!run_dir.exists(), "run folder for deleted throwaway copy should be removed");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finish_stopped_cleanup_removes_stale_pause_stamp_and_keeps_event_log() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let machines = dir.path().join("Machines");
+        let machine_dir = machines.join("normal-vm");
+        let run_dir = store::run_folder(&machines, "normal-vm");
+        fs::create_dir_all(&machine_dir).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+        let pid_file = run_dir.join(crate::agent::PID_FILE);
+        fs::write(&pid_file, "999999\n").unwrap();
+        let stamp = run_dir.join(crate::agent::lens::LENS_PAUSE_STAMP_FILE);
+        fs::write(&stamp, "12345\n").unwrap();
+        let log = run_dir.join(guesthouse_helper_mac::lens_log::LENS_EVENTS_FILE);
+        fs::write(&log, "{\"kind\":\"vm.pause\"}\n").unwrap();
+
+        assert!(finish_stopped_cleanup(&machines, "normal-vm", &run_dir, &pid_file, Duration::from_secs(5)));
+        assert!(!pid_file.exists());
+        assert!(!stamp.exists(), "finish_stopped_cleanup must remove stale lens-pause.ts");
+        assert_eq!(fs::read_to_string(&log).unwrap(), "{\"kind\":\"vm.pause\"}\n");
     }
 }

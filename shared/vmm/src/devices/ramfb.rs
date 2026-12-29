@@ -187,6 +187,9 @@ pub trait RamFbFrameSink: Send + Sync {
 
     /// The publisher ends. Called on its thread, for what must not hold up any other.
     fn close(&self) {}
+
+    /// Clears any copy-free GPU desktop ring (on guest reset or driver unload).
+    fn reset_gpu(&self) {}
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -323,6 +326,8 @@ impl RamFb {
         if let Some(ref wp) = st.wake_pipe {
             wp.wake();
         }
+        drop(st);
+        self.sink.reset_gpu();
     }
 
     /// Return the validated configuration of what is shown, or `None` when nothing is.
@@ -611,7 +616,7 @@ pub(crate) mod windows_sink;
 #[cfg(windows)]
 pub use memory::FrameMemory;
 #[cfg(windows)]
-pub use windows_sink::FramePipeSeats;
+pub use windows_sink::{FramePipeSeats, GpuScreen};
 
 #[cfg(test)]
 mod tests;

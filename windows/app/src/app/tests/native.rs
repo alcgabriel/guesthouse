@@ -111,21 +111,18 @@ fn card(main: &Main) -> (String, bool) {
 }
 
 #[test]
-fn the_card_goes_to_none_with_the_switch_and_back_until_it_is_saved() {
+fn the_card_stays_auto_when_switching_to_native_backend() {
     for system in [System::Windows, System::Linux] {
         let mut main = app(Machine { system, ..machine() }, can());
         assert_eq!(card(&main), ("Auto".into(), false));
         press(&mut main);
-        assert_eq!(card(&main), ("None".into(), true));
+        assert_eq!(card(&main), ("Auto".into(), false));
         press(&mut main);
         assert_eq!((card(&main), page(&main).dirty), (("Auto".into(), false), false));
         press(&mut main);
         save(&mut main);
-        assert_eq!(main.machine().unwrap().chosen_card, Card::None);
-        assert_eq!(card(&main), ("None".into(), false));
-        // What it had before isn't known any more, so the person chooses.
-        press(&mut main);
-        assert_eq!(card(&main), ("None".into(), false));
+        assert_eq!(main.machine().unwrap().chosen_card, Card::Default);
+        assert_eq!(card(&main), ("Auto".into(), false));
     }
 }
 

@@ -179,9 +179,8 @@ fn check_intel_card(context: &Context) -> Option<Check> {
         TITLE,
         CheckState::Warning,
         format!("{} at {}. Experimental.", card.name, card.pci),
-        "The card draws Windows' desktop on an Arc B580, and other cards are untried. Work on the card can \
-         hang or reset it, which can freeze a Linux desktop on the same card. Intel's driver is asked for \
-         when you make the machine.",
+        "The card draws Windows' desktop on an Arc B580, and other cards are untried. Intel's driver is \
+         asked for when you make the machine.",
     );
     Some(check.about(Part::Intel))
 }

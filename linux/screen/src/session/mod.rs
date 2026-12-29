@@ -56,6 +56,24 @@ pub const ABS_MIN_INTERVAL: Duration = Duration::from_millis(4);
 /// Coalesce captured QMP mouse `rel` deltas losslessly to 250 Hz so high-polling mice do not flood QEMU HID.
 pub const REL_MIN_INTERVAL: Duration = Duration::from_millis(4);
 
+/// Tasks the screen window can launch for its machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowTask {
+    ShutDown,
+    ForceOff,
+}
+
+impl WindowTask {
+    pub const ALL: [Self; 2] = [Self::ShutDown, Self::ForceOff];
+
+    pub const fn action(self) -> &'static str {
+        match self {
+            Self::ShutDown => "stop",
+            Self::ForceOff => "force",
+        }
+    }
+}
+
 pub fn abs_flush_due(last_sent: Option<Instant>, now: Instant) -> bool {
     last_sent.is_none_or(|t| now.saturating_duration_since(t) >= ABS_MIN_INTERVAL)
 }
@@ -724,8 +742,8 @@ impl ScreenSession {
         }
     }
 
-    pub fn launch_task(&mut self, action: &str) {
-        match launch(&self.context, action, &self.machine, &[], None) {
+    pub fn launch_task(&mut self, task: WindowTask) {
+        match launch(&self.context, task.action(), &self.machine, &[], None) {
             Ok(mut child) => {
                 thread::spawn(move || child.wait());
             }
@@ -798,6 +816,70 @@ mod tests {
         assert!(rel_flush_due(None, t0));
         assert!(!rel_flush_due(Some(t0), t0 + Duration::from_millis(2)));
         assert!(rel_flush_due(Some(t0), t0 + REL_MIN_INTERVAL));
+    }
+
+    #[test]
+    fn window_tasks_are_accepted_by_run_task() {
+        use guesthouse_app_core::actions::run_task;
+        use guesthouse_app_core::testing::{Scratch, scratch_context};
+        use guesthouse_app_core::vm_host::LocalHost;
+
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let mut machine = Machine::new("box", "Box", "/d/box.qcow2", "");
+        machine.kind = Kind::Plain;
+        std::fs::create_dir_all(machine.folder(&context)).unwrap();
+        machine.save(&context).unwrap();
+
+        assert_eq!(WindowTask::ShutDown.action(), "stop");
+        assert_eq!(WindowTask::ForceOff.action(), "force");
+        let host = LocalHost::new(&context);
+        for task in WindowTask::ALL {
+            match task {
+                WindowTask::ShutDown | WindowTask::ForceOff => {}
+            }
+            run_task(&context, &host, task.action(), &machine.id, &[])
+                .unwrap_or_else(|err| panic!("window task {task:?} ({}) failed: {err}", task.action()));
+        }
+    }
+
+    #[test]
+    fn force_off_takes_over_from_an_active_task() {
+        use guesthouse_app_core::tasks::{TASK_PROGRAM, TaskRecord, write_task};
+        use guesthouse_app_core::testing::{Scratch, scratch_context};
+
+        let scratch = Scratch::new();
+        let mut context = scratch_context(&scratch);
+        context.paths.binaries = scratch.root().to_owned();
+        let args_file = scratch.path("argv.txt");
+        scratch.program(
+            TASK_PROGRAM,
+            &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", args_file.display()),
+        );
+        std::fs::create_dir_all(context.paths.log_file().parent().unwrap()).unwrap();
+
+        let machine = Machine::new("box", "Box", "/d/box.qcow2", "");
+        let proc_dir = context.processes.join("79");
+        std::fs::create_dir_all(&proc_dir).unwrap();
+        std::fs::write(
+            proc_dir.join("stat"),
+            "79 (guesthouse-task) S 1 79 79 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 79 1 2",
+        )
+        .unwrap();
+        let running = TaskRecord {
+            action: "start".to_owned(),
+            machine: machine.id.clone(),
+            pid: 79,
+            started: Some(79),
+            step: "Starting".to_owned(),
+            error: String::new(),
+        };
+        write_task(&context, None, &running).unwrap();
+
+        let mut child = launch(&context, WindowTask::ForceOff.action(), &machine, &[], None).unwrap();
+        assert!(child.wait().unwrap().success());
+        let recorded = std::fs::read_to_string(&args_file).unwrap();
+        assert_eq!(recorded.lines().collect::<Vec<_>>(), ["force", "box", "79"]);
     }
 }
 

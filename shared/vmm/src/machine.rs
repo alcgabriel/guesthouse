@@ -235,6 +235,8 @@ pub enum GpuCardChoice {
     Amd,
     /// **Doesn't work yet.**
     Nvidia,
+    /// Only tried on one card so far.
+    Intel,
     /// None. The tests' stand-in for Windows' graphics kernel answers, which draws and computes nothing.
     StandIn,
 }
@@ -244,8 +246,9 @@ impl GpuCardChoice {
         match v {
             "amd" => Ok(Self::Amd),
             "nvidia" => Ok(Self::Nvidia),
+            "intel" => Ok(Self::Intel),
             "standin" => Ok(Self::StandIn),
-            other => Err(format!("invalid --gpu-card '{other}' (expected amd, nvidia, or standin)")),
+            other => Err(format!("invalid --gpu-card '{other}' (expected amd, nvidia, intel, or standin)")),
         }
     }
 }
@@ -500,7 +503,7 @@ pub struct MachineConfig {
     pub gpupv_render_hostcaps: Option<u32>,
     /// Optional vGPU instance GUID override shared by `gpupv-vgpu` and `gpupv-render` (`--gpupv-vgpu-guid <uuid>`).
     pub gpupv_vgpu_guid: Option<String>,
-    /// The PC's graphics card, for the guest to use too (`--gpu-card <amd|nvidia|standin>`; Windows hosts).
+    /// The PC's graphics card, for the guest to use too (`--gpu-card <amd|nvidia|intel|standin>`; Windows hosts).
     pub gpu_card: Option<GpuCardChoice>,
     /// Where that card is on the PC's PCI bus (`--gpu-card-at <bus:device.function>`). Without it, the PC may have only
     /// one of this maker's.
